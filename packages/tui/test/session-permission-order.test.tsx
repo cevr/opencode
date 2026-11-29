@@ -48,6 +48,11 @@ test("a newer root permission does not replace the shown subagent permission", a
         childSynced.resolve()
         return json({ data: [] })
       }
+      // Fork: the session view syncs its family's permissions and forms in one read.
+      if (url.pathname === `/api/session/${root.id}/family/request`) {
+        childSynced.resolve()
+        return json({ data: { sessions: [root.id, child.id], permissions: [], forms: [] } })
+      }
       const reply = url.pathname.match(/^\/api\/session\/[^/]+\/permission\/([^/]+)\/reply$/)
       if (reply) {
         replies.push(reply[1]!)
