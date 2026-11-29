@@ -959,7 +959,7 @@ export function Autocomplete(props: {
       >
         {/* Hidden, the popup keeps no rows: every slash command would otherwise mount with each composer. */}
         <Index
-          each={store.visible === false ? [] : options()}
+          each={store.visible ? options() : []}
           fallback={
             <AutocompleteRail enabled={newDesigns()}>
               <box

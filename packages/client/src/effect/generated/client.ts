@@ -251,6 +251,7 @@ import type {
   ExperimentalPersistentPtyRemoveOutput,
   ExperimentalPersistentPtyConnectTokenInput,
   ExperimentalPersistentPtyConnectTokenOutput,
+  ExperimentalBrowserTunnelOutput,
   ExperimentalAutomationCreateInput,
   ExperimentalAutomationCreateOutput,
   ExperimentalAutomationListInput,
@@ -301,6 +302,15 @@ import type {
   ExperimentalPushSessionRemoveOutput,
   ExperimentalPushSettingsSetInput,
   ExperimentalPushSettingsSetOutput,
+  ExperimentalSpaceWriteInput,
+  ExperimentalSpaceWriteOutput,
+  ExperimentalSpaceSyncInput,
+  ExperimentalSpaceSyncOutput,
+  ExperimentalSpaceSubscribeInput,
+  ExperimentalSpaceSubscribeOutput,
+  ExperimentalSpaceUnsubscribeInput,
+  ExperimentalSpaceUnsubscribeOutput,
+  ExperimentalSpaceResetOutput,
   ShellListInput,
   ShellListOutput,
   ShellCreateInput,
@@ -347,6 +357,8 @@ import type {
   WebsearchQueryOutput,
   ExperimentalUsageLimitsInput,
   ExperimentalUsageLimitsOutput,
+  ExperimentalFlagGetInput,
+  ExperimentalFlagGetOutput,
   ConfigGetInput,
   ConfigGetOutput,
   ConfigShellsOutput,
@@ -1678,6 +1690,9 @@ const EndpointExperimentalPersistentPtyConnectToken =
       ),
     )
 
+const EndpointExperimentalBrowserTunnel = (raw: RawClient["server.experimental"]) => () =>
+  preserveEffect<ExperimentalBrowserTunnelOutput>()(raw["browser.tunnel"]({}).pipe(Effect.mapError(mapClientError)))
+
 const EndpointExperimentalAutomationCreate =
   (raw: RawClient["server.experimental"]) => (input: ExperimentalAutomationCreateInput) =>
     preserveEffect<ExperimentalAutomationCreateOutput>()(
@@ -1932,6 +1947,36 @@ const EndpointExperimentalPushSettingsSet =
       ),
     )
 
+const EndpointExperimentalSpaceWrite =
+  (raw: RawClient["server.experimental"]) => (input: ExperimentalSpaceWriteInput) =>
+    preserveEffect<ExperimentalSpaceWriteOutput>()(
+      raw["space.write"]({ payload: { changes: input["changes"] } }).pipe(Effect.mapError(mapClientError)),
+    )
+
+const EndpointExperimentalSpaceSync = (raw: RawClient["server.experimental"]) => (input: ExperimentalSpaceSyncInput) =>
+  preserveEffect<ExperimentalSpaceSyncOutput>()(
+    raw["space.sync"]({ payload: { spaces: input["spaces"] } }).pipe(Effect.mapError(mapClientError)),
+  )
+
+const EndpointExperimentalSpaceSubscribe =
+  (raw: RawClient["server.experimental"]) => (input: ExperimentalSpaceSubscribeInput) =>
+    preserveEffect<ExperimentalSpaceSubscribeOutput>()(
+      raw["space.subscribe"]({ payload: { stream: input["stream"], spaces: input["spaces"] } }).pipe(
+        Effect.mapError(mapClientError),
+      ),
+    )
+
+const EndpointExperimentalSpaceUnsubscribe =
+  (raw: RawClient["server.experimental"]) => (input: ExperimentalSpaceUnsubscribeInput) =>
+    preserveEffect<ExperimentalSpaceUnsubscribeOutput>()(
+      raw["space.unsubscribe"]({ payload: { stream: input["stream"], spaces: input["spaces"] } }).pipe(
+        Effect.mapError(mapClientError),
+      ),
+    )
+
+const EndpointExperimentalSpaceReset = (raw: RawClient["server.experimental"]) => () =>
+  preserveEffect<ExperimentalSpaceResetOutput>()(raw["space.reset"]({}).pipe(Effect.mapError(mapClientError)))
+
 const adaptGroupExperimental = (raw: RawClient["server.experimental"]) => ({
   persistentPty: {
     read: EndpointExperimentalPersistentPtyRead(raw),
@@ -1945,6 +1990,7 @@ const adaptGroupExperimental = (raw: RawClient["server.experimental"]) => ({
     remove: EndpointExperimentalPersistentPtyRemove(raw),
     connectToken: EndpointExperimentalPersistentPtyConnectToken(raw),
   },
+  browser: { tunnel: EndpointExperimentalBrowserTunnel(raw) },
   automation: {
     create: EndpointExperimentalAutomationCreate(raw),
     list: EndpointExperimentalAutomationList(raw),
@@ -1980,6 +2026,13 @@ const adaptGroupExperimental = (raw: RawClient["server.experimental"]) => ({
     },
     session: { set: EndpointExperimentalPushSessionSet(raw), remove: EndpointExperimentalPushSessionRemove(raw) },
     settings: { set: EndpointExperimentalPushSettingsSet(raw) },
+  },
+  space: {
+    write: EndpointExperimentalSpaceWrite(raw),
+    sync: EndpointExperimentalSpaceSync(raw),
+    subscribe: EndpointExperimentalSpaceSubscribe(raw),
+    unsubscribe: EndpointExperimentalSpaceUnsubscribe(raw),
+    reset: EndpointExperimentalSpaceReset(raw),
   },
 })
 
@@ -2185,6 +2238,13 @@ const adaptGroupExperimentalUsage = (raw: RawClient["server.usage"]) => ({
   limits: EndpointExperimentalUsageLimits(raw),
 })
 
+const EndpointExperimentalFlagGet = (raw: RawClient["server.flag"]) => (input?: ExperimentalFlagGetInput) =>
+  preserveEffect<ExperimentalFlagGetOutput>()(
+    raw["experimental.flag.get"]({ query: { location: input?.["location"] } }).pipe(Effect.mapError(mapClientError)),
+  )
+
+const adaptGroupExperimentalFlag = (raw: RawClient["server.flag"]) => ({ get: EndpointExperimentalFlagGet(raw) })
+
 const EndpointConfigGet = (raw: RawClient["server.config"]) => (input?: ConfigGetInput) =>
   preserveEffect<ConfigGetOutput>()(
     raw["config.get"]({ query: { location: input?.["location"] } }).pipe(Effect.mapError(mapClientError)),
@@ -2224,6 +2284,7 @@ const adaptClient = (raw: RawClient) => {
       file: adaptGroupExperimentalFile(raw["server.fs"]),
       migration: adaptGroupExperimentalMigration(raw["server.migration"]),
       usage: adaptGroupExperimentalUsage(raw["server.usage"]),
+      flag: adaptGroupExperimentalFlag(raw["server.flag"]),
       config: adaptGroupExperimentalConfig(raw["server.config"]),
     },
     message: adaptGroupMessage(raw["server.message"]),

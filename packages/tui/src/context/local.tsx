@@ -77,9 +77,10 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
     }
 
     function createAgent() {
-      const agents = createMemo(() =>
-        (data.location.agent.list(location.ref) ?? []).filter((agent) => agent.mode !== "subagent" && !agent.hidden),
+      const primaryAgents = createMemo(() =>
+        (data.location.agent.list(location.ref) ?? []).filter((agent) => agent.mode !== "subagent"),
       )
+      const agents = createMemo(() => primaryAgents().filter((agent) => !agent.hidden))
       const visibleAgents = createMemo(() =>
         (data.location.agent.list(location.ref) ?? []).filter((agent) => !agent.hidden),
       )
@@ -116,9 +117,10 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
                 data.session.get(route.data.sessionID)?.agent ??
                 agentStore.current)
               : agentStore.current
+          // A command can switch the session to a hidden agent, which stays out of the list but is still in use.
           // A subagent's session runs a subagent-mode agent: keep it, so a message sent there does not switch it to a primary one.
           return (
-            agents().find((agent) => agent.id === selected) ??
+            primaryAgents().find((agent) => agent.id === selected) ??
             visibleAgents().find((agent) => agent.id === selected) ??
             agents().at(0)
           )

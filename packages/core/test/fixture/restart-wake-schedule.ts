@@ -23,7 +23,7 @@
 // - after `X` or `P`: unarchived (or left stopped) and booted again, it is still not woken; the next prompt's turn
 //   takes the notice still queued, once.
 import type { FileSystem } from "@opencode/core/filesystem"
-import { Context, Deferred, Effect, Exit, Fiber, Layer, LayerMap, Scope } from "effect"
+import { Context, Deferred, Effect, Exit, Fiber, Layer, Scope } from "effect"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Bus } from "@opencode/core/bus"
@@ -443,7 +443,7 @@ function build(
     const locations = Layer.effect(
       LocationServiceMap.Service,
       // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- only the runner is used from a Location
-      LayerMap.make(() => runner as unknown as Layer.Layer<LocationServices, FileSystem.DirectoryNotFoundError>),
+      LocationServiceMap.make(() => runner as unknown as Layer.Layer<LocationServices, FileSystem.DirectoryNotFoundError>),
     )
     return yield* Layer.buildWithScope(
       SessionRestart.layer().pipe(

@@ -16,7 +16,7 @@ import path from "node:path"
 import { EOL, tmpdir } from "node:os"
 import { mkdir, writeFile } from "node:fs/promises"
 import { useRoute, useRouteData } from "../../context/route"
-import { createStore } from "solid-js/store"
+import { createStore, reconcile } from "solid-js/store"
 import { useData } from "../../context/data"
 import { SplitBorder } from "../../ui/border"
 import { useSessionLinks } from "../../ui/session-link"
@@ -46,6 +46,7 @@ import {
   type SessionInfo,
   type ModelInfo,
   isSessionNotFoundError,
+  type PermissionRequest,
 } from "@opencode/client"
 import { useLocal } from "../../context/local"
 import { Locale } from "../../util/locale"
@@ -68,6 +69,7 @@ import { useRenderer, useTerminalDimensions, type JSX } from "@opentui/solid"
 import { useClient } from "../../context/client"
 import { useEditorContext } from "../../context/editor"
 import { useDialog } from "../../ui/dialog"
+import { clickedLink } from "../../ui/link"
 import { DialogSelect } from "../../ui/dialog-select"
 import { DialogSessionRename } from "../../component/dialog-session-rename"
 import { TodoItem } from "../../component/todo-item"
@@ -100,7 +102,7 @@ import { PermissionPrompt } from "./permission"
 import { FormPrompt } from "./form"
 import { DialogExportOptions } from "../../ui/dialog-export-options"
 import { DialogExportResult } from "../../ui/dialog-export-result"
-import { useConfig, useNewDesigns } from "../../config"
+import { useConfig, useNewDesigns, useSessionFindExperiment } from "../../config"
 import { useClipboard } from "../../context/clipboard"
 import { nextThinkingMode, type ThinkingMode } from "../../context/thinking"
 import { getScrollAcceleration } from "../../util/scroll"
@@ -151,6 +153,8 @@ import { SessionGroupView, type GapRow } from "./group-view"
 import { useEntryAnchor } from "./anchor-view"
 import { containsAnchor, createTimelineAnchors, groupID } from "./anchors"
 import { rowsAfter, rowsBefore, rowWeight } from "./mount-budget"
+import { findMatches, findParts, findPattern, sameFindMatch, type FindMatch } from "./find"
+import { FindBar, FindText, useFindHighlight } from "./find-view"
 export { InlineToolRow } from "./message-parts"
 export { toolDisplay } from "./message-parts"
 
@@ -246,6 +250,11 @@ export function Session(props: {
     )
   })
   const promptedPermissions = createMemo(() => (local.permission.mode === "autoaccept" ? [] : permissions()))
+  // The shown request stays until it is answered, so a newer one can't take its place under the cursor.
+  const promptedPermission = createMemo((previous?: PermissionRequest) => {
+    const requests = promptedPermissions()
+    return requests.find((request) => request.id === previous?.id) ?? requests[0]
+  })
   const forms = createMemo(() => {
     const global = data.session.form.list("global", location()) ?? []
     if (session()?.parentID) return global
@@ -505,6 +514,7 @@ export function Session(props: {
     firstJump()?.()
     if (!scroll || scroll.isDestroyed) return
     scroll.verticalScrollBar.off("change", updateAwayFromBottom)
+    scroll.content.off("resize", contentResized)
     saveScrollAnchor(true)
   })
   const [prompt, setPrompt] = createSignal<PromptRef>()
@@ -669,6 +679,11 @@ export function Session(props: {
       return true
     if (visibleEnd() < rows.length) return true
     return scroll.scrollTop < Math.max(0, scroll.scrollHeight - scroll.viewport.height)
+  }
+  // Content that shrinks under a reader at the top, like a collapsed group, scrolls nothing, so no scroll event
+  // clears "Jump to latest".
+  function contentResized() {
+    if (awayFromBottom()) updateAwayFromBottom()
   }
   function updateAwayFromBottom() {
     const preserveWindow = revealingOlderRows || revealingNewerRows || !!ensureAllRowsPending || !!firstJump()
@@ -1161,6 +1176,109 @@ export function Session(props: {
       },
     )
   }
+  // Find, like the web app's: plain case-insensitive text over the loaded prompts and assistant
+  // text. A new query selects the first match; a selected match that goes away falls back to it.
+  const findEnabled = useSessionFindExperiment()
+  const [findOpen, setFindOpen] = createSignal(false)
+  const [findFocus, setFindFocus] = createSignal(0)
+  const [findQuery, setFindQuery] = createSignal("")
+  const [findSelected, setFindSelected] = createSignal<FindMatch>()
+  const findActivePattern = createMemo(() => (findOpen() ? findPattern(findQuery()) : undefined), undefined, {
+    equals: (previous, next) => previous?.source === next?.source,
+  })
+  // How many matches each rendered part shows, which can differ from its source.
+  const [findShown, setFindShown] = createStore<Record<string, { source: string; text: string; count: number }>>({})
+  const findList = createMemo(() => {
+    const pattern = findActivePattern()
+    if (!pattern) return []
+    return findMatches(
+      findParts(rows, (messageID) => data.session.message.get(route.sessionID, messageID)),
+      pattern,
+      (part) => {
+        const shown = findShown[`${part.messageID}:${part.partID}`]
+        return shown?.source === pattern.source && shown.text === part.text ? shown.count : undefined
+      },
+    )
+  })
+  const findIndex = createMemo(() => Math.max(0, findList().findIndex((match) => sameFindMatch(match, findSelected()))))
+  const findCurrent = () => findList()[findIndex()]
+  // The match a reveal is waiting for, and where a part last rendered the current match.
+  let findSeek: FindMatch | undefined
+  let findSpot: { match: FindMatch; pattern: RegExp; row: () => number | undefined } | undefined
+
+  // Every row mounts, so each part counts what it shows, even when no source has a match.
+  const revealFind = (match: FindMatch | undefined) => {
+    findSeek = match
+    if (findActivePattern()) ensureAllRows(() => match && locateFind(match))
+  }
+  const locateFind = (match: FindMatch) => {
+    if (findSeek !== match || !scroll || scroll.isDestroyed) return
+    const spot = findSpot
+    const row =
+      spot && sameFindMatch(spot.match, match) && spot.pattern === findActivePattern() ? spot.row() : undefined
+    if (row !== undefined) {
+      findSeek = undefined
+      centerFind(match.messageID, row)
+      return
+    }
+    // Until the match's block paints and reports its row, bring the part on screen.
+    const anchor = anchors.get({ type: "part", ref: { messageID: match.messageID, partID: match.partID } })
+    if (!anchor) return
+    const viewport = scroll.viewport
+    if (anchor.node.y + anchor.node.height > viewport.y && anchor.node.y < viewport.y + viewport.height) return
+    centerFind(match.messageID, anchor.node.y)
+  }
+  const centerFind = (messageID: string, y: number) => {
+    const slack = scroll.getRenderable(NAVIGATION_SLACK_ID)?.height ?? 0
+    const top = scroll.scrollTop + y - scroll.viewport.y - Math.floor(scroll.viewport.height / 2)
+    alignMessage(messageID, Math.max(0, Math.min(top, scroll.scrollHeight - slack - scroll.viewport.height)))
+  }
+  const searchFind = (value: string) => {
+    const previous = findActivePattern()
+    batch(() => {
+      setFindQuery(value)
+      // Whitespace or case changes keep the current match.
+      if (findActivePattern() === previous) return
+      setFindSelected(undefined)
+      revealFind(findCurrent())
+    })
+  }
+  const moveFind = (delta: 1 | -1) => {
+    const list = findList()
+    if (list.length === 0) return
+    const next = list[(findIndex() + delta + list.length) % list.length]
+    batch(() => {
+      setFindSelected(next)
+      revealFind(next)
+    })
+  }
+  // Parts recount once they render, which can change the current match without a key press.
+  createEffect(
+    on(
+      findCurrent,
+      (match, previous) => {
+        if (!sameFindMatch(match, previous) && !sameFindMatch(match, findSeek)) revealFind(match)
+      },
+      { defer: true },
+    ),
+  )
+  // The prompt refocuses itself once it is visible again.
+  const closeFind = () => {
+    findSeek = undefined
+    batch(() => {
+      setFindOpen(false)
+      setFindQuery("")
+      setFindSelected(undefined)
+      setFindShown(reconcile({}))
+    })
+  }
+  // Find lives in the prompt's place, so a permission, form or composer that replaces the prompt closes it. The
+  // fork keeps the prompt mounted under them (hidden), so being covered closes it too.
+  createEffect(
+    on([prompt, covered], ([ref, hidden]) => {
+      if ((!ref || hidden) && findOpen()) closeFind()
+    }),
+  )
 
   function toBottom() {
     clearMessageNavigation()
@@ -1352,6 +1470,20 @@ export function Session(props: {
       run: () => {
         if (mapOpen()) closeMap()
         else openMap()
+      },
+    },
+    {
+      title: "Find in session",
+      id: "session.find",
+      group: "Session",
+      enabled: findEnabled() && !!prompt(),
+      slash: { name: "find" },
+      run: () => {
+        dialog.clear()
+        batch(() => {
+          setFindOpen(true)
+          setFindFocus((count) => count + 1)
+        })
       },
     },
     {
@@ -1794,6 +1926,23 @@ export function Session(props: {
         config,
         mutatePending,
         pendingDelivery: (inboxID) => pendingDeliveries().get(inboxID),
+        find: {
+          pattern: findActivePattern,
+          current: findCurrent,
+          counted: (part, pattern, count) => {
+            const key = `${part.messageID}:${part.partID}`
+            const shown = findShown[key]
+            if (shown?.source === pattern.source && shown.text === part.text && shown.count === count) return
+            setFindShown(key, { source: pattern.source, text: part.text, count })
+          },
+          located: (match, row) => {
+            const pattern = findActivePattern()
+            if (!pattern) return
+            findSpot = { match, pattern, row }
+            const seek = findSeek
+            if (seek && sameFindMatch(seek, match)) afterLayout(() => locateFind(seek))
+          },
+        },
       }}
     >
       <box flexDirection="row" flexGrow={1} minHeight={0}>
@@ -1814,6 +1963,7 @@ export function Session(props: {
                   props.scrollRef?.(r)
                   scroll.verticalScrollBar.on("change", updateAwayFromBottom)
                   setScrollMounted(true)
+                  scroll.content.on("resize", contentResized)
                 }}
                 viewportOptions={{
                   paddingRight: showScrollbar() ? 1 : 0,
@@ -1969,9 +2119,9 @@ export function Session(props: {
               <Switch>
                 <Match when={picker()}>{null}</Match>
                 <Match when={promptedPermissions().length > 0}>
-                  <Show when={promptedPermissions()[0]?.id} keyed>
+                  <Show when={promptedPermission()?.id} keyed>
                     {(_) => {
-                      const request = promptedPermissions()[0]
+                      const request = promptedPermission()
                       return request ? (
                         <PermissionPrompt request={request} directory={session()?.location.directory} />
                       ) : null
@@ -1997,8 +2147,20 @@ export function Session(props: {
               {/* The prompt stays mounted, hidden, under a picker, a permission or a form: mounting it
                   again when a form closes costs tens of ms, and the form would wait on that to close. */}
               <Show when={!locationMissing()}>
+                <Show when={findOpen() && !covered()}>
+                  <FindBar
+                    query={findQuery()}
+                    index={findIndex()}
+                    count={findList().length}
+                    focus={findFocus()}
+                    onInput={searchFind}
+                    onMove={moveFind}
+                    onClose={closeFind}
+                  />
+                </Show>
+                {/* Hidden rather than unmounted, so the draft, cursor and undo history survive Find. */}
                 <Prompt
-                  visible={!covered()}
+                  visible={!covered() && !findOpen()}
                   // The map holds the keys while it is shown: the prompt stays in view but takes no focus, so a
                   // dialog closing over the map cannot hand it the keys; it takes its focus back when the map closes.
                   disabled={covered() || mapOpen()}
@@ -2407,6 +2569,7 @@ function SessionPartView(props: {
             <Slot path="session.part.text" input={input()}>
               <TextPart
                 part={item() as SessionMessageAssistantText}
+                partID={props.partRef.partID}
                 message={message() as SessionMessageAssistant}
                 last={false}
               />
@@ -2619,6 +2782,8 @@ function CompactionMessage(props: { message: Extract<SessionMessageInfo, { type:
   const text = () =>
     props.message.status === "failed" ? (cancelled() ? "" : props.message.error.message) : props.message.summary
   const content = createMemo(() => text().trim())
+  const links = useSessionLinks()
+  const find = useFindHighlight(() => ({ messageID: props.message.id, partID: "message", text: content() }))
   const color = () => (status() === "failed" && !cancelled() ? theme.text.feedback.error.base : theme.text.muted)
   // Usage of the compaction request itself; the resulting context size only shows on the next assistant step.
   const usage = () => {
@@ -2663,12 +2828,15 @@ function CompactionMessage(props: { message: Extract<SessionMessageInfo, { type:
       <Show when={content()}>
         <box paddingTop={1} paddingLeft={gutter()}>
           <markdown
-            ref={useSessionLinks()}
+            ref={(renderable) => {
+              links(renderable)
+              find(renderable)
+            }}
             syntaxStyle={syntax()}
             renderBlock={plugins.markdown()}
             streaming={status() === "running"}
             content={content()}
-            tableOptions={{ style: "grid", cellPaddingX: 1 }}
+            tableOptions={{ style: "grid", cellPaddingX: 1, borderColor: theme.border.base }}
             conceal={ctx.markdownMode() === "rendered"}
             fg={theme.markdown.text}
             bg={theme.background.base}
@@ -2856,8 +3024,10 @@ function UserMessage(props: { message: SessionMessageUser }) {
           onMouseOut={() => {
             setHover(false)
           }}
-          onMouseUp={() => {
+          onMouseUp={(event) => {
             if (renderer.getSelection()?.getSelectedText()) return
+            // The app opens the clicked link.
+            if (clickedLink(renderer, event)) return
             if (delivery() === "steer") {
               dialog.replace(() => (
                 <DialogSelect
@@ -2885,7 +3055,10 @@ function UserMessage(props: { message: SessionMessageUser }) {
           backgroundColor={hover() ? theme.decrease(theme.background.raised.base) : theme.background.raised.base}
           flexShrink={0}
         >
-          <text fg={theme.text.base}>{props.message.text}</text>
+          <FindText
+            part={{ messageID: props.message.id, partID: "message", text: props.message.text }}
+            fg={theme.text.base}
+          />
           <Show when={skills().length}>
             <box flexDirection="row" paddingTop={1} gap={1} flexWrap="wrap">
               <For each={skills()}>

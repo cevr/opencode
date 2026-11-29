@@ -30,7 +30,7 @@
 // - once: no input is taken twice; at the end (unarchived, the user prompts each live session) every admitted input
 //   is in its session's messages exactly once and no refused input is anywhere.
 import type { FileSystem } from "@opencode/core/filesystem"
-import { Cause, Deferred, Effect, Exit, Fiber, Layer, LayerMap } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber, Layer } from "effect"
 import { sql } from "drizzle-orm"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -69,7 +69,7 @@ const runner = Layer.succeed(
 const locations = Layer.effect(
   LocationServiceMap.Service,
   // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- only the runner is used from a Location
-  LayerMap.make(() => runner as unknown as Layer.Layer<LocationServices, FileSystem.DirectoryNotFoundError>),
+  LocationServiceMap.make(() => runner as unknown as Layer.Layer<LocationServices, FileSystem.DirectoryNotFoundError>),
 )
 
 export const it = testEffect(

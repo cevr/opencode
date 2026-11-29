@@ -4,7 +4,7 @@
 // prepared (after its early check), so only the in-transaction decision can refuse it.
 import { describe, expect } from "bun:test"
 import type { FileSystem } from "@opencode/core/filesystem"
-import { Cause, DateTime, Effect, Exit, Layer, LayerMap, Schema } from "effect"
+import { Cause, DateTime, Effect, Exit, Layer, Schema } from "effect"
 import { Database } from "@opencode/core/database/database"
 import { Agent } from "@opencode/core/agent"
 import { App } from "@opencode/core/app"
@@ -65,7 +65,7 @@ const locations = makeGlobalNode({
     Effect.gen(function* () {
       const app = yield* App.Service
       const bus = yield* Bus.Service
-      return yield* LayerMap.make(
+      return yield* LocationServiceMap.make(
         (_ref: Location.Ref) =>
           // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- only what prompt preparation uses
           Layer.mergeAll(

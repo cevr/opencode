@@ -1,7 +1,7 @@
 export * as SessionInbox from "./inbox.js"
 
 import { and, asc, eq, or } from "drizzle-orm"
-import { Context, DateTime, Effect, Layer, Schema } from "effect"
+import { Array, Context, DateTime, Effect, Layer, Schema } from "effect"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import {
   Compaction,
@@ -56,6 +56,13 @@ export {
  * waiting (the idle boundary, where the Session picks up fresh work).
  */
 export type Promotable = "input" | "steer"
+
+/**
+ * How far past steers a boundary may reach into the queue: "steer" takes steers only, "control"
+ * also takes a control at the queue head while queued prompts stay parked, and "input" also takes
+ * a queued prompt there.
+ */
+export type Reach = Promotable | "control"
 
 const decodeUser = Schema.decodeUnknownSync(UserPayload)
 const decodeMediaUser = Schema.decodeUnknownSync(MediaUserPayload)
@@ -517,21 +524,15 @@ export const moveIDs = Effect.fn("SessionInbox.moveIDs")(function* (db: Database
     .pipe(Effect.orDie)
 })
 
-export const nextPromotable = Effect.fn("SessionInbox.nextPromotable")(function* (
-  db: DatabaseService,
-  sessionID: SessionSchema.ID,
-  promotable: Promotable,
-) {
-  const steer = (yield* pendingSteers(db, sessionID))[0]
-  if (steer) return promotion(steer)
-  if (promotable !== "input") return undefined
-  const queued = yield* firstQueued(db, sessionID)
-  return queued ? promotion(queued) : undefined
-})
+/** A pending prompt, promoted by id. */
+export type Prompt = {
+  readonly id: SessionMessage.ID
+  readonly type: "user" | "synthetic"
+  readonly delivery: Delivery
+}
 
-/** What a boundary decides on: prompts are promoted by id, so only a compaction's or a move's payload is read. */
-export type Promotion =
-  | { readonly id: SessionMessage.ID; readonly type: "user" | "synthetic"; readonly delivery: Delivery }
+/** A pending control the runner handles itself; only a compaction's (its recorded reason) or a move's payload is read. */
+export type Control =
   | {
       readonly id: SessionMessage.ID
       readonly type: "compaction"
@@ -545,12 +546,52 @@ export type Promotion =
       readonly payload: MovePayload
     }
 
-const promotion = (row: typeof SessionInboxTable.$inferSelect): Promotion => {
-  if (row.type === "move") return { id: row.id, type: "move", delivery: row.delivery, payload: decodeMove(row.payload) }
-  if (row.type === "compaction")
-    return { id: row.id, type: "compaction", delivery: row.delivery, payload: decodeCompaction(row.payload) }
-  return { id: row.id, type: row.type, delivery: row.delivery }
+/** What a boundary decides on. */
+export type Promotion = Prompt | Control
+
+/**
+ * What one boundary does with the pending inbox: handle a control first, promote prompts, or
+ * nothing, either because every pending item is parked in the queue or because none is pending.
+ */
+export type Boundary =
+  | { readonly _tag: "Control"; readonly item: Control }
+  | { readonly _tag: "Promote"; readonly items: Array.NonEmptyReadonlyArray<Prompt> }
+  | { readonly _tag: "Parked" }
+  | { readonly _tag: "Empty" }
+
+/**
+ * Plans one boundary over the pending items in admission order. Steers go first: a steered
+ * compaction ahead of every steered prompt before the first steered move, otherwise the steered
+ * prompts up to the first steered control. With no steers, the queue head goes alone, if the
+ * reach allows its kind.
+ */
+export function plan(pending: ReadonlyArray<Promotion>, reach: Reach): Boundary {
+  const steers = pending.filter((item) => item.delivery === "steer")
+  const prompts = Array.takeWhile(steers, isPrompt)
+  const control = steers.find(isControl)
+  // A move changes the context's Location: never pull compaction across it. Within that boundary,
+  // compact before promoting even earlier steers so their text stays verbatim after the checkpoint,
+  // not inside its summary.
+  if (control && (prompts.length === 0 || control.type === "compaction")) return { _tag: "Control", item: control }
+  if (Array.isReadonlyArrayNonEmpty(prompts)) return { _tag: "Promote", items: prompts }
+  const queued = pending.find((item) => item.delivery === "queue")
+  if (!queued) return { _tag: "Empty" }
+  if (isPrompt(queued)) return reach === "input" ? { _tag: "Promote", items: [queued] } : { _tag: "Parked" }
+  return reach === "steer" ? { _tag: "Parked" } : { _tag: "Control", item: queued }
 }
+
+const isPrompt = (item: Promotion): item is Prompt => item.type === "user" || item.type === "synthetic"
+
+const isControl = (item: Promotion): item is Control => item.type === "compaction" || item.type === "move"
+
+/** Reads the pending inbox and plans its next boundary. */
+export const boundary = Effect.fn("SessionInbox.boundary")(function* (
+  db: DatabaseService,
+  sessionID: SessionSchema.ID,
+  reach: Reach,
+) {
+  return plan(yield* pending(db, sessionID), reach)
+})
 
 /** Which pending rows count: "input" means any item in either delivery mode. */
 export type Scope = "input" | Delivery
@@ -581,32 +622,29 @@ const publish = Effect.fn("SessionInbox.publish")(function* (
   db: DatabaseService,
   bus: Bus.Interface,
   sessionID: SessionSchema.ID,
-  rows: ReadonlyArray<typeof SessionInboxTable.$inferSelect>,
+  items: ReadonlyArray<Prompt>,
 ) {
   yield* Effect.forEach(
-    rows,
-    (row) => {
-      if (row.type !== "move" && row.type !== "user" && row.type !== "synthetic")
-        return Effect.die(new LifecycleConflict({ id: row.id }))
-      return bus
+    items,
+    (item) =>
+      bus
         .publish(SessionEvent.InboxDelivered, {
           sessionID,
-          inboxID: row.id,
+          inboxID: item.id,
         })
         .pipe(
           Effect.catchDefect((defect) =>
             defect instanceof LifecycleConflict
-              ? promotedFromMessage(db, sessionID, row.id, row.delivery).pipe(
+              ? promotedFromMessage(db, sessionID, item.id, item.delivery).pipe(
                   Effect.flatMap((stored) => (stored !== undefined ? Effect.void : Effect.die(defect))),
                   Effect.orDie,
                 )
               : Effect.die(defect),
           ),
-        )
-    },
+        ),
     { discard: true },
   )
-  return rows.length
+  return items.length
 })
 
 const promoteUnlocked = (
@@ -617,17 +655,15 @@ const promoteUnlocked = (
   hooks?: Pick<PluginHooks.Interface, "trigger">,
 ) =>
   Effect.gen(function* () {
-    const steers = yield* pendingSteers(db, sessionID)
-    if (steers.length > 0 || scope === "steer") {
-      if (steers.length > 0 && isControl(steers[0])) return undefined
-      return yield* publish(db, bus, sessionID, beforeControl(steers))
-    }
-
-    const queued = yield* firstQueued(db, sessionID)
-    if (!queued) return 0
-    if (isControl(queued)) return undefined
-    const promoted = yield* publish(db, bus, sessionID, [yield* mergeQueued(db, bus, hooks, sessionID, queued)])
-    return promoted + (yield* publish(db, bus, sessionID, beforeControl(yield* pendingSteers(db, sessionID))))
+    const next = plan(yield* pending(db, sessionID), scope)
+    if (next._tag === "Control") return undefined
+    if (next._tag !== "Promote") return 0
+    if (next.items[0].delivery === "steer") return yield* publish(db, bus, sessionID, next.items)
+    const promoted = yield* publish(db, bus, sessionID, [yield* mergeQueued(db, bus, hooks, sessionID, next.items[0])])
+    // Admission does not take the inbox lock: steers admitted while the queued prompt was
+    // published join it at this boundary.
+    const joined = plan(yield* pending(db, sessionID), "steer")
+    return promoted + (joined._tag === "Promote" ? yield* publish(db, bus, sessionID, joined.items) : 0)
   })
 
 /**
@@ -648,22 +684,28 @@ export const promote = Effect.fn("SessionInbox.promote")(function* (
   return yield* inbox.serialized(sessionID, promoteUnlocked(db, bus, sessionID, scope, hooks))
 })
 
-const isControl = (row: typeof SessionInboxTable.$inferSelect) => row.type === "compaction" || row.type === "move"
-
-const beforeControl = (rows: Array<typeof SessionInboxTable.$inferSelect>) => {
-  const control = rows.findIndex(isControl)
-  return control === -1 ? rows : rows.slice(0, control)
-}
-
-const firstQueued = (db: DatabaseService, sessionID: SessionSchema.ID) =>
+const pending = (db: DatabaseService, sessionID: SessionSchema.ID) =>
   db
-    .select()
+    .select({
+      id: SessionInboxTable.id,
+      type: SessionInboxTable.type,
+      delivery: SessionInboxTable.delivery,
+      payload: SessionInboxTable.payload,
+    })
     .from(SessionInboxTable)
-    .where(and(eq(SessionInboxTable.session_id, sessionID), eq(SessionInboxTable.delivery, "queue")))
+    .where(eq(SessionInboxTable.session_id, sessionID))
     .orderBy(asc(SessionInboxTable.enqueued_seq))
-    .limit(1)
-    .get()
-    .pipe(Effect.orDie)
+    .all()
+    .pipe(Effect.orDie, Effect.map(Array.map(promotion)))
+
+const promotion = (
+  row: Pick<typeof SessionInboxTable.$inferSelect, "id" | "type" | "delivery" | "payload">,
+): Promotion => {
+  if (row.type === "move") return { id: row.id, type: "move", delivery: row.delivery, payload: decodeMove(row.payload) }
+  if (row.type === "compaction")
+    return { id: row.id, type: "compaction", delivery: row.delivery, payload: decodeCompaction(row.payload) }
+  return { id: row.id, type: row.type, delivery: row.delivery }
+}
 
 /** The queued user prompts from the oldest queued row, oldest first, up to the first queued row that is not one. */
 const queuedUsers = (db: DatabaseService, sessionID: SessionSchema.ID) =>
@@ -713,18 +755,17 @@ export const mergePayloads = (payloads: ReadonlyArray<UserPayload>, separator: s
 }
 
 /**
- * The row an idle boundary delivers: the oldest queued one, or, when the
- * `experimental.queue.deliver` hook takes two or more of the queued user
- * prompts, one new queued row that merges them. The merged row is admitted
- * before the prompts it merges are cancelled, so a failure between the two
- * leaves every text in the inbox. Runs inside the session's inbox lock.
+ * Fork (queue merge): the prompt an idle boundary delivers: the queue head, or, when the
+ * `experimental.queue.deliver` hook takes two or more of the queued user prompts, one new queued
+ * prompt that merges them. The merged row is admitted before the prompts it merges are cancelled,
+ * so a failure between the two leaves every text in the inbox. Runs inside the session's inbox lock.
  */
 const mergeQueued = Effect.fn("SessionInbox.mergeQueued")(function* (
   db: DatabaseService,
   bus: Bus.Interface,
   hooks: Pick<PluginHooks.Interface, "trigger"> | undefined,
   sessionID: SessionSchema.ID,
-  queued: typeof SessionInboxTable.$inferSelect,
+  queued: Prompt,
 ) {
   if (hooks === undefined || queued.type !== "user") return queued
   const rows = yield* queuedUsers(db, sessionID)
@@ -754,26 +795,12 @@ const mergeQueued = Effect.fn("SessionInbox.mergeQueued")(function* (
     },
   })
   for (const item of merging) yield* bus.publish(SessionEvent.InboxCancelled, { sessionID, inboxID: item.id })
-  const merged = yield* db.select().from(SessionInboxTable).where(eq(SessionInboxTable.id, id)).get().pipe(Effect.orDie)
-  if (merged === undefined) return yield* Effect.die(new LifecycleConflict({ id }))
-  return merged
-})
-
-const pendingSteers = (db: DatabaseService, sessionID: SessionSchema.ID) =>
-  db
-    .select()
+  const merged = yield* db
+    .select({ id: SessionInboxTable.id })
     .from(SessionInboxTable)
-    .where(and(eq(SessionInboxTable.session_id, sessionID), eq(SessionInboxTable.delivery, "steer")))
-    .orderBy(asc(SessionInboxTable.enqueued_seq))
-    .all()
-    .pipe(
-      Effect.orDie,
-      Effect.map((rows) => {
-        // A move changes the context's Location: never pull compaction across it.
-        // Within that boundary, compact before promoting even earlier steers so
-        // their text stays verbatim after the checkpoint, not inside its summary.
-        const control = rows.findIndex(isControl)
-        if (control > 0 && rows[control].type === "compaction") rows.unshift(...rows.splice(control, 1))
-        return rows
-      }),
-    )
+    .where(eq(SessionInboxTable.id, id))
+    .get()
+    .pipe(Effect.orDie)
+  if (merged === undefined) return yield* Effect.die(new LifecycleConflict({ id }))
+  return { id, type: "user", delivery: "queue" } satisfies Prompt
+})

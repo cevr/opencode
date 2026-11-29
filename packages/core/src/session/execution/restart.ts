@@ -12,6 +12,7 @@ import { Environment } from "../../environment/index.js"
 import { Instance } from "../../instance/service.js"
 import { Job } from "../../job.js"
 import { KV } from "../../kv.js"
+import { CodeModeAgents } from "../../codemode/agents.js"
 import { CodeModeJob } from "../../codemode/job.js"
 import { Session } from "../../session.js"
 import { Shell } from "../../shell.js"
@@ -578,6 +579,14 @@ export const layer = (options?: Options) =>
           yield* Effect.forEach(
             (yield* store.listSuspended()).filter((sessionID) => !resumed.has(sessionID) && !children.has(sessionID)),
             Effect.fnUntraced(function* (sessionID) {
+              // Code Mode scripts do not suspend/resume yet, so an agent() child whose script died on restart has
+              // nobody awaiting it; release its claim instead of reviving an orphan run.
+              const session = yield* store.get(sessionID)
+              if (session && CodeModeAgents.sessionMarker(session.id, session.metadata) !== undefined) {
+                suspended.delete(sessionID)
+                yield* store.release(sessionID)
+                return
+              }
               // A stop the server died inside gets no restart notice and no attempt: recover settles it as the stop
               // would have. The mark is read again at the turn's first drain, so a stop landing after this read holds
               // too, and a new task landing after it (a resume, which removes the mark) runs.

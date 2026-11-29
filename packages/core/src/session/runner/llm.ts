@@ -8,6 +8,7 @@ import type { Agent } from "@opencode/schema/agent"
 import type { Model } from "@opencode/schema/model"
 import { Database } from "../../database/database.js"
 import { Bus } from "../../bus.js"
+import { CodeModeAgents } from "../../codemode/agents.js"
 import { Environment } from "../../environment/index.js"
 import { Flag } from "../../flag.js"
 import { LocationLifecycle } from "../../location-lifecycle.js"
@@ -30,7 +31,7 @@ import { SessionStepRoute } from "../step-route.js"
 import { SessionMessageTable } from "../sql.js"
 import { SessionTitle } from "../title.js"
 import { toSessionError } from "../to-session-error.js"
-import { DrainResult, Service, type Interface } from "./index.js"
+import { DrainResult, reach, Service, type Interface, type Position } from "./index.js"
 import { Snapshot } from "../../snapshot.js"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { llmClient } from "../../effect/app-node-platform.js"
@@ -65,6 +66,7 @@ const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const bus = yield* Bus.Service
+    const flags = yield* Flag.Service
     const lifecycle = yield* LocationLifecycle.Service
     const store = yield* SessionStore.Service
     const context = yield* SessionContext.Service
@@ -85,24 +87,24 @@ const layer = Layer.effect(
     // Each drain is one turn and starts its own trace, whatever fiber woke it.
     const drain = Effect.fn("SessionRunner.drain", { root: true })(function* (input: DrainInput) {
       const sessionID = input.sessionID
-      let force = input.force
-      let continuing = input.continuation !== undefined
-      let step = input.continuation?.step ?? 1
-      let entering = true
-      let stepped = input.stepped ?? false
       const promotable = input.promotable ?? "input"
+      let at: Position = input.at ?? { _tag: "Fresh", forced: false }
+      // The step allowance. `at` carries it for a handoff: a mid-turn reset to step 1 always runs
+      // that step, which records the next position, before the next handoff can happen.
+      let step = at._tag === "Continue" ? at.step : 1
+      let entering = true
       // A recovered waiting turn charges its recovery budget as it leaves the wait (SessionRestart).
       const runnable = input.onRunnable ?? Effect.void
-      // Input this drain starts on. A continuation carries none: it goes on with a turn already started.
-      const pending = continuing || stepped ? undefined : yield* SessionInbox.nextPromotable(db, sessionID, "input")
-      if (!force && !continuing && !stepped) {
-        if (!pending) return DrainResult.Complete()
-        const control = pending.type === "compaction" || pending.type === "move"
-        if (promotable === "steer" && pending.delivery === "queue" && !control) return DrainResult.Complete()
-      }
+      // Input this drain starts on. A continued turn, or one between turns, carries none: it goes on with a turn already
+      // started.
+      const pending =
+        at._tag === "Fresh" ? yield* SessionInbox.boundary(db, sessionID, reach(at, entering, promotable)) : undefined
+      if (at._tag === "Fresh" && !at.forced && (pending?._tag === "Empty" || pending?._tag === "Parked"))
+        return DrainResult.Complete()
       yield* plugins.awaitActivation
-      // Before anything is delivered or loaded, so what a hook changes (the Session's model) holds for the whole turn.
-      if (pending)
+      // Fork (wake hook): before anything is delivered or loaded, so what a hook changes (the Session's model) holds for
+      // the whole turn.
+      if (pending !== undefined && pending._tag !== "Empty")
         yield* hooks.trigger("session", "experimental.wake", { sessionID }).pipe(
           Effect.asVoid,
           Effect.catchCause((cause) =>
@@ -118,55 +120,55 @@ const layer = Layer.effect(
             while (true) {
               if (lifecycle.isClosed()) {
                 yield* restore(modelTransport.close(sessionID))
-                return DrainResult.Reloaded({
-                  force,
-                  continuation: continuing ? { step } : undefined,
-                  stepped: !continuing && stepped ? true : undefined,
-                })
+                return DrainResult.Reloaded({ at })
               }
               // Location entry and idle boundaries allow queued controls, not necessarily queued prompts.
               const pending = yield* inbox.serialized(
                 sessionID,
                 Effect.gen(function* () {
-                  const next = yield* SessionInbox.nextPromotable(
-                    db,
-                    sessionID,
-                    entering || !continuing ? "input" : "steer",
-                  )
-                  if (next?.type === "compaction") {
+                  const next = yield* SessionInbox.boundary(db, sessionID, reach(at, entering, promotable))
+                  if (next._tag !== "Control") return next
+                  const item = next.item
+                  if (item.type === "compaction") {
                     // A compaction is runnable work: a recovered waiting turn is charged before it is delivered.
                     yield* runnable
                     yield* bus.publishAll([
-                      [SessionEvent.InboxDelivered, { sessionID, inboxID: next.id }],
+                      [SessionEvent.InboxDelivered, { sessionID, inboxID: item.id }],
                       [
                         SessionEvent.Compaction.Started,
-                        { sessionID, reason: next.payload.reason ?? "manual", inputID: next.id },
+                        { sessionID, reason: item.payload.reason ?? "manual", inputID: item.id },
                       ],
                     ])
                   }
-                  if (next?.type === "move")
+                  if (item.type === "move")
                     yield* restore(
                       Effect.gen(function* () {
                         yield* modelTransport.close(sessionID)
                         yield* bus.publishAll([
-                          [SessionEvent.InboxDelivered, { sessionID, inboxID: next.id }],
-                          [SessionEvent.Moved, { sessionID, ...next.payload }],
+                          [SessionEvent.InboxDelivered, { sessionID, inboxID: item.id }],
+                          [SessionEvent.Moved, { sessionID, ...item.payload }],
                         ])
                       }),
                     )
                   return next
                 }),
               )
-              if (!continuing && pending?.delivery !== "steer") {
+              // Anything but a steer outside a turn starts a fresh one, with a fresh step allowance.
+              const steered =
+                pending._tag === "Control"
+                  ? pending.item.delivery === "steer"
+                  : pending._tag === "Promote" && pending.items[0].delivery === "steer"
+              if (at._tag !== "Continue" && !steered) {
                 entering = true
                 step = 1
               }
-              if (pending?.type === "move")
-                return DrainResult.Moved({
-                  continuation: continuing ? { step } : undefined,
-                  stepped: !continuing && stepped ? true : undefined,
-                })
-              if (pending?.type === "compaction") {
+              // The destination drain picks up unforced: the move itself was this boundary's work.
+              if (pending._tag === "Control" && pending.item.type === "move")
+                return DrainResult.Moved({ at: at._tag === "Fresh" ? { _tag: "Fresh", forced: false } : at })
+              if (pending._tag === "Control") {
+                const inputID = pending.item.id
+                // Fork: the reason the request recorded (an idle compaction's "idle"), else upstream's "manual".
+                const recorded = pending.item.type === "compaction" ? pending.item.payload.reason : undefined
                 const compacted = yield* restore(
                   Effect.gen(function* () {
                     yield* plugins.awaitActivation
@@ -179,8 +181,8 @@ const layer = Layer.effect(
                     const history = yield* SessionHistory.preview(db, sessionID, selected.instructions, model.ref)
                     return yield* compaction.compact({
                       reason: "manual",
-                      recorded: pending.payload.reason,
-                      inputID: pending.id,
+                      recorded,
+                      inputID,
                       context: {
                         session: selected.session,
                         agent: selected.agent,
@@ -194,8 +196,8 @@ const layer = Layer.effect(
                     Effect.catch((error) =>
                       bus.publish(SessionEvent.Compaction.Failed, {
                         sessionID,
-                        reason: pending.payload.reason ?? "manual",
-                        inputID: pending.id,
+                        reason: recorded ?? "manual",
+                        inputID,
                         error: toSessionError(error),
                       }),
                     ),
@@ -204,20 +206,20 @@ const layer = Layer.effect(
                 if (Exit.isFailure(compacted)) {
                   yield* bus.publish(SessionEvent.Compaction.Failed, {
                     sessionID,
-                    reason: pending.payload.reason ?? "manual",
+                    reason: recorded ?? "manual",
                     error: Cause.hasInterruptsOnly(compacted.cause)
                       ? { type: "aborted", message: "Compaction cancelled" }
                       : { type: "compaction.failed", message: Cause.pretty(compacted.cause) },
-                    inputID: pending.id,
+                    inputID,
                   })
                   return yield* Effect.failCause(compacted.cause)
                 }
-                force = false
+                if (at._tag === "Fresh") at = { _tag: "Fresh", forced: false }
                 continue
               }
-              if (!force && !continuing && (!pending || (pending.delivery === "queue" && promotable === "steer"))) {
+              if ((at._tag === "BetweenTurns" || (at._tag === "Fresh" && !at.forced)) && pending._tag !== "Promote") {
                 // Control-only drains such as a manual compaction never ran the model, so they skip the hook.
-                if (pending || !stepped) return DrainResult.Complete()
+                if (pending._tag === "Parked" || at._tag !== "BetweenTurns") return DrainResult.Complete()
                 // The Session would go idle; a plugin may admit input to keep this execution working.
                 yield* restore(
                   SessionBackground.outstanding(jobs, store, sessionID).pipe(
@@ -233,9 +235,10 @@ const layer = Layer.effect(
                 Effect.gen(function* () {
                   const state = yield* begin
                   const selected = yield* prepareContext(sessionID, state.route)
+                  // Delivery re-plans after preparation; only a fresh turn's entry may take a queued prompt.
                   const promoted = yield* inbox.promote(
                     sessionID,
-                    entering && !continuing ? promotable : "steer",
+                    entering && at._tag !== "Continue" ? promotable : "steer",
                     hooks,
                   )
                   // A control admitted during context preparation owns this boundary.
@@ -287,12 +290,11 @@ const layer = Layer.effect(
         })
         const next = yield* advanceToStep(begin)
         if (next._tag !== "Ready") return next
-        continuing = yield* runStep(next.selection, step, next.state, input.interruption)
+        const continuing = yield* runStep(next.selection, step, next.state, input.interruption)
         // Completed: the next Step routes on its own.
         yield* SessionStepRoute.clear(db, [sessionID])
-        stepped = true
         step++
-        force = false
+        at = continuing ? { _tag: "Continue", step } : { _tag: "BetweenTurns" }
         entering = false
       }
     })
@@ -460,6 +462,11 @@ const layer = Layer.effect(
           message: assistantMessageID,
           holds,
         })
+        const endsTurnTool =
+          (yield* flags.enabled("codemode_agents")) &&
+          CodeModeAgents.sessionMarker(loaded.session.id, loaded.session.metadata)?.structured === true
+            ? CodeModeAgents.OUTPUT_TOOL
+            : undefined
         const outcome = yield* steps
           .attempt({
             isLocationClosed: lifecycle.isClosed,
@@ -474,6 +481,7 @@ const layer = Layer.effect(
               // A tool call can arrive during a reload; its permission check reads the session's agent.
               executeTool: (call) => plugins.awaitActivation.pipe(Effect.andThen(prepared.executeTool(call))),
             },
+            ...(endsTurnTool === undefined ? {} : { endsTurnTool }),
             retryAttempt,
             retry: (cause, error, proposed) =>
               retry.decide({

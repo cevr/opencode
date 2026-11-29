@@ -7,7 +7,7 @@ import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { FSUtil } from "@opencode/util/fs-util"
 import { isRecord } from "@opencode/util/record"
 import { Teardown } from "@opencode/util/teardown"
-import { Cause, Context, Effect, Layer, PubSub, RcMap, Stream } from "effect"
+import { Cause, Context, Effect, FiberSet, Layer, PubSub, RcMap, Stream } from "effect"
 import { lazy } from "../util/lazy.js"
 import { watch } from "node:fs"
 import path from "path"
@@ -203,41 +203,45 @@ export const testLayer = Layer.effectContext(
   }),
 )
 
-export const nativeLayer = Layer.succeed(
+export const nativeLayer = Layer.effect(
   Native,
-  Native.of({
-    subscribe: (input) => {
-      if (input.type === "file" || input.type === "entries") {
-        // A watch opened during shutdown would block this thread like a close (see the release above) for nothing.
-        if (Teardown.exiting()) return Effect.undefined
-        const directory = input.type === "file" ? path.dirname(input.target) : input.target
-        const names = new Set(input.type === "file" ? [path.basename(input.target)] : input.names)
-        return Effect.try({
-          try: () =>
-            watch(directory, { recursive: false }, (_event, file) => {
-              if (file && !names.has(file)) return
-              for (const name of file ? [file] : names) {
-                input.publish({ path: path.join(directory, name), type: "update" })
-              }
+  Effect.gen(function* () {
+    // Native callbacks log through the layer's context, and their fibers end with it.
+    const runFork = yield* FiberSet.makeRuntime()
+    return Native.of({
+      subscribe: (input) => {
+        if (input.type === "file" || input.type === "entries") {
+          // A watch opened during shutdown would block this thread like a close (see the release above) for nothing.
+          if (Teardown.exiting()) return Effect.undefined
+          const directory = input.type === "file" ? path.dirname(input.target) : input.target
+          const names = new Set(input.type === "file" ? [path.basename(input.target)] : input.names)
+          return Effect.try({
+            try: () =>
+              watch(directory, { recursive: false }, (_event, file) => {
+                if (file && !names.has(file)) return
+                for (const name of file ? [file] : names) {
+                  input.publish({ path: path.join(directory, name), type: "update" })
+                }
+              }),
+            catch: (error) => error,
+          }).pipe(
+            Effect.map((subscription): Subscription => {
+              subscription.on("error", (error: unknown) =>
+                runFork(Effect.logError("watcher callback failed", { path: directory, error })),
+              )
+              return { unsubscribe: () => Promise.resolve(subscription.close()), backend: "node" }
             }),
-          catch: (error) => error,
-        }).pipe(
-          Effect.map((subscription): Subscription => {
-            subscription.on("error", (error: unknown) =>
-              Effect.runFork(Effect.logError("watcher callback failed", { path: directory, error })),
-            )
-            return { unsubscribe: () => Promise.resolve(subscription.close()), backend: "node" }
-          }),
-          // A missing directory (ENOENT) ends subscriber streams instead of crashing the watch.
-          Effect.catch((error) =>
-            isRecord(error) && error.code === "ENOENT"
-              ? Effect.undefined
-              : Effect.logError("failed to watch directory", { path: directory, error }).pipe(Effect.as(undefined)),
-          ),
-        )
-      }
-      return subscribeDirectory(watcher(), getBackend(), input.target, input.ignore, input.publish)
-    },
+            // A missing directory (ENOENT) ends subscriber streams instead of crashing the watch.
+            Effect.catch((error) =>
+              isRecord(error) && error.code === "ENOENT"
+                ? Effect.undefined
+                : Effect.logError("failed to watch directory", { path: directory, error }).pipe(Effect.as(undefined)),
+            ),
+          )
+        }
+        return subscribeDirectory(watcher(), getBackend(), input.target, input.ignore, input.publish, runFork)
+      },
+    })
   }),
 )
 
@@ -255,6 +259,7 @@ function subscribeDirectory(
   directory: string,
   ignore: readonly string[],
   publish: (update: Update) => void,
+  runFork: (effect: Effect.Effect<void>) => unknown,
 ): Effect.Effect<Subscription | undefined> {
   if (!native || !backend) {
     return Effect.logError("watcher backend not supported", { directory, platform: process.platform }).pipe(
@@ -262,7 +267,7 @@ function subscribeDirectory(
     )
   }
   const callback: ParcelWatcher.SubscribeCallback = (error, updates) => {
-    if (error) Effect.runFork(Effect.logError("watcher callback failed", { error }))
+    if (error) runFork(Effect.logError("watcher callback failed", { error }))
     for (const update of updates) publish(update)
   }
   // Copy `ignore`: it aliases the RcMap key, whose structural hash is cached,
