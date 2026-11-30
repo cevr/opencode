@@ -39,6 +39,7 @@ import { Database } from "@opencode/core/database/database"
 import { Job } from "@opencode/core/job"
 import { KV } from "@opencode/core/kv"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
+import { makeLocationServiceMap } from "./location-service-map"
 import type { LocationServices } from "@opencode/core/location-services"
 import { Project } from "@opencode/core/project"
 import { ProjectTable } from "@opencode/core/project/sql"
@@ -69,7 +70,7 @@ const runner = Layer.succeed(
 const locations = Layer.effect(
   LocationServiceMap.Service,
   // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- only the runner is used from a Location
-  LocationServiceMap.make(() => runner as unknown as Layer.Layer<LocationServices, FileSystem.DirectoryNotFoundError>),
+  makeLocationServiceMap(() => runner as unknown as Layer.Layer<LocationServices, FileSystem.DirectoryNotFoundError>),
 )
 
 export const it = testEffect(

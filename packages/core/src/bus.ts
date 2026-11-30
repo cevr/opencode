@@ -330,7 +330,7 @@ export function configured(options?: Options) {
         )
 
         function commitDurableEvent<E = never>(
-          definition: Event.Definition,
+          definition: Event.DurableDefinition,
           event: Event.Payload,
           input?: {
             readonly seq: number
@@ -342,7 +342,6 @@ export function configured(options?: Options) {
         ) {
           return Effect.gen(function* () {
             const durable = definition.durable
-            if (!durable) return yield* Effect.void
             const aggregateID = yield* requireAggregateID(event.type, durable.aggregate, event.data)
             if (input && input.aggregateID !== aggregateID) {
               yield* Effect.die(
@@ -509,11 +508,7 @@ export function configured(options?: Options) {
                 }),
               )
             if (definition.durable) {
-              const aggregateID = (event.data as Record<string, unknown>)[definition.durable.aggregate]
-              if (typeof aggregateID !== "string")
-                return yield* commitDurableEvent(definition, event as Event.Payload, undefined, commit).pipe(
-                  Effect.as(event),
-                )
+              const aggregateID = yield* requireAggregateID(event.type, definition.durable.aggregate, event.data)
               return yield* exclusive(aggregateID)(
                 Effect.gen(function* () {
                   const committed = yield* commitDurableEvent(definition, event as Event.Payload, undefined, commit)
