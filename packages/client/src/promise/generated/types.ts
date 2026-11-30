@@ -2819,7 +2819,6 @@ export type ConfigEntry =
           media_blob?: boolean
           artifacts?: boolean
           console_watches?: boolean
-          recommended_api?: boolean
           model_speeds?: boolean
           full_codemode?: boolean
           codemode_agents?: boolean

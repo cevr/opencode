@@ -19447,9 +19447,6 @@
               "console_watches": {
                 "type": "boolean"
               },
-              "recommended_api": {
-                "type": "boolean"
-              },
               "model_speeds": {
                 "type": "boolean"
               },

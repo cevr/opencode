@@ -25,7 +25,6 @@ export type OutputStore = {
   // The absolute offset of the earliest kept byte; bytes before it were dropped by rotation (fork, bg-shells).
   readonly earliest: () => number
   readonly newlines: () => number | undefined
-  readonly lineStarts: () => [number, number] | undefined
   readonly error: () => string | undefined
   readonly ensureFile: () => Effect.Effect<void>
   readonly removeFile: () => Effect.Effect<void>
@@ -130,14 +129,9 @@ export const createCapture = Effect.fnUntraced(function* (
 ) {
   let size = 0
   let newlines = 0
-  const lineStarts: [number, number] = [0, 0]
   let outputError: string | undefined
   const scan = (chunk: Uint8Array) => {
-    for (let index = chunk.indexOf(10); index !== -1; index = chunk.indexOf(10, index + 1)) {
-      newlines++
-      lineStarts[0] = lineStarts[1]
-      lineStarts[1] = size + index + 1
-    }
+    for (let index = chunk.indexOf(10); index !== -1; index = chunk.indexOf(10, index + 1)) newlines++
     size += chunk.length
   }
   if (target.local) {
@@ -180,7 +174,6 @@ export const createCapture = Effect.fnUntraced(function* (
         outputError === undefined ? Effect.succeed(size) : Effect.map(localFileSize(storagePath), (n) => base + n),
       earliest: () => previous ?? base,
       newlines: () => (outputError === undefined ? newlines : undefined),
-      lineStarts: () => (outputError === undefined ? lineStarts : undefined),
       error: () => outputError,
       // Reads absolute offsets across both kept segments; bytes before the earliest kept one read as nothing.
       read: (start: number, length: number) =>
@@ -315,7 +308,6 @@ export const createCapture = Effect.fnUntraced(function* (
     size: () => Effect.succeed(size),
     earliest: () => 0,
     newlines: () => newlines,
-    lineStarts: () => lineStarts,
     error: () => outputError,
     read: (start: number, length: number) =>
       Effect.gen(function* () {
