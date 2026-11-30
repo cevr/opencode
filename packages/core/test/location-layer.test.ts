@@ -801,4 +801,61 @@ describe("LocationServiceMap", () => {
       ),
     ),
   )
+
+  it.live("carries a plugin's ask to compact first on a runner Step's resolution only", () =>
+    tmpdirScoped().pipe(
+      Effect.flatMap((dir) =>
+        Effect.gen(function* () {
+          const location = Location.Ref.make({ directory: AbsolutePath.make(dir.path) })
+          const provider = Provider.ID.make("router")
+          const result = yield* Effect.gen(function* () {
+            const providers = yield* Provider.Service
+            yield* providers.transform((editor) => {
+              editor.update(provider, (item) => {
+                item.package = "@opencode/ai/providers/openai"
+              })
+              editor.models.update(provider, Model.ID.make("auto"), () => {})
+            })
+            const hooks = yield* PluginHooks.Service
+            yield* hooks.register("session", "experimental.model.resolve", (event) =>
+              Effect.sync(() => {
+                event.compact = true
+              }),
+            )
+            const modelState = yield* Model.Service
+            const models = yield* SessionRunnerModel.Service
+            const session = Session.Info.make({
+              id: Session.ID.make("ses_compact_first"),
+              projectID: Project.ID.global,
+              title: "test",
+              model: { id: Model.ID.make("auto"), providerID: provider },
+              cost: Money.USD.zero,
+              tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+              time: { created: DateTime.makeUnsafe(0), updated: DateTime.makeUnsafe(0) },
+              location,
+            })
+            const stepped = yield* models.resolve(session, modelState.available, {
+              kind: "primary",
+              agent: Agent.ID.make("build"),
+              step: { id: "step_1", attempt: 1 },
+            })
+            const plain = yield* models.resolve(session, modelState.available, {
+              kind: "primary",
+              agent: Agent.ID.make("build"),
+            })
+            const summary = yield* models.resolve(session, modelState.available, {
+              kind: "compaction",
+              agent: Agent.ID.make("compaction"),
+            })
+            return { stepped, plain, summary }
+          }).pipe(Effect.scoped, Effect.provide(LocationServiceMap.Service.get(location)))
+
+          expect(result.stepped.compact).toBe(true)
+          expect(String(result.stepped.model.id)).toBe("auto")
+          expect(result.plain.compact).toBeUndefined()
+          expect(result.summary.compact).toBeUndefined()
+        }),
+      ),
+    ),
+  )
 })

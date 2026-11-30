@@ -62,8 +62,16 @@ export type Editor = {
 export type Estimate = { readonly measured: number; readonly estimated: number }
 
 export type Trigger =
-  /** `overflow`: the provider just rejected this context as too long. `estimate` is `estimatePrompt(context)`. */
-  | { readonly reason: "auto" | "overflow"; readonly context: SessionContext.Loaded; readonly estimate?: Estimate }
+  /**
+   * `overflow`: the provider just rejected this context as too long. `estimate` is `estimatePrompt(context)`. `force`
+   * (`auto` only): compact whether or not the context is near its limit, as a routing hook asked for its Step.
+   */
+  | {
+      readonly reason: "auto" | "overflow"
+      readonly context: SessionContext.Loaded
+      readonly estimate?: Estimate
+      readonly force?: true
+    }
   /**
    * `inputID` is the `/compact` inbox item, whose message shows the outcome. `recorded` is the reason that message
    * carries: `manual` unless the requester (a plugin compacting on its own) asked for `auto`.
@@ -322,6 +330,7 @@ export const layer = Layer.effect(
       if (trigger.reason !== "manual" && !settings.auto) return { status: "skipped" }
       if (
         trigger.reason === "auto" &&
+        !trigger.force &&
         !due(context, calculateCeiling(autoLimit(context), settings.buffer), trigger.estimate)
       )
         return { status: "skipped" }

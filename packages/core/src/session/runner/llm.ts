@@ -358,6 +358,8 @@ const layer = Layer.effect(
       // The model of the Step's last attempt that may have reached its provider. Sticky: a later hold, refusal or
       // routing decision never clears it, so every later attempt of the Step stays on that provider.
       let pinned = route.previous?.sent ? route.previous.model : undefined
+      // A routing hook's ask to compact before this Step's request was honored.
+      let forced = false
       const reroute = (attempt?: { readonly model: Model.Ref; readonly sent: boolean }) => {
         if (attempt?.sent) pinned = attempt.model
         const previous = pinned ? { model: pinned, sent: true } : (attempt ?? route.previous)
@@ -410,8 +412,22 @@ const layer = Layer.effect(
         }
         const loaded = routed
         const estimate = SessionCompaction.estimatePrompt(loaded)
-        const compacted = yield* compaction.compact({ reason: "auto", context: loaded, estimate })
-        if (compacted.status === "failed") return yield* new StepFailedError({ error: compacted.error })
+        // A routing hook's ask to compact first is honored once per Step; a later ask in the Step is ignored.
+        const force = loaded.model.compact === true && !forced
+        if (force) forced = true
+        const compacted = yield* compaction.compact({
+          reason: "auto",
+          context: loaded,
+          estimate,
+          ...(force ? { force } : {}),
+        })
+        // A compaction only asked for fails without failing the Step: the request goes on uncompacted.
+        if (compacted.status === "failed" && force)
+          yield* Effect.logWarning("compaction a routing hook asked for failed; sending uncompacted", {
+            sessionID,
+            error: compacted.error,
+          })
+        else if (compacted.status === "failed") return yield* new StepFailedError({ error: compacted.error })
         if (compacted.status === "completed") {
           assistantMessageID = SessionMessage.ID.create()
           reroute()

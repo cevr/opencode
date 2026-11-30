@@ -244,6 +244,8 @@ const makeRunnerState = (compaction?: SessionRunnerModel.Resolved["compaction"])
     currentModel: model,
     compaction,
     modelResolveHook: resolvesModel,
+    // Which of a Step's resolutions ask to compact first (`SessionModelResolve.compact`): none, the first, or every one.
+    compactAsks: "never" as "never" | "once" | "always",
     systemBaseline: "Initial context",
     systemRemoved: false,
     systemUnavailable: false,
@@ -366,17 +368,20 @@ const layer = Layer.unwrap(
             origin: "explicit" as const,
           }
         }),
-      resolve: (session) =>
+      resolve: (session, _available, request) =>
         state.modelResolveHook.pipe(
-          Effect.map(() => {
+          Effect.map((): SessionRunnerModel.Resolved => {
             const selected = session.model?.id === "replacement" ? replacementModel : state.currentModel
-            return SessionRunnerModel.resolved(selected, {
+            const resolved = SessionRunnerModel.resolved(selected, {
               capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
               cost: [],
               limit: modelLimits.get(String(selected.id)) ?? defaultModelLimit,
               variant: session.model?.variant,
               compaction: state.compaction,
             })
+            if (!request.step || state.compactAsks === "never") return resolved
+            if (state.compactAsks === "once") state.compactAsks = "never"
+            return { ...resolved, compact: true }
           }),
         ),
     })
@@ -3136,6 +3141,80 @@ describe("SessionRunnerLLM", () => {
       "session.compaction.started.1:auto",
       "session.compaction.failed.1:auto",
     ])
+  })
+
+  const askedToCompact = (s: Scenario, asks: "never" | "once" | "always") =>
+    Effect.gen(function* () {
+      yield* s.llm.push(TestLLM.text("Earlier answer", `text-ask-${asks}-history`))
+      yield* s.runPrompt("Earlier question")
+      s.requests.length = 0
+      s.compactAsks = asks
+    })
+
+  scenario("compacts before a Step's request when its route asks, and the request carries the summary", function* (s) {
+    yield* askedToCompact(s, "once")
+    yield* s.llm.push(
+      TestLLM.text("## Objective\n- Asked summary", "text-ask-once-summary"),
+      TestLLM.text("After", "text-ask-once-after"),
+    )
+
+    yield* s.runPrompt("Next")
+
+    expect(s.requests).toHaveLength(2)
+    expect(userTexts(s.requests[0]!).at(-1)).toContain("## Objective")
+    expect(userTexts(s.requests[1]!)[0]).toContain("<summary>\n## Objective\n- Asked summary\n</summary>")
+    expect(JSON.stringify(s.requests[1]!.messages)).not.toContain("Earlier answer")
+    expect(yield* recordedCompactionReasons(sessionID)).toEqual([
+      "session.compaction.started.1:auto",
+      "session.compaction.ended.1:auto",
+    ])
+  })
+
+  scenario("compacts once in a Step whose route asks again after the compaction", function* (s) {
+    yield* askedToCompact(s, "always")
+    yield* s.llm.push(
+      TestLLM.text("## Objective\n- Asked summary", "text-ask-always-summary"),
+      TestLLM.text("After", "text-ask-always-after"),
+    )
+
+    yield* s.runPrompt("Next")
+
+    expect(s.requests).toHaveLength(2)
+    expect(userTexts(s.requests[1]!)[0]).toContain("<summary>\n## Objective\n- Asked summary\n</summary>")
+    expect(yield* recordedCompactionReasons(sessionID)).toEqual([
+      "session.compaction.started.1:auto",
+      "session.compaction.ended.1:auto",
+    ])
+  })
+
+  scenario("sends the Step's request uncompacted when the compaction its route asked for fails", function* (s) {
+    yield* askedToCompact(s, "once")
+    yield* s.llm.push(
+      TestLLM.failAfter(providerRejected({ message: "Unsupported parameter: max_output_tokens" })),
+      TestLLM.text("After", "text-ask-failed-after"),
+    )
+
+    yield* s.runPrompt("Next")
+
+    expect(s.requests).toHaveLength(2)
+    expect(JSON.stringify(s.requests[1]!.messages)).toContain("Earlier answer")
+    expect(userTexts(s.requests[1]!).at(-1)).toContain("Next")
+    expect(yield* recordedCompactionReasons(sessionID)).toEqual([
+      "session.compaction.started.1:auto",
+      "session.compaction.failed.1:auto",
+    ])
+    expect((yield* s.messages)[0]).toMatchObject({ type: "assistant" })
+  })
+
+  scenario("compacts nothing when no route asks", function* (s) {
+    yield* askedToCompact(s, "never")
+    yield* s.llm.push(TestLLM.text("After", "text-ask-never-after"))
+
+    yield* s.runPrompt("Next")
+
+    expect(s.requests).toHaveLength(1)
+    expect(JSON.stringify(s.requests[0]!.messages)).toContain("Earlier answer")
+    expect(yield* recordedCompactionReasons(sessionID)).toEqual([])
   })
 
   scenario("runs manual compaction at the next step boundary before queued prompts", function* (s) {

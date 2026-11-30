@@ -44,7 +44,10 @@ export class RouteDeferred extends Schema.TaggedError<RouteDeferred>()("SessionR
 }
 
 export type Error = ModelNotSelectedError | ModelUnavailableError | ModelResolver.Error | RouteDeferred
-export type Resolved = ModelResolver.Resolved
+export type Resolved = ModelResolver.Resolved & {
+  /** A routing hook asked to compact before this Step's request (`SessionModelResolve.compact`); Steps only. */
+  readonly compact?: true
+}
 
 export interface Selected {
   /** The catalog entry, absent when the Session's stored selection is not offered here. */
@@ -155,6 +158,9 @@ const layer = Layer.effect(
         })
         if (request.step && event.defer)
           return yield* new RouteDeferred({ model: event.model, reason: event.defer.reason, until: event.defer.until })
+        // A Step a hook asks to compact first carries the ask to the runner, which honors it once per Step.
+        const marked = (resolved: Resolved): Resolved =>
+          request.step && event.compact ? { ...resolved, compact: true } : resolved
         // An attempt that may have reached its provider retries there: an ambiguous send never moves providers.
         const previous = request.step?.previous
         const model =
@@ -166,19 +172,19 @@ const layer = Layer.effect(
             kept: model,
           })
         if (model.providerID === ref.providerID && model.id === ref.id && model.variant === ref.variant) {
-          if (selected.info) return yield* resolver.resolveModel(selected.info, selected.variant)
+          if (selected.info) return marked(yield* resolver.resolveModel(selected.info, selected.variant))
           return yield* new ModelUnavailableError({ providerID: ref.providerID, modelID: ref.id })
         }
         // The selection's provider may serve a model hidden from the picker. Another provider serves only a model it
         // offers here, with its own credentials and hooks, since the request is built for the model it resolves to.
         if (model.providerID === ref.providerID) {
           const resolved = yield* resolver.resolve(model)
-          if (resolved) return resolved
+          if (resolved) return marked(resolved)
         } else {
           const offered = (yield* available()).find(
             (item) => item.providerID === model.providerID && item.id === model.id,
           )
-          if (offered) return yield* resolver.resolveModel(offered, model.variant)
+          if (offered) return marked(yield* resolver.resolveModel(offered, model.variant))
         }
         return yield* new ModelUnavailableError({ providerID: model.providerID, modelID: model.id })
       }),

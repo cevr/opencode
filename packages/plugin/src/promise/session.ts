@@ -126,7 +126,11 @@ export interface SessionRouteRefuse {
  * Auto use it.
  *
  * The runner's primary requests carry `step` and, before anything is built, may set `defer` to hold the Step (see
- * {@link SessionRouteDefer}); `defer` is ignored on other requests. Experimental.
+ * {@link SessionRouteDefer}); `defer` is ignored on other requests. A primary request with `step` may also set
+ * `compact` to compact the Session before the request is built: an automatic compaction whatever the context's size,
+ * after which routing runs again for the same Step (with the compacted history). It is honored once per Step, a
+ * later `compact` in the same Step is ignored, and a compaction that fails leaves the request to go uncompacted.
+ * `compact` is ignored on other requests. Experimental.
  */
 export interface SessionModelResolve {
   readonly sessionID: Session.ID
@@ -137,6 +141,7 @@ export interface SessionModelResolve {
   readonly step?: SessionRouteStep
   model: Model.Ref
   defer?: SessionRouteDefer
+  compact?: true
 }
 
 export interface SessionModelRequest {
