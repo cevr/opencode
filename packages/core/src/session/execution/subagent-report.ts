@@ -1,6 +1,7 @@
 export * as SubagentReport from "./subagent-report.js"
 
 import { Automation } from "@opencode/schema/automation"
+import { CodeModeAgents } from "../../codemode/agents.js"
 import { Effect, Result } from "effect"
 import type { Bus } from "../../bus.js"
 import type { Database } from "../../database/database.js"
@@ -178,11 +179,14 @@ export const make = (deps: Deps) => {
     periods.delete(sessionID)
     const jobState = yield* deps.jobs.prepareSubagentReport(sessionID, period?.boundGeneration)
     const initial = yield* deps.store.get(sessionID)
-    // An automation run's child finishes quietly; only a follow-up the parent sent through a Job reports back.
+    // An automation run's child or a Code Mode agent() child finishes quietly; only a follow-up the parent sent through a Job reports back.
     // A stopped child's later periods, woken by its owner or a stray notice, are not its parent's to hear.
     if (
       jobState.mode === "none" &&
-      (!initial?.parentID || Automation.isRunSession(sessionID) || (yield* deps.stopped(sessionID)))
+      (!initial?.parentID ||
+        Automation.isRunSession(sessionID) ||
+        CodeModeAgents.sessionMarker(sessionID, initial.metadata) !== undefined ||
+        (yield* deps.stopped(sessionID)))
     ) {
       return {
         commit: () => deps.store.release(sessionID),

@@ -1,7 +1,7 @@
 import { expect } from "bun:test"
 import { Effect, Layer } from "effect"
 import { HttpClientRequest } from "effect/http"
-import { ai, ImageClient, LLMEvent, Media, Message, ToolDefinition } from "../../src/effect.js"
+import { AI, ai, LLMEvent, Media, Message, ToolDefinition } from "../../src/effect.js"
 import { Meta } from "../../src/providers/meta.js"
 import { MetaMessages } from "../../src/protocols/meta-messages.js"
 import { AnthropicMessages } from "../../src/protocols/anthropic-messages.js"
@@ -75,7 +75,7 @@ it.effect("Meta Images preserves request overlays, bearer auth, JSON edit inputs
       model: Meta.configure({
         apiKey: "fixture",
         baseURL: "https://gateway.example/v1",
-        headers: { "x-client": "test" },
+        http: { headers: { "x-client": "test" } },
       }).image("muse-image-1.0"),
       prompt: "Edit",
       images: [Media.bytes(Uint8Array.from([1, 2, 3]), "image/png")],
@@ -96,7 +96,7 @@ it.effect("Meta Images preserves request overlays, bearer auth, JSON edit inputs
     })
   }).pipe(
     Effect.provide(
-      ImageClient.layer.pipe(
+      AI.layer.pipe(
         Layer.provide(
           dynamicResponse((input) =>
             Effect.gen(function* () {
@@ -138,9 +138,7 @@ it.effect("Meta Images validates the final output format before sending the requ
     expect(error.reason._tag).toBe("InvalidRequest")
   }).pipe(
     Effect.provide(
-      ImageClient.layer.pipe(
-        Layer.provide(dynamicResponse(() => Effect.die("Invalid image requests must not reach HTTP"))),
-      ),
+      AI.layer.pipe(Layer.provide(dynamicResponse(() => Effect.die("Invalid image requests must not reach HTTP")))),
     ),
   ),
 )

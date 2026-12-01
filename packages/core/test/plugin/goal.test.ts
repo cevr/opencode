@@ -397,7 +397,7 @@ describe("goal plugin", () => {
           const step = calls--
           const tokens = step === 1 ? 174_000 : 20_000
           return TestLLM.complete(
-            { reason: { normalized: "tool-calls" }, usage: { inputTokens: tokens, nonCachedInputTokens: tokens } },
+            { reason: "tool-calls", usage: { inputTokens: tokens, nonCachedInputTokens: tokens } },
             LLMEvent.toolCall({ id: `counting-call-${step}`, name: "missing_tool", input: {} }),
           )
         }
