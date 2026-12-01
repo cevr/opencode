@@ -14,6 +14,7 @@ import { Automation } from "../automation.js"
 import { Command } from "../command.js"
 import { Credential } from "../credential.js"
 import { Environment } from "../environment/index.js"
+import { ExternalAgent } from "../external-agent.js"
 import { Bus } from "../bus.js"
 import { Integration } from "../integration.js"
 import { IntegrationConnection } from "../integration/connection.js"
@@ -57,6 +58,7 @@ const isPublicEvent = (event: Event.Payload): event is EventManifest.ServerEvent
 export const make = Effect.fn("PluginHost.make")(function* (plugin: Pick<Interface, "list">, pluginID: string) {
   const app = yield* App.Service
   const agents = yield* Agent.Service
+  const externalAgents = yield* ExternalAgent.Service
   const artifacts = yield* Artifact.Service
   const automations = yield* Automation.Service
   const aisdk = yield* AISDK.Service
@@ -174,6 +176,7 @@ export const make = Effect.fn("PluginHost.make")(function* (plugin: Pick<Interfa
             remove: (id) => editor.remove(Agent.ID.make(id)),
           })
         }),
+      external: externalAgents.register,
     },
     aisdk: {
       hook: (name, callback, options) => {
@@ -703,6 +706,7 @@ export const make = Effect.fn("PluginHost.make")(function* (plugin: Pick<Interfa
 export const requirements = LayerNode.group([
   App.node,
   Agent.node,
+  ExternalAgent.node,
   Artifact.node,
   AISDK.node,
   Automation.node,

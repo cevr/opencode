@@ -1,5 +1,6 @@
 import { Context, Effect, Layer } from "effect"
 import { Agent } from "./agent.js"
+import { ExternalAgent } from "./external-agent.js"
 import { App } from "./app.js"
 import { Artifact } from "./artifact.js"
 import { AISDK } from "./aisdk.js"
@@ -70,6 +71,7 @@ const nodes = [
   Config.node,
   Flag.node,
   Agent.node,
+  ExternalAgent.node,
   Artifact.node,
   Command.node,
   Reference.node,

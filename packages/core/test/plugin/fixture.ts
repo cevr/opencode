@@ -9,6 +9,7 @@ import { Config } from "@opencode/core/config"
 import { Credential } from "@opencode/core/credential"
 import { Database } from "@opencode/core/database/database"
 import { Environment } from "@opencode/core/environment/index"
+import { ExternalAgent } from "@opencode/core/external-agent"
 import { FileAccess } from "@opencode/core/file-access"
 import { Flag } from "@opencode/core/flag"
 import { LayerNodePlatform } from "@opencode/util/effect/app-node-platform"
@@ -128,6 +129,7 @@ export const makePluginTestLayer = (
       LayerNodePlatform.httpClient,
       Plugin.node,
       Agent.node,
+      ExternalAgent.node,
       Artifact.node,
       AISDK.node,
       Automation.node,

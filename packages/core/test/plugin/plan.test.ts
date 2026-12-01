@@ -34,6 +34,7 @@ const run = Effect.fnUntraced(function* () {
         get: () => Effect.die("unused agent.get"),
         list: () => Effect.die("unused agent.list"),
         reload: () => Effect.die("unused agent.reload"),
+        external: () => Effect.die("unused agent.external"),
         transform: (callback) => {
           callback({
             list: () => [planAgent],
@@ -91,7 +92,9 @@ describe("plan plugin instructions", () => {
       const instructions = planAgent.instructions
       if (typeof instructions !== "object") return yield* Effect.die("expected selected and unselected instructions")
       expect(instructions.selected).toContain("You are in Plan mode")
-      expect(instructions.selected).toContain("Do not create or update plan files unless the user explicitly asks you to")
+      expect(instructions.selected).toContain(
+        "Do not create or update plan files unless the user explicitly asks you to",
+      )
       expect(instructions.selected).toContain(planDirectory)
       expect(instructions.selected).toContain("Do not modify any other files")
       expect(instructions.unselected).toContain("You are no longer the Plan agent, so you are NO LONGER in Plan mode")

@@ -16,6 +16,8 @@ import { Location } from "@opencode/core/location"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { Plugin } from "@opencode/core/plugin"
 import { PluginSupervisor } from "@opencode/core/plugin/supervisor"
+import { ExternalAgent as ExternalAgents } from "@opencode/core/external-agent"
+import type { ExternalAgent } from "@opencode/plugin/effect/agent"
 import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
@@ -50,6 +52,7 @@ import { offlineModels } from "./fixture/models"
 import { tmpdirScoped } from "./fixture/tmpdir"
 import { testEffect } from "./lib/effect"
 import { executeTool, registerToolPlugin, toolIdentity } from "./lib/tool"
+import { host } from "./plugin/host"
 
 const e2e = testEffect(Layer.empty)
 
@@ -820,6 +823,144 @@ describe("subagent idle reports end to end", () => {
         expect(errors).toEqual([])
       }).pipe(Effect.provide(Logger.layer([logger])))
     },
+    30_000,
+  )
+})
+
+describe("external agent kinds", () => {
+  type Harness = Effect.Success<ReturnType<typeof harness>>
+
+  /** Registers `agy` through the plugin API, as a plugin's own effect would; the host maps it to its location's registry. */
+  const registerAgy = (h: Harness, run: ExternalAgent["run"]) =>
+    ExternalAgents.Service.pipe(
+      Effect.provide(h.locations.get(h.location)),
+      Effect.map((externals) => host({ agent: { ...host().agent, external: externals.register } })),
+      Effect.flatMap((ctx) => ctx.agent.external({ id: "agy", description: "An Antigravity worker", run })),
+    )
+
+  const parentAcks = script({ build: [TestLLM.text("parent ack", "parent-1"), TestLLM.text("parent ack", "parent-2")] })
+
+  e2e.live(
+    "an external agent starts through the subagent tool and its final message reaches the parent once",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* harness()
+        const prompts: string[] = []
+        yield* registerAgy(h, (turn) =>
+          Effect.sync(() => prompts.push(turn.prompt)).pipe(
+            Effect.andThen(turn.text("agy ")),
+            Effect.andThen(turn.text("answer")),
+          ),
+        )
+        yield* h.llm.serve(parentAcks)
+
+        const launched = yield* h.call("call-agy", { agent: "agy" })
+        expect(launched).toMatchObject({ status: "completed", metadata: { status: "running" } })
+        const childID = outputSessionID(launched.metadata)
+        yield* waitForReports(h, h.parent.id, 1)
+        yield* h.sessions.wait(childID)
+        yield* h.sessions.wait(h.parent.id)
+
+        expect(prompts).toEqual(["You are a subagent spawned by another session.\nreview this"])
+        expect(yield* deliveredReports(h, h.parent.id)).toMatchObject([
+          {
+            text: `<background-result kind="subagent" sessionID="${childID}" state="completed" description="review">\nagy answer\n</background-result>`,
+            metadata: { source: "subagent", childID, agent: "agy", state: "completed" },
+          },
+        ])
+        expect((yield* h.llm.requests()).filter((request) => request.model.id === "agy")).toEqual([])
+        const listed = yield* Agent.Service.use((agents) => agents.get(Agent.ID.make("agy"))).pipe(
+          Effect.provide(h.locations.get(h.location)),
+        )
+        expect(listed).toMatchObject({ mode: "subagent", description: "An Antigravity worker" })
+      }),
+    30_000,
+  )
+
+  e2e.live(
+    "stop reaches the runner",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* harness()
+        const started = yield* Deferred.make<void>()
+        const stopped = yield* Deferred.make<void>()
+        yield* registerAgy(h, () =>
+          Deferred.succeed(started, undefined).pipe(
+            Effect.andThen(Effect.never),
+            Effect.onInterrupt(() => Deferred.succeed(stopped, undefined)),
+          ),
+        )
+        yield* h.llm.serve(parentAcks)
+
+        const launched = yield* h.call("call-agy", { agent: "agy" })
+        const childID = outputSessionID(launched.metadata)
+        yield* Deferred.await(started)
+        expect(yield* h.sessions.stop(childID)).toBe(true)
+        expect(yield* Deferred.await(stopped).pipe(Effect.timeoutOption("5 seconds"))).toMatchObject({ _tag: "Some" })
+      }),
+    30_000,
+  )
+
+  e2e.live(
+    "a latched start runs the external agent on the child the latch made",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* harness()
+        const sessions: string[] = []
+        yield* registerAgy(h, (turn) =>
+          Effect.sync(() => sessions.push(turn.sessionID)).pipe(Effect.andThen(turn.text("opened"))),
+        )
+        yield* h.llm.serve(parentAcks)
+        // The wakes keep a latch by making the child; when it opens, the subagent tool starts it by its sessionID.
+        const child = yield* h.sessions.create({ parentID: h.parent.id, title: "review", agent: Agent.ID.make("agy") })
+
+        const opened = yield* h.call("call-open", { agent: "agy", sessionID: child.id })
+        expect(opened).toMatchObject({ status: "completed", metadata: { sessionID: child.id, status: "running" } })
+        yield* waitForReports(h, h.parent.id, 1)
+
+        expect(sessions).toEqual([child.id])
+        expect((yield* deliveredReports(h, h.parent.id))[0]?.text).toContain("opened")
+      }),
+    30_000,
+  )
+
+  e2e.live(
+    "a runner's hold shows as the step's routing hold",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* harness()
+        const retries = yield* Context.get(h.context, Bus.Service)
+          .subscribe(SessionEvent.RetryScheduled)
+          .pipe(Stream.runHead, Effect.forkScoped({ startImmediately: true }))
+        yield* registerAgy(h, (turn) =>
+          turn
+            .hold({ reason: "agy is out of quota", until: Date.now() + 100 })
+            .pipe(Effect.andThen(turn.text("after the hold"))),
+        )
+        yield* h.llm.serve(parentAcks)
+
+        yield* h.call("call-agy", { agent: "agy" })
+        yield* waitForReports(h, h.parent.id, 1)
+
+        expect(yield* Fiber.join(retries)).toMatchObject({
+          _tag: "Some",
+          value: { data: { error: { type: "route.deferred", message: "agy is out of quota" } } },
+        })
+        expect((yield* deliveredReports(h, h.parent.id))[0]?.text).toContain("after the hold")
+      }),
+    30_000,
+  )
+
+  e2e.live(
+    "a name no plugin registered is still refused",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* harness()
+        expect(yield* h.call("call-nobody", { agent: "nobody" })).toMatchObject({
+          status: "error",
+          error: { message: "Unknown agent: nobody" },
+        })
+      }),
     30_000,
   )
 })

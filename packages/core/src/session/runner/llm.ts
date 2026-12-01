@@ -1,15 +1,17 @@
 export * as SessionRunnerLLM from "./llm.js"
 
-import { Message } from "@opencode/ai/effect"
+import { LLMEvent, Message } from "@opencode/ai/effect"
 import { and, desc, eq, inArray, sql } from "drizzle-orm"
 import { Cause, Clock, Duration, Effect, Exit, FiberMap, Layer } from "effect"
 import type { SessionRouteStep } from "@opencode/plugin/effect/session"
 import type { Agent } from "@opencode/schema/agent"
-import type { Model } from "@opencode/schema/model"
+import { Model } from "@opencode/schema/model"
+import { Provider } from "@opencode/schema/provider"
 import { Database } from "../../database/database.js"
 import { Bus } from "../../bus.js"
 import { CodeModeAgents } from "../../codemode/agents.js"
 import { Environment } from "../../environment/index.js"
+import { ExternalAgent } from "../../external-agent.js"
 import { Flag } from "../../flag.js"
 import { LocationLifecycle } from "../../location-lifecycle.js"
 import { Environments } from "../../environment/environments.js"
@@ -43,6 +45,8 @@ import { ToolOutput } from "../../tool-output.js"
 import { Plugin } from "../../plugin.js"
 import { PluginHooks } from "../../plugin/hooks.js"
 import { MAX_STEPS_PROMPT } from "./max-steps.js"
+import { createLLMEventPublisher } from "./publish-llm-event.js"
+import { Money } from "@opencode/schema/money"
 
 const CONTINUE_AFTER_OUTPUT_LIMIT =
   "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces."
@@ -81,6 +85,7 @@ const layer = Layer.effect(
     const steps = yield* SessionStep.make
     const cwd = yield* SessionCwd.make
     const pty = yield* PersistentPty.Service
+    const externals = yield* ExternalAgent.Service
     // Title generation starts once input is visible and must not delay model execution.
     const titles = yield* FiberMap.make<SessionSchema.ID, void, never>()
 
@@ -290,7 +295,10 @@ const layer = Layer.effect(
         })
         const next = yield* advanceToStep(begin)
         if (next._tag !== "Ready") return next
-        const continuing = yield* runStep(next.selection, step, next.state, input.interruption)
+        const external = externals.runner(next.selection.agent.id)
+        const continuing = external
+          ? yield* runExternal(next.selection, external, next.state)
+          : yield* runStep(next.selection, step, next.state, input.interruption)
         // Completed: the next Step routes on its own.
         yield* SessionStepRoute.clear(db, [sessionID])
         step++
@@ -305,7 +313,10 @@ const layer = Layer.effect(
     ) {
       // Plugins can reload mid-turn; each step and retry must read the settled agents, models and skills.
       yield* plugins.awaitActivation
-      const selected = yield* context.select(sessionID, { step: route })
+      // An external agent's Step never reaches a model, so it is not routed.
+      const agent = (yield* store.get(sessionID))?.agent
+      const external = agent !== undefined && externals.runner(agent) !== undefined
+      const selected = yield* context.select(sessionID, external ? undefined : { step: route })
       // A blocked initial instruction baseline must leave admitted input pending.
       yield* InstructionState.prepare(db, bus, selected.instructions, sessionID)
       return selected
@@ -337,6 +348,88 @@ const layer = Layer.effect(
         error: { type: "route.deferred", message: hold.reason },
       })
       if (hold.until > now) yield* Effect.sleep(Duration.millis(hold.until - now))
+    })
+
+    /**
+     * One Step of an external agent: its plugin's runner, called in place of the model loop. The reply streams through
+     * the Step's publisher as a model's text does, a hold waits as a routing hold does, and a stop interrupts the runner.
+     * The turn ends with the Step: an external agent never asks for a continuation.
+     */
+    const runExternal = Effect.fn("SessionRunner.runExternal")(function* (
+      selection: SessionContext.Selection,
+      run: ExternalAgent.Run,
+      state: StepState,
+    ) {
+      const session = selection.session
+      const sessionID = session.id
+      const agent = selection.agent.id
+      const model =
+        session.model ?? Model.Ref.make({ providerID: Provider.ID.make("external"), id: Model.ID.make(agent) })
+      const prompt = turnInput(yield* store.context(sessionID))
+      const publisher = createLLMEventPublisher(bus, {
+        sessionID,
+        agent,
+        model,
+        providerMetadataKey: "external",
+        started: yield* Clock.currentTimeMillis,
+        assistantMessageID: state.message,
+      })
+      const id = "external"
+      let writing = false
+      let holds = state.holds
+      const turn = {
+        sessionID,
+        parentID: session.parentID,
+        agent,
+        prompt,
+        text: (delta: string) =>
+          Effect.gen(function* () {
+            if (!writing) yield* publisher.publish(LLMEvent.textStart({ id }))
+            writing = true
+            yield* publisher.publish(LLMEvent.textDelta({ id, text: delta }))
+          }),
+        hold: (input: { readonly reason: string; readonly until: number }) =>
+          Effect.suspend(() =>
+            awaitHold(sessionID, { message: state.message, holds: ++holds }, { ...input, agent, model }),
+          ),
+      }
+      return yield* Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          const exit = yield* restore(run(turn)).pipe(Effect.exit)
+          const interrupted = Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause)
+          // Stopped before it wrote anything: nothing is recorded, as for a model Step stopped before its request.
+          if (interrupted && !publisher.hasStarted()) return yield* Effect.interrupt
+          yield* publisher.flush()
+          if (Exit.isSuccess(exit)) {
+            const used = exit.value ?? {}
+            yield* publisher.streamed()
+            yield* bus.publish(SessionEvent.Step.Ended, {
+              sessionID,
+              assistantMessageID: yield* publisher.startAssistant(),
+              finish: "stop",
+              cost: Money.USD.make(used.cost ?? 0),
+              tokens: {
+                input: used.inputTokens ?? 0,
+                output: used.outputTokens ?? 0,
+                reasoning: 0,
+                cache: { read: 0, write: 0 },
+              },
+            })
+            return false
+          }
+          const failure = Exit.findErrorOption(exit)
+          const error = interrupted
+            ? { type: "aborted", message: "Step interrupted" }
+            : {
+                type: "external",
+                message: failure._tag === "Some" ? failure.value.message : Cause.pretty(exit.cause),
+              }
+          yield* publisher.failAssistant(error)
+          yield* publisher.publishStepFailure()
+          if (interrupted) return yield* Effect.interrupt
+          return yield* new StepFailedError({ error })
+        }),
+      )
     })
 
     const runStep = Effect.fn("SessionRunner.runStep")(function* (
@@ -654,11 +747,20 @@ const layer = Layer.effect(
   }),
 )
 
+/** What a turn delivers to an external agent: the user messages since the last reply, or the latest one. */
+const turnInput = (messages: ReadonlyArray<SessionMessage.Info>) => {
+  const users = messages.filter((message) => message.type === "user")
+  const last = messages.findLastIndex((message) => message.type === "assistant")
+  const fresh = users.filter((message) => messages.indexOf(message) > last)
+  return (fresh.length > 0 ? fresh : users.slice(-1)).map((message) => message.text).join("\n\n")
+}
+
 export const node = makeLocationNode({
   service: Service,
   layer,
   deps: [
     Bus.node,
+    ExternalAgent.node,
     Environment.node,
     Flag.node,
     LocationLifecycle.node,

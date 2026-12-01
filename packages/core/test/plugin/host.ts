@@ -43,6 +43,7 @@ export function host(overrides: Overrides = {}): Plugin.Context {
       list: () => Effect.die("unused agent.list"),
       transform: () => Effect.die("unused agent.transform"),
       reload: () => Effect.die("unused agent.reload"),
+      external: () => Effect.die("unused agent.external"),
     },
     aisdk: overrides.aisdk ?? {
       hook: () => Effect.die("unused aisdk.hook"),
@@ -252,6 +253,7 @@ export function agentHost(agent: Agent.Interface): Plugin.Context["agent"] {
           remove: (id) => editor.remove(Agent.ID.make(id)),
         }),
       ),
+    external: () => Effect.die("unused agent.external"),
   }
 }
 
