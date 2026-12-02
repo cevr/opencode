@@ -40,7 +40,7 @@ export const commandLayer = (replacements: LayerNode.Replacements = [], file?: s
         Global.node.replace(tempGlobalLayer),
         offlineModels,
         Watcher.node.replace(Watcher.configured({ enabled: false })),
-        LayerNodePlatform.llmClient.replace(llm),
+        LayerNodePlatform.aiClient.replace(llm),
         SessionRunnerModel.node.replace(
           Layer.succeed(SessionRunnerModel.Service, {
             select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),

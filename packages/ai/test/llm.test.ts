@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { Effect, Schema, Stream } from "effect"
-import { ai, CacheHint, GENERATION_KEYS, LLMEvent, LLMResponse, ToolEntry, ToolNamespace } from "../src/effect.js"
+import { ai, CacheHint, GenerationOptions, type LLM, StreamEvent, ToolEntry, ToolNamespace } from "../src/effect.js"
 import { OpenAI } from "../src/providers.js"
 import * as OpenAIChat from "../src/protocols/openai-chat.js"
 import * as OpenAIResponses from "../src/protocols/openai-responses.js"
@@ -9,10 +9,10 @@ import {
   LanguageModel,
   SystemMessage,
   ToolCallPart,
-  ToolChoice,
   ToolDefinition,
   ToolResultPart,
   UserMessage,
+  LLMResponse,
 } from "../src/schema/index.js"
 import { fixedResponse } from "./lib/http.js"
 import { sseEvents } from "./lib/sse.js"
@@ -111,7 +111,7 @@ describe("llm constructors", () => {
   })
 
   test("lists the portable knobs", () => {
-    expect([...GENERATION_KEYS]).toEqual([
+    expect(Object.keys(GenerationOptions.fields)).toEqual([
       "maxTokens",
       "temperature",
       "topP",
@@ -197,30 +197,17 @@ describe("llm constructors", () => {
     expect(request.http).toBeUndefined()
   })
 
-  test("builds tool choices from names and tools", () => {
-    const tool = ToolDefinition.make({ name: "lookup", description: "Lookup data", inputSchema: { type: "object" } })
+  test("reads tool choice strings only as modes", () => {
+    const model = LanguageModel.make({ id: "fake-model", provider: "fake", route: chatRoute })
+    const choose = (toolChoice: LLM.LLMRequestInput["toolChoice"]) =>
+      ai.request({ model, prompt: "Use tools if needed.", toolChoice }).toolChoice
 
-    expect(tool).toBeInstanceOf(ToolDefinition)
-    expect(ToolChoice.make("lookup")).toEqual(new ToolChoice({ type: "tool", name: "lookup" }))
-    expect(ToolChoice.named("required")).toEqual(new ToolChoice({ type: "tool", name: "required" }))
-    expect(ToolChoice.make(tool)).toEqual(new ToolChoice({ type: "tool", name: "lookup" }))
-  })
-
-  test("builds tool choice modes from reserved strings", () => {
-    expect(ToolChoice.make("auto")).toEqual(new ToolChoice({ type: "auto" }))
-    expect(ToolChoice.make("none")).toEqual(new ToolChoice({ type: "none" }))
-    expect(ToolChoice.make("required")).toEqual(new ToolChoice({ type: "required" }))
-    expect(
-      ai.request({
-        model: LanguageModel.make({
-          id: "fake-model",
-          provider: "fake",
-          route: chatRoute,
-        }),
-        prompt: "Use tools if needed.",
-        toolChoice: "required",
-      }).toolChoice,
-    ).toEqual(new ToolChoice({ type: "required" }))
+    expect(choose("auto")).toEqual({ type: "auto" })
+    expect(choose("none")).toEqual({ type: "none" })
+    expect(choose("required")).toEqual({ type: "required" })
+    expect(choose({ type: "tool", name: "required" })).toEqual({ type: "tool", name: "required" })
+    // @ts-expect-error a string is always a mode
+    expect(() => choose("lookup")).toThrow('force a tool with { type: "tool", name: "lookup" }')
   })
 
   test("builds assistant tool calls and tool result messages", () => {
@@ -261,14 +248,14 @@ describe("llm constructors", () => {
     const request = ai.request(input)
     const generated = await Effect.runPromise(ai.generate(input).pipe(Effect.provide(layer)))
     const generatedFromRequest = await Effect.runPromise(ai.generate(request).pipe(Effect.provide(layer)))
-    expect(generated.text).toBe("Hello")
-    expect(generatedFromRequest.text).toBe(generated.text)
+    expect(Message.text(generated.message)).toBe("Hello")
+    expect(Message.text(generatedFromRequest.message)).toBe(Message.text(generated.message))
 
     const streamed = await Effect.runPromise(ai.stream(input).pipe(Stream.runCollect, Effect.provide(layer)))
     const streamedFromRequest = await Effect.runPromise(
       ai.stream(request).pipe(Stream.runCollect, Effect.provide(layer)),
     )
-    expect(Array.from(streamed).some(LLMEvent.is.textDelta)).toBe(true)
+    expect(Array.from(streamed).some((event) => event.type === "text-delta")).toBe(true)
     expect(streamedFromRequest).toEqual(streamed)
   })
 

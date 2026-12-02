@@ -7,19 +7,6 @@ import type { NativeTransactionSqlClient } from "./drizzle/effect-sqlite/session
 
 const ATTR_DB_SYSTEM_NAME = "db.system.name"
 
-const TypeId = "~@opencode/core/database/SqliteWorkerd" as const
-type TypeId = typeof TypeId
-
-// Durable Object SQLite only allowlists introspection pragmas; journal_mode,
-// synchronous, busy_timeout and cache_size all throw, and foreign keys are
-// already enforced by default (SQLITE_DEFAULT_FOREIGN_KEYS=1).
-export const supportsTuningPragmas = false
-
-// Durable Object SQLite rejects `PRAGMA foreign_keys`: enforcement is always
-// on (SQLITE_DEFAULT_FOREIGN_KEYS=1) and only `defer_foreign_keys` is
-// allowlisted for migrations that must relax checking inside a transaction.
-export const supportsForeignKeyToggle = false
-
 // Minimal structural types for the Durable Object storage API so this adapter
 // does not depend on @cloudflare/workers-types (whose ambient globals conflict
 // with @types/bun). Shapes match the SqlStorage and DurableObjectStorage docs.
@@ -43,17 +30,8 @@ export interface DurableObjectStorage {
   deleteAlarm?(): Promise<void>
 }
 
-interface SqliteClient extends SqlClient.SqlClient {
-  readonly [TypeId]: TypeId
-  readonly config: Config
-  readonly updateValues: never
-}
-
 interface Config {
   readonly storage: DurableObjectStorage
-  readonly spanAttributes?: Record<string, unknown>
-  readonly transformResultNames?: (str: string) => string
-  readonly transformQueryNames?: (str: string) => string
 }
 
 type Transaction = {
@@ -70,47 +48,34 @@ const transactionError = (cause: unknown, message: string) =>
 const make = (options: Config) =>
   Effect.gen(function* () {
     const native = options.storage
-
-    const compiler = Statement.makeCompilerSqlite(options.transformQueryNames)
-    const transformRows = options.transformResultNames
-      ? Statement.defaultTransforms(options.transformResultNames).array
-      : undefined
+    const compiler = Statement.makeCompilerSqlite()
 
     // SqlClient.SafeIntegers is ignored: Durable Object SQLite has no bigint
     // mode and always returns integers as numbers. Blobs come back as
     // ArrayBuffer and are normalized to Uint8Array to match the other adapters.
-    function* runIterator(query: string, params: ReadonlyArray<unknown> = []) {
-      const cursor = native.sql.exec(query, ...params)
-      const columns = cursor.columnNames
-      for (const row of cursor.raw()) {
-        const record: Record<string, unknown> = {}
-        for (let i = 0; i < columns.length; i++) {
-          const value = row[i]
-          record[columns[i]] = value instanceof ArrayBuffer ? new Uint8Array(value) : value
-        }
-        yield record
-      }
-    }
+    const normalize = (value: SqlStorageValue) => (value instanceof ArrayBuffer ? new Uint8Array(value) : value)
 
-    const run = (query: string, params: ReadonlyArray<unknown> = []) =>
+    const exec = <A>(
+      query: string,
+      params: ReadonlyArray<unknown>,
+      map: (cursor: SqlStorageCursor) => ReadonlyArray<A>,
+    ) =>
       Effect.try({
-        try: () => Array.from(runIterator(query, params)),
+        try: () => map(native.sql.exec(query, ...params)),
         catch: (cause) =>
           new SqlError({
             reason: classifySqliteError(cause, { message: "Failed to execute statement", operation: "execute" }),
           }),
       })
 
-    const runValues = (query: string, params: ReadonlyArray<unknown> = []) =>
-      Effect.try({
-        try: () =>
-          Array.from(native.sql.exec(query, ...params).raw(), (row) =>
-            row.map((value) => (value instanceof ArrayBuffer ? new Uint8Array(value) : value)),
-          ),
-        catch: (cause) =>
-          new SqlError({
-            reason: classifySqliteError(cause, { message: "Failed to execute statement", operation: "execute" }),
-          }),
+    const run = (query: string, params: ReadonlyArray<unknown>) =>
+      exec(query, params, (cursor) => {
+        const columns = cursor.columnNames
+        return Array.from(cursor.raw(), (row) => {
+          const record: Record<string, unknown> = {}
+          for (let i = 0; i < columns.length; i++) record[columns[i]] = normalize(row[i])
+          return record
+        })
       })
 
     const checked = <A>(effect: Effect.Effect<A, SqlError>) =>
@@ -120,14 +85,20 @@ const make = (options: Config) =>
         return failed ? Effect.fail(failed) : effect
       })
 
+    const execute: Connection["execute"] = (query, params, transformRows) =>
+      checked(transformRows ? Effect.map(run(query, params), transformRows) : run(query, params))
+
+    const values = (query: string, params: ReadonlyArray<unknown>) =>
+      exec(query, params, (cursor) => Array.from(cursor.raw(), (row) => row.map(normalize)))
+
+    const executeValues: Connection["executeValues"] = (query, params) => checked(values(query, params))
+
     const connection: Connection = {
-      execute: (query, params, transformRows) =>
-        checked(transformRows ? Effect.map(run(query, params), transformRows) : run(query, params)),
+      execute,
       executeRaw: (query, params) => checked(run(query, params)),
-      executeValues: (query, params) => checked(runValues(query, params)),
-      executeValuesUnprepared: (query, params) => checked(runValues(query, params)),
-      executeUnprepared: (query, params, transformRows) =>
-        checked(transformRows ? Effect.map(run(query, params), transformRows) : run(query, params)),
+      executeValues,
+      executeValuesUnprepared: executeValues,
+      executeUnprepared: execute,
       executeStream: () => Stream.die("executeStream not implemented"),
     }
 
@@ -137,17 +108,13 @@ const make = (options: Config) =>
       Effect.as(restore(semaphore.takeScoped(1)), connection),
     )
 
-    const client = (yield* SqlClient.make({
+    const client = yield* SqlClient.make({
       acquirer,
       compiler,
       transactionAcquirer,
       driver: "sqlite-do",
-      spanAttributes: [
-        ...(options.spanAttributes ? Object.entries(options.spanAttributes) : []),
-        [ATTR_DB_SYSTEM_NAME, "sqlite"],
-      ],
-      transformRows,
-    })) as SqliteClient
+      spanAttributes: [[ATTR_DB_SYSTEM_NAME, "sqlite"]],
+    })
     const transactionService = client.transactionService
     const nativeTransaction = Context.Service<Transaction>(`${transactionService.key}/workerd`)
     const ended = "Durable Object SQLite transaction has already ended"
@@ -197,7 +164,10 @@ const make = (options: Config) =>
                     (cause) => {
                       const failure = Exit.fail(
                         new SqlError({
-                          reason: classifySqliteError(cause, { message: "Failed transaction", operation: "transaction" }),
+                          reason: classifySqliteError(cause, {
+                            message: "Failed transaction",
+                            operation: "transaction",
+                          }),
                         }),
                       )
                       ready.resolve(failure)
@@ -234,8 +204,6 @@ const make = (options: Config) =>
       })
 
     return Object.assign(client, {
-      [TypeId]: TypeId,
-      config: options,
       withTransaction,
       afterCommit,
       // Durable Object SQLite rejects BEGIN/COMMIT/SAVEPOINT; consumers such

@@ -1,7 +1,7 @@
 import { expect } from "bun:test"
 import { Effect, Layer } from "effect"
 import { HttpClientRequest } from "effect/http"
-import { AI, ai, LLMEvent, Media, Message, ToolDefinition } from "../../src/effect.js"
+import { AI, ai, StreamEvent, Media, Message, ToolDefinition } from "../../src/effect.js"
 import { Meta } from "../../src/providers/meta.js"
 import { MetaMessages } from "../../src/protocols/meta-messages.js"
 import { AnthropicMessages } from "../../src/protocols/anthropic-messages.js"
@@ -9,6 +9,7 @@ import { compileRequest } from "../../src/route/client.js"
 import { it } from "../lib/effect.js"
 import { dynamicResponse, fixedResponse } from "../lib/http.js"
 import { sseEvents } from "../lib/sse.js"
+import { generateResponse } from "../lib/response.js"
 
 it.effect("Meta selects Messages and lowers native search alongside ordinary functions", () =>
   Effect.gen(function* () {
@@ -153,7 +154,7 @@ for (const streamed of [false, true]) {
           model: Meta.configure({ apiKey: "fixture" }).responses("muse-image-1.0"),
           prompt: "Draw",
         })
-        const response = yield* ai.generate(request).pipe(
+        const response = yield* generateResponse(request).pipe(
           Effect.provide(
             fixedResponse(
               sseEvents(
@@ -169,9 +170,9 @@ for (const streamed of [false, true]) {
             ),
           ),
         )
-        expect(response.events.filter(LLMEvent.is.toolResult)).toHaveLength(1)
-        expect(response.events.filter(LLMEvent.is.finish)).toHaveLength(1)
-        expect(response.events.filter(LLMEvent.is.toolResult)[0]?.result).toEqual({
+        expect(response.events.filter((event) => event.type === "tool-result")).toHaveLength(1)
+        expect(response.events.filter((event) => event.type === "finish")).toHaveLength(1)
+        expect(response.events.filter((event) => event.type === "tool-result")[0]?.result).toEqual({
           type: "content",
           value: [{ type: "file", mime: "image/png", uri: "data:image/png;base64,iVBORw0KGgo=" }],
         })

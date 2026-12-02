@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test"
+import { mkdtemp, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { Effect, Layer } from "effect"
 import { HttpClientRequest, HttpClientResponse } from "effect/http"
-import { AI, AIError, LLMEvent, Media, type FetchMiddleware } from "../src/index.js"
+import { AI, AIError, StreamEvent, Media, Message, type FetchMiddleware } from "../src/index.js"
 import { RequestExecutor } from "../src/route.js"
 import { AssemblyAI, OpenAI, XAI } from "../src/providers.js"
 import { handlerLayer } from "./lib/http.js"
@@ -26,6 +29,8 @@ type Call = (ai: Client, middleware: FetchMiddleware) => Promise<unknown> | Asyn
 
 const providerCalls: Record<string, Call> = {
   generate: (ai, middleware) => ai.generate(chat, { middleware }),
+  text: (ai, middleware) => ai.text(chat, { middleware }),
+  object: (ai, middleware) => ai.object({ ...chat, schema: { type: "object" } }, { middleware }),
   stream: (ai, middleware) => ai.stream(chat, { middleware }),
   loop: (ai, middleware) => ai.loop(chat, { middleware }),
   compact: (ai, middleware) =>
@@ -156,7 +161,7 @@ describe("fetch middleware", () => {
     await ai.dispose()
     expect(headers).toEqual(["user-1"])
     expect(seen).toEqual(["200 req_1"])
-    expect(response.text).toBe("Hello world")
+    expect(Message.text(response.message)).toBe("Hello world")
   })
 
   test("streams the response body through without buffering it", async () => {
@@ -179,7 +184,7 @@ describe("fetch middleware", () => {
     })
     const deltas: Array<string> = []
     for await (const event of ai.stream(chat, { middleware: (request, next) => next(request) })) {
-      if (!LLMEvent.is.textDelta(event)) continue
+      if (event.type !== "text-delta") continue
       deltas.push(event.text)
       break
     }
@@ -208,6 +213,73 @@ describe("fetch middleware", () => {
     expect(failure).toBe(reason)
     expect(await observed.promise).toBe(true)
     await ai.dispose()
+  })
+})
+
+describe("Media fetch middleware", () => {
+  test("a url asset downloads through its own fetch middleware, not the caller's", async () => {
+    const headers: Array<string | null> = []
+    const ai = AI.make({
+      layer: chatLayer((request) => {
+        headers.push(request.headers.get("authorization"))
+        return new Response(Uint8Array.from([1, 2, 3]))
+      }),
+    })
+    const asset = Media.url("https://cdn.test/a.png", {
+      middleware: (request, next) => {
+        request.headers.set("authorization", "Bearer asset")
+        return next(request)
+      },
+    })
+    const caller: FetchMiddleware = (request, next) => {
+      request.headers.set("authorization", "Bearer caller")
+      return next(request)
+    }
+    expect(await ai.bytes(asset, {})).toEqual(Uint8Array.from([1, 2, 3]))
+    expect(await ai.run(asset.bytes(), { middleware: caller })).toEqual(Uint8Array.from([1, 2, 3]))
+    await ai.dispose()
+    // The second read is cached, so only one download happens.
+    expect(headers).toEqual(["Bearer asset"])
+  })
+
+  test("streams a download through the middleware without buffering it", async () => {
+    const ai = AI.make({
+      layer: chatLayer(
+        () =>
+          new Response(
+            new ReadableStream({
+              start: (controller) => {
+                controller.enqueue(Uint8Array.from([1, 2]))
+                controller.enqueue(Uint8Array.from([3]))
+                controller.close()
+              },
+            }),
+          ),
+      ),
+    })
+    const unread: Array<boolean> = []
+    const asset = Media.url("https://cdn.test/a.bin", {
+      middleware: async (request, next) => {
+        const response = await next(request)
+        unread.push(response.bodyUsed)
+        return new Response(
+          response.body?.pipeThrough(
+            new TransformStream<Uint8Array, Uint8Array>({
+              transform: (chunk, controller) => controller.enqueue(chunk.map((byte) => byte * 10)),
+            }),
+          ),
+        )
+      },
+    })
+    const dir = await mkdtemp(join(tmpdir(), "ai-media-middleware-"))
+    try {
+      await ai.write(asset, join(dir, "a.bin"))
+      expect(await Bun.file(join(dir, "a.bin")).bytes()).toEqual(Uint8Array.from([10, 20, 30]))
+      expect(unread).toEqual([false])
+    } finally {
+      await rm(dir, { recursive: true })
+      await ai.dispose()
+    }
   })
 })
 

@@ -24,6 +24,7 @@ import {
   References,
   Scope,
   Semaphore,
+  Tracer,
 } from "effect"
 import { ChildProcessSpawner } from "effect/process"
 import { Bus } from "./bus.js"
@@ -112,6 +113,7 @@ const layer = Layer.effect(
             Context.add(References.MinimumLogLevel, Context.get(context, References.MinimumLogLevel)),
             // A plugin keeps time with its host: a simulated or test clock reaches its timers too.
             Context.add(Clock.Clock, Context.get(context, Clock.Clock)),
+            Context.add(Tracer.Tracer, Context.get(context, Tracer.Tracer)),
           ),
         ),
         Effect.withSpan("Plugin.load", { attributes: { "plugin.id": plugin.id } }),

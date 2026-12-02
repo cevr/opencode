@@ -128,7 +128,12 @@
 "experimental.persistentPty.remove":{"method":"DELETE","path":"/api/experimental/persistent-pty/:ptyID","fields":[["ptyID","params",false,"string"]],"body":null,"reply":"empty"},
 "experimental.persistentPty.connectToken":{"method":"POST","path":"/api/experimental/persistent-pty/:ptyID/connect-token","fields":[["ptyID","params",false,"string"],["x-opencode-ticket","headers",true,"string?"]],"body":null,"reply":"data"},
 "experimental.media.get":{"method":"GET","path":"/api/experimental/media/:hash","fields":[["hash","params",false,"string"]],"body":null,"reply":"binary"},
-"experimental.blob.get":{"method":"GET","path":"/api/experimental/blob/:id","fields":[["id","params",false,"string"]],"body":null,"reply":"binary"},
+"experimental.blob.list":{"method":"GET","path":"/api/experimental/blob","fields":[["sessionID","query",true,"string?"],["limit","query",true,"number?"],["cursor","query",true,"string?"]],"body":null,"reply":"json"},
+"experimental.blob.create":{"method":"POST","path":"/api/experimental/blob","fields":[["name","query",true,"string?"],["sessionID","query",true,"string?"],["payload","payload",false,null]],"body":"bytes","reply":"data"},
+"experimental.blob.get":{"method":"GET","path":"/api/experimental/blob/:blobID","fields":[["blobID","params",false,"string"]],"body":null,"reply":"data"},
+"experimental.blob.content":{"method":"GET","path":"/api/experimental/blob/:blobID/content","fields":[["blobID","params",false,"string"]],"body":null,"reply":"binary"},
+"experimental.blob.update":{"method":"PATCH","path":"/api/experimental/blob/:blobID","fields":[["blobID","params",false,"string"],["name","payload",true,null],["metadata","payload",true,null]],"body":"object","reply":"data"},
+"experimental.blob.remove":{"method":"DELETE","path":"/api/experimental/blob/:blobID","fields":[["blobID","params",false,"string"]],"body":null,"reply":"empty"},
 "experimental.browser.tunnel":{"method":"GET","path":"/api/experimental/browser/tunnel","fields":[],"body":null,"reply":"json"},
 "experimental.automation.create":{"method":"POST","path":"/api/experimental/automation","fields":[["sessionID","payload",true,null],["directory","payload",true,null],["name","payload",false,null],["trigger","payload",false,null],["action","payload",false,null],["expires","payload",true,null]],"body":"object","reply":"data"},
 "experimental.automation.list":{"method":"GET","path":"/api/experimental/automation","fields":[["sessionID","query",true,"string?"],["directory","query",true,"string?"]],"body":null,"reply":"data"},
@@ -148,6 +153,7 @@
 "experimental.machine.list":{"method":"GET","path":"/api/experimental/machine","fields":[],"body":null,"reply":"data"},
 "experimental.machine.add":{"method":"POST","path":"/api/experimental/machine","fields":[["name","payload",false,null],["reach","payload",false,null],["replace","payload",true,null]],"body":"object","reply":"data"},
 "experimental.machine.remove":{"method":"DELETE","path":"/api/experimental/machine/:name","fields":[["name","params",false,"string"]],"body":null,"reply":"empty"},
+"experimental.machine.update":{"method":"POST","path":"/api/experimental/machine/:name/update","fields":[["name","params",false,"string"],["version","payload",true,null],["mode","payload",true,null]],"body":"object","reply":"data"},
 "experimental.push.get":{"method":"GET","path":"/api/experimental/push","fields":[],"body":null,"reply":"data"},
 "experimental.push.device.register":{"method":"PUT","path":"/api/experimental/push/device/:deviceID","fields":[["deviceID","params",false,"string"],["callbackURL","payload",false,null],["expiresAt","payload",false,null],["publicKey","payload",false,null],["platform","payload",false,null],["name","payload",false,null],["settings","payload",true,null]],"body":"object","reply":"data"},
 "experimental.push.device.remove":{"method":"DELETE","path":"/api/experimental/push/device/:deviceID","fields":[["deviceID","params",false,"string"]],"body":null,"reply":"empty"},
@@ -188,5 +194,5 @@
 "experimental.flag.get":{"method":"GET","path":"/api/experimental/flag","fields":[["location","query",true,"{ directory: string? }?"]],"body":null,"reply":"json"},
 "config.get":{"method":"GET","path":"/api/config","fields":[["location","query",true,"{ directory: string? }?"]],"body":null,"reply":"json"},
 "config.shells":{"method":"GET","path":"/api/config/shell","fields":[],"body":null,"reply":"json"},
-"experimental.config.update":{"method":"PATCH","path":"/api/experimental/config","fields":[["shell","payload",false,null]],"body":"object","reply":"empty"}
+"experimental.config.update":{"method":"PATCH","path":"/api/experimental/config","fields":[["shell","payload",true,null],["agents","payload",true,null]],"body":"object","reply":"empty"}
 }

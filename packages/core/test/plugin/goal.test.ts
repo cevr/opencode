@@ -1,6 +1,6 @@
 import { describe, expect } from "bun:test"
 import { Deferred, Effect, Layer, Option, Schedule, Schema, Stream } from "effect"
-import { AIError, InvalidRequestError, LanguageModel, LLMEvent, type LLMRequest } from "@opencode/ai/effect"
+import { AIError, InvalidRequestError, LanguageModel, StreamEvent, type LLMRequest } from "@opencode/ai/effect"
 import { OpenAIChat } from "@opencode/ai/protocols/openai-chat"
 import { TestLLM } from "@opencode/ai/testing"
 import { Agent } from "@opencode/core/agent"
@@ -33,7 +33,7 @@ const it = testEffect(
       Global.node.replace(tempGlobalLayer),
       offlineModels,
       Watcher.node.replace(Watcher.configured({ enabled: false })),
-      LayerNodePlatform.llmClient.replace(llmLayer),
+      LayerNodePlatform.aiClient.replace(llmLayer),
       SessionRunnerModel.node.replace(
         Layer.succeed(SessionRunnerModel.Service, {
           select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
@@ -398,7 +398,7 @@ describe("goal plugin", () => {
           const tokens = step === 1 ? 174_000 : 20_000
           return TestLLM.complete(
             { reason: "tool-calls", usage: { inputTokens: tokens, nonCachedInputTokens: tokens } },
-            LLMEvent.toolCall({ id: `counting-call-${step}`, name: "missing_tool", input: {} }),
+            StreamEvent.toolCall({ id: `counting-call-${step}`, name: "missing_tool", input: {} }),
           )
         }
         return TestLLM.text("Noted.", "work")
@@ -608,7 +608,9 @@ describe("goal plugin", () => {
           Effect.map((error) => (error instanceof Error ? error.message : String(error))),
         )
 
-      expect(yield* message("status")).toContain("/goal <objective> | status | pause | resume | clear (or cancel, stop)")
+      expect(yield* message("status")).toContain(
+        "/goal <objective> | status | pause | resume | clear (or cancel, stop)",
+      )
       yield* setGoal(session.id, paused)
       // `status` reads the goal; it is not an objective.
       expect(yield* message("status")).toBe(

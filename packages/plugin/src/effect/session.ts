@@ -166,6 +166,7 @@ export interface SessionHttpRequest {
   readonly step?: SessionRouteStep
   request: Request
   refuse?: SessionRouteRefuse
+  response?: Response
 }
 
 export interface SessionHttpResponse {

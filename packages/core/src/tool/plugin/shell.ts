@@ -8,6 +8,7 @@ import type { Tool } from "@opencode/schema/tool"
 import { Deferred, Duration, Effect, Fiber, Option, Schema, Stream } from "effect"
 import { Agent } from "../../agent.js"
 import { Bus } from "../../bus.js"
+import { CodeModeAgents } from "../../codemode/agents.js"
 import { CodeModeTool } from "../../codemode/tool.js"
 import { Config } from "../../config.js"
 import { Environment } from "../../environment/index.js"
@@ -32,8 +33,6 @@ const INTERRUPT_WAIT = "500 millis"
 // How long a foreground command runs before it moves to the background and its call returns its handle (upstream's
 // default timeout); `experimental.shell_background_after` replaces it (0: never), a call's `timeout` overrides both.
 export const DEFAULT_TIMEOUT_MS = 2 * 60 * 1_000
-// Under full_codemode, upstream's longer foreground default.
-const CODE_MODE_TIMEOUT_MS = 10 * 60 * 1_000
 // How long a `wait` action waits by default.
 const DEFAULT_WAIT_MS = 10 * 60 * 1_000
 // The output a handle shows: the tail of a command that moved to the background or started there, and the
@@ -64,7 +63,10 @@ const description = (shell?: string, codeMode = false) =>
     "When output is large, the full result is saved to a file and a truncated preview is returned.",
     "Rely on automatic truncation unless filtering the output is more useful.",
     "A command that ends in the foreground returns its handle already exited, with its output.",
-    `One still running after its timeout (default ${minutes(codeMode ? CODE_MODE_TIMEOUT_MS : DEFAULT_TIMEOUT_MS)}) moves to the background: the call returns its running handle with the output so far, and the command keeps running.`,
+    // Code Mode commands run until they exit, as upstream's: only the script's own timeout moves it, with the command, to the background.
+    codeMode
+      ? "In Code Mode a command runs until it exits unless its call gives a timeout."
+      : `One still running after its timeout (default ${minutes(DEFAULT_TIMEOUT_MS)}) moves to the background: the call returns its running handle with the output so far, and the command keeps running.`,
     "background: true returns the handle at once.",
     "You are notified when a background command ends.",
     'Act on a handle with this same tool, its action and its id: { action: "check", id } shows its state and the output since your last look, { action: "wait", id, ms } waits up to ms for it to end, { action: "kill", id } stops it.',
@@ -233,8 +235,10 @@ const stateWords = (handle: Pick<Handle, "state" | "exitCode" | "signal" | "time
 }
 
 // The handle's header line: `sh_… · exited 0 · 1.2 s`, then whatever else the call has to say.
-const header = (handle: Pick<Handle, "id" | "state" | "exitCode" | "signal" | "timedOut" | "runtimeMs">, notes: ReadonlyArray<string> = []) =>
-  [handle.id, stateWords(handle), seconds(handle.runtimeMs), ...notes].join(" · ")
+const header = (
+  handle: Pick<Handle, "id" | "state" | "exitCode" | "signal" | "timedOut" | "runtimeMs">,
+  notes: ReadonlyArray<string> = [],
+) => [handle.id, stateWords(handle), seconds(handle.runtimeMs), ...notes].join(" · ")
 
 const text = (value: string) => ({ type: "text" as const, text: value })
 
@@ -266,7 +270,8 @@ export const mode = (input: Input): Mode | string => {
   if (flag) return `The shell tool has no ${flag[0]} field; use ${flag[1](id)}.`
   const known = new Set(Object.values(FIELDS).flat())
   const unknown = given.filter((key) => !known.has(key as never))
-  if (unknown.length) return `The shell tool has no field ${names(unknown)}; it takes action and the fields of that action.`
+  if (unknown.length)
+    return `The shell tool has no field ${names(unknown)}; it takes action and the fields of that action.`
   const action = input.action ?? (input.command !== undefined ? "run" : undefined)
   if (action === undefined)
     return input.id !== undefined
@@ -377,11 +382,20 @@ const notify = Effect.fnUntraced(function* (
     readonly settled: Deferred.Deferred<Settled>
     readonly final?: (ended: Settled) => Effect.Effect<{ handle: Handle; notes: ReadonlyArray<string> }>
     readonly answered?: () => boolean
+    readonly worker?: boolean
+    readonly isClosed?: () => Effect.Effect<boolean>
   },
 ) {
   const info = (yield* jobs.wait({ id: input.id })).info
   if (!info || info.status === "running") return
-  if (input.answered?.()) {
+  // Worker teardown (`cancelSession`) cancels jobs without emitting cancel notices.
+  if (input.worker && info.status === "cancelled" && !(yield* jobs.isCancelled(input.id))) return
+  if (
+    input.answered?.() ||
+    CodeModeAgents.isStopping(input.sessionID) ||
+    (input.worker && !CodeModeAgents.isOpenWorker(input.sessionID)) ||
+    (input.isClosed !== undefined && (yield* input.isClosed()))
+  ) {
     if (info.notificationID) yield* jobs.completeBackground(info.notificationID)
     return
   }
@@ -407,6 +421,7 @@ const notify = Effect.fnUntraced(function* (
       sessionID: input.sessionID,
       source: "shell",
       description: input.command,
+      ...(input.worker ? { resume: false } : {}),
       ...ShellResult.notification({
         jobID: input.id,
         shellID: input.shellID,
@@ -500,9 +515,9 @@ export const Plugin = {
 
     const backgroundAfter = Effect.fnUntraced(function* (input: Input, context: Tool.Context) {
       if (input.timeout !== undefined) return input.timeout
-      // Inside Code Mode a slow script backgrounds as a whole (CodeModeJob), so its shell waits longer, as upstream's.
-      const fallback = context.codemode ? CODE_MODE_TIMEOUT_MS : DEFAULT_TIMEOUT_MS
-      return Config.latest(yield* config.entries(), "experimental")?.shell_background_after ?? fallback
+      // Inside Code Mode a command runs until it exits, as upstream's: a slow script backgrounds as a whole (CodeModeJob).
+      if (context.codemode) return 0
+      return Config.latest(yield* config.entries(), "experimental")?.shell_background_after ?? DEFAULT_TIMEOUT_MS
     })
 
     const outputLimits = Effect.fnUntraced(function* () {
@@ -551,7 +566,11 @@ export const Plugin = {
         truncated: read.skipped > 0 || read.dropped,
       }
       const notes = [
-        ...(read.skipped > 0 ? [`${read.skipped} earlier bytes not shown (offset ${read.next - read.skipped - Buffer.byteLength(read.text)} reads them)`] : []),
+        ...(read.skipped > 0
+          ? [
+              `${read.skipped} earlier bytes not shown (offset ${read.next - read.skipped - Buffer.byteLength(read.text)} reads them)`,
+            ]
+          : []),
         ...(read.dropped ? ["the oldest output was dropped"] : []),
         ...(read.more ? [`more follows (offset ${read.next})`] : []),
       ]
@@ -560,7 +579,9 @@ export const Plugin = {
 
     // The session's own shell, or a failure naming the ones it has.
     const own = Effect.fnUntraced(function* (id: string, context: Tool.Context) {
-      const shells = (yield* shell.list({ exited: true })).filter((info) => info.metadata.sessionID === context.sessionID)
+      const shells = (yield* shell.list({ exited: true })).filter(
+        (info) => info.metadata.sessionID === context.sessionID,
+      )
       const found = shells.find((info) => info.id === id)
       if (found) return found
       return yield* Effect.fail(
@@ -645,6 +666,12 @@ export const Plugin = {
           timeout,
           settled,
           answered: () => answered.delete(shellID),
+          worker: CodeModeAgents.isOpenWorker(sessionID),
+          isClosed: () =>
+            sessions.get(sessionID).pipe(
+              Effect.map((session) => CodeModeAgents.isClosedWorker(session.id, session.metadata)),
+              Effect.orElseSucceed(() => false),
+            ),
           final: (ended) =>
             Effect.gen(function* () {
               const { handle, notes } = yield* look(shellID, { cap: yield* outputLimits() })
@@ -686,7 +713,10 @@ export const Plugin = {
       const automated = context.automation !== undefined
       const background = !automated && input.background === true
       const timeout = automated
-        ? input.timeout || (context.codemode ? CODE_MODE_TIMEOUT_MS : DEFAULT_TIMEOUT_MS)
+        ? context.codemode
+          ? // Upstream: an automation's Code Mode command runs until it exits or the automation's time limit stops it.
+            (input.timeout ?? 0)
+          : input.timeout || DEFAULT_TIMEOUT_MS
         : background
           ? (input.timeout ?? 0)
           : 0
@@ -842,7 +872,9 @@ export const Plugin = {
                 Deferred.await(stopped).pipe(Effect.as({ type: "cancelled" as const })),
               ),
             ).pipe(
-              Effect.onInterrupt(() => (shell.handoffPrepared() ? Effect.void : jobs.cancel(job.id).pipe(Effect.ignore))),
+              Effect.onInterrupt(() =>
+                shell.handoffPrepared() ? Effect.void : jobs.cancel(job.id).pipe(Effect.ignore),
+              ),
             )
             if (outcome.type === "cancelled") return yield* cancelled(info, job.id)
             const result = outcome.result
@@ -870,7 +902,12 @@ export const Plugin = {
     })
 
     // Checks, waits on or kills one of the session's shells by its ID.
-    const act = Effect.fnUntraced(function* (input: Input, action: "check" | "wait" | "kill", id: string, context: Tool.Context) {
+    const act = Effect.fnUntraced(function* (
+      input: Input,
+      action: "check" | "wait" | "kill",
+      id: string,
+      context: Tool.Context,
+    ) {
       const found = yield* own(id, context)
       const how = {
         ...(input.offset !== undefined ? { offset: input.offset } : {}),
@@ -886,12 +923,10 @@ export const Plugin = {
         const ms = input.ms ?? DEFAULT_WAIT_MS
         // Claimed while it waits, so an end it sees sends no notice too.
         answered.add(found.id)
-        const ended = yield* shell
-          .wait(found.id)
-          .pipe(
-            Effect.timeoutOption(Duration.millis(ms)),
-            Effect.catchTag("Shell.NotFoundError", () => Effect.succeed(Option.none())),
-          )
+        const ended = yield* shell.wait(found.id).pipe(
+          Effect.timeoutOption(Duration.millis(ms)),
+          Effect.catchTag("Shell.NotFoundError", () => Effect.succeed(Option.none())),
+        )
         if (Option.isNone(ended)) {
           answered.delete(found.id)
           notes.push(`still running after waiting ${seconds(ms)}`)
@@ -907,7 +942,9 @@ export const Plugin = {
     })
 
     const list = Effect.fnUntraced(function* (context: Tool.Context) {
-      const infos = (yield* shell.list({ exited: true })).filter((info) => info.metadata.sessionID === context.sessionID)
+      const infos = (yield* shell.list({ exited: true })).filter(
+        (info) => info.metadata.sessionID === context.sessionID,
+      )
       const shells = yield* Effect.forEach(infos, (info) =>
         shell.output(info.id, { cursor: Number.MAX_SAFE_INTEGER }).pipe(
           Effect.map((latest) => latest.size),
@@ -951,8 +988,7 @@ export const Plugin = {
           output: Output,
           execute: (input, context) => {
             const form = mode(input)
-            if (typeof form === "string")
-              return Effect.fail(new ToolFailure({ message: form, error: new Error(form) }))
+            if (typeof form === "string") return Effect.fail(new ToolFailure({ message: form, error: new Error(form) }))
             if (form.type === "list")
               return list(context).pipe(
                 Effect.map((listed) => ({

@@ -8,12 +8,14 @@ import {
   type KeySequencePart,
 } from "@opentui/keymap"
 import {
+  createTextareaBindings,
   registerBackspacePopsPendingSequence,
   registerBaseLayoutFallback,
   registerCommaBindings,
+  registerEditBufferCommands,
   registerEscapeClearsPendingSequence,
   registerLeader,
-  registerManagedTextareaLayer,
+  registerTextareaMappingSuspension,
 } from "@opentui/keymap/addons/opentui"
 import { formatCommandBindings, formatKeySequence } from "@opentui/keymap/extras"
 import { createDefaultOpenTuiKeymap } from "@opentui/keymap/opentui"
@@ -101,50 +103,8 @@ function Provider(props: ParentProps<{ config?: KeymapConfig }>) {
     registerBaseLayoutFallback(keymap),
     registerEscapeClearsPendingSequence(keymap),
     registerBackspacePopsPendingSequence(keymap),
-    registerManagedTextareaLayer(keymap, renderer, {
-      enabled: () => {
-        const editor = renderer.currentFocusedEditor
-        return editor instanceof TextareaRenderable && !(editor instanceof InputRenderable)
-      },
-      bindings: [
-        "input.move.left",
-        "input.move.right",
-        "input.move.up",
-        "input.move.down",
-        "input.select.left",
-        "input.select.right",
-        "input.select.up",
-        "input.select.down",
-        "input.line.home",
-        "input.line.end",
-        "input.select.line.home",
-        "input.select.line.end",
-        "input.visual.line.home",
-        "input.visual.line.end",
-        "input.select.visual.line.home",
-        "input.select.visual.line.end",
-        "input.buffer.home",
-        "input.buffer.end",
-        "input.select.buffer.home",
-        "input.select.buffer.end",
-        "input.delete.line",
-        "input.delete.to.line.end",
-        "input.delete.to.line.start",
-        "input.backspace",
-        "input.delete",
-        "input.newline",
-        "input.undo",
-        "input.redo",
-        "input.word.forward",
-        "input.word.backward",
-        "input.select.word.forward",
-        "input.select.word.backward",
-        "input.delete.word.forward",
-        "input.delete.word.backward",
-        "input.select.all",
-        "input.submit",
-      ].flatMap((command) => config.keybinds.get(command)),
-    }),
+    registerEditBufferCommands(keymap, renderer),
+    registerTextareaMappingSuspension(keymap, renderer),
   ]
   const leader = config.keybinds.get("leader")?.[0]?.key
   if (leader) {
@@ -201,10 +161,64 @@ function Provider(props: ParentProps<{ config?: KeymapConfig }>) {
           view,
         }}
       >
+        <TextareaBindings />
         {props.children}
       </Context.Provider>
     </KeymapProvider>
   )
+}
+
+function TextareaBindings() {
+  const renderer = useRenderer()
+  const config = useValue().config
+  useBindings(() => ({
+    enabled: () => {
+      const editor = renderer.currentFocusedEditor
+      return editor instanceof TextareaRenderable && !(editor instanceof InputRenderable)
+    },
+    // opentui 0.9.12 types createTextareaBindings' overrides as Binding<object, KeymapEvent>; the host's are Renderable ones.
+    bindings: createTextareaBindings(
+      [
+        "input.move.left",
+        "input.move.right",
+        "input.move.up",
+        "input.move.down",
+        "input.select.left",
+        "input.select.right",
+        "input.select.up",
+        "input.select.down",
+        "input.line.home",
+        "input.line.end",
+        "input.select.line.home",
+        "input.select.line.end",
+        "input.visual.line.home",
+        "input.visual.line.end",
+        "input.select.visual.line.home",
+        "input.select.visual.line.end",
+        "input.buffer.home",
+        "input.buffer.end",
+        "input.select.buffer.home",
+        "input.select.buffer.end",
+        "input.delete.line",
+        "input.delete.to.line.end",
+        "input.delete.to.line.start",
+        "input.backspace",
+        "input.delete",
+        "input.newline",
+        "input.undo",
+        "input.redo",
+        "input.word.forward",
+        "input.word.backward",
+        "input.select.word.forward",
+        "input.select.word.backward",
+        "input.delete.word.forward",
+        "input.delete.word.backward",
+        "input.select.all",
+        "input.submit",
+      ].flatMap((command) => config.keybinds.get(command)) as unknown as readonly Binding[],
+    ),
+  }))
+  return null
 }
 
 export type { KeymapCommand, KeymapLayer } from "@opencode/plugin/tui/context"

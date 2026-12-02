@@ -6,7 +6,7 @@ import { describe, expect } from "bun:test"
 import path from "path"
 import { Context, Effect, Exit, Layer, Scope, Stream } from "effect"
 import type { ChildProcess } from "effect/process"
-import { LanguageModel, LLMClient } from "@opencode/ai/effect"
+import { LanguageModel, AI } from "@opencode/ai/effect"
 import { OpenAIChat } from "@opencode/ai/protocols/openai-chat"
 import { TestLLM } from "@opencode/ai/testing"
 import { Agent } from "@opencode/core/agent"
@@ -84,7 +84,7 @@ const world = Effect.gen(function* () {
         [
           Global.node.replace(global),
           Database.node.replace(Layer.succeedContext(database)),
-          LayerNodePlatform.llmClient.replace(Layer.succeedContext(Context.pick(LLMClient.Service)(llm))),
+          LayerNodePlatform.aiClient.replace(Layer.succeedContext(Context.pick(AI.Service)(llm))),
           PersistentPty.node.replace(PersistentPty.configured(daemon.options)),
           Environment.node.replace(recordingEnvironmentLayer(spawns)),
           Permission.node.replace(permissionLayer({ assert: () => Effect.void })),

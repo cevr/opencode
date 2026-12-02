@@ -1,6 +1,6 @@
 export * as SessionRunnerLLM from "./llm.js"
 
-import { LLMEvent, Message } from "@opencode/ai/effect"
+import { StreamEvent, Message } from "@opencode/ai/effect"
 import { and, desc, eq, inArray, sql } from "drizzle-orm"
 import { Cause, Clock, Duration, Effect, Exit, Fiber, FiberMap, Layer, Scope } from "effect"
 import type { SessionRouteStep } from "@opencode/plugin/effect/session"
@@ -41,7 +41,7 @@ import { toSessionError } from "../to-session-error.js"
 import { DrainResult, reach, Service, type Interface, type Position } from "./index.js"
 import { Snapshot } from "../../snapshot.js"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
-import { llmClient } from "../../effect/app-node-platform.js"
+import { aiClient } from "../../effect/app-node-platform.js"
 import { StepFailedError } from "../error.js"
 import { SessionRunnerRetry } from "./retry.js"
 import { SessionStep } from "./step.js"
@@ -50,7 +50,7 @@ import { ToolOutput } from "../../tool-output.js"
 import { Plugin } from "../../plugin.js"
 import { PluginHooks } from "../../plugin/hooks.js"
 import { MAX_STEPS_PROMPT } from "./max-steps.js"
-import { createLLMEventPublisher } from "./publish-llm-event.js"
+import { createStreamEventPublisher } from "./publish-stream-event.js"
 import { Money } from "@opencode/schema/money"
 
 const CONTINUE_AFTER_OUTPUT_LIMIT =
@@ -384,7 +384,7 @@ const layer = Layer.effect(
         model: session.model ?? Model.Ref.make({ providerID: Provider.ID.make("external"), id: Model.ID.make(agent) }),
       }
       let sessionModel = session.model
-      const publisher = createLLMEventPublisher(bus, {
+      const publisher = createStreamEventPublisher(bus, {
         sessionID,
         agent,
         get model() {
@@ -491,7 +491,7 @@ const layer = Layer.effect(
         open = undefined
         if (block === undefined) return
         yield* publisher.publish(
-          block.kind === "text" ? LLMEvent.textEnd({ id: block.id }) : LLMEvent.reasoningEnd({ id: block.id }),
+          block.kind === "text" ? StreamEvent.textEnd({ id: block.id }) : StreamEvent.reasoningEnd({ id: block.id }),
         )
       })
       const write = (kind: "text" | "reasoning", delta: string) =>
@@ -500,13 +500,15 @@ const layer = Layer.effect(
             yield* end
             const id = `${kind}-${blocks++}`
             open = { kind, id }
-            yield* publisher.publish(kind === "text" ? LLMEvent.textStart({ id }) : LLMEvent.reasoningStart({ id }))
+            yield* publisher.publish(
+              kind === "text" ? StreamEvent.textStart({ id }) : StreamEvent.reasoningStart({ id }),
+            )
           }
           const block = open!
           yield* publisher.publish(
             kind === "text"
-              ? LLMEvent.textDelta({ id: block.id, text: delta })
-              : LLMEvent.reasoningDelta({ id: block.id, text: delta }),
+              ? StreamEvent.textDelta({ id: block.id, text: delta })
+              : StreamEvent.reasoningDelta({ id: block.id, text: delta }),
           )
           yield* schedule(block)
         })
@@ -538,7 +540,7 @@ const layer = Layer.effect(
           const call = { settled: false, metadata: {} as Tool.Metadata }
           calls.set(input.callID, call)
           yield* publisher.publish(
-            LLMEvent.toolCall({ id: input.callID, name: input.tool, input: input.input, providerExecuted: true }),
+            StreamEvent.toolCall({ id: input.callID, name: input.tool, input: input.input, providerExecuted: true }),
           )
           if (input.title !== undefined) yield* publisher.progress(input.callID, meta(call, { title: input.title }))
           const settle = Effect.sync(() => {
@@ -973,7 +975,7 @@ export const node = makeLocationNode({
     Flag.node,
     LocationLifecycle.node,
     Environments.node,
-    llmClient,
+    aiClient,
     SessionContext.node,
     SessionModelTransport.node,
     SessionStore.node,
