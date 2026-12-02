@@ -1,6 +1,6 @@
 export * as ExternalAgent from "./external-agent.js"
 
-import type { ExternalAgent as Definition } from "@opencode/plugin/effect/agent"
+import type { ExternalAgent as Definition, ExternalAgentAdmission } from "@opencode/plugin/effect/agent"
 import type { Registration } from "@opencode/plugin/effect/registration"
 import { SessionEvent } from "@opencode/schema/session-event"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
@@ -18,6 +18,8 @@ export interface Interface {
   readonly runner: (id: Agent.ID) => Run | undefined
   /** Notes that `sessionID` runs external agent `id`, so a later stop, removal or archive releases it. */
   readonly ran: (id: Agent.ID, sessionID: string) => void
+  /** The plugin's verdict on starting `sessionID` (`admit`); undefined for an agent the host runs. */
+  readonly admit: (id: Agent.ID, sessionID: string) => Effect.Effect<ExternalAgentAdmission | undefined>
   /** Tells the plugin of a session it ran that the session stopped; once until it runs again. */
   readonly release: (sessionID: string) => Effect.Effect<void>
 }
@@ -30,7 +32,7 @@ const layer = Layer.effect(
     const agents = yield* Agent.Service
     const bus = yield* Bus.Service
     const definitions = new Map<Agent.ID, Definition>()
-    // Sessions an external agent ran, by its definition then, until released.
+    // Sessions an external agent ran or admitted, by its definition then, until released.
     const sessions = new Map<string, Definition>()
     const ran = (id: Agent.ID, sessionID: string) => {
       const definition = definitions.get(id)
@@ -66,6 +68,13 @@ const layer = Layer.effect(
       }),
       runner: (id) => definitions.get(id)?.run,
       ran,
+      admit: (id, sessionID) =>
+        Effect.suspend(() => {
+          const definition = definitions.get(id)
+          if (!definition) return Effect.succeed(undefined)
+          ran(id, sessionID)
+          return definition.admit ? definition.admit(sessionID) : Effect.succeed({})
+        }),
       release,
     })
   }),

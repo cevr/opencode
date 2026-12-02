@@ -6,6 +6,7 @@ import type { SessionHooks } from "@opencode/plugin/effect/session"
 import { Effect, Predicate, Schema } from "effect"
 import { Agent } from "../../agent.js"
 import { Config } from "../../config.js"
+import { ExternalAgent } from "../../external-agent.js"
 import { Job } from "../../job.js"
 import { Model } from "../../model.js"
 import { Permission } from "../../permission.js"
@@ -16,7 +17,24 @@ import { SubagentJob } from "../../session/subagent-job.js"
 
 export const name = "subagent"
 
-const backgroundResult = (sessionID: SessionSchema.ID) => ({
+const backgroundResult = (sessionID: SessionSchema.ID, held?: Held) =>
+  held === undefined ? running(sessionID) : heldResult(sessionID, held)
+
+type Held = { readonly reason: string; readonly until: number }
+
+// Fork (agent kinds): an external agent's plugin held the start; it runs by itself once its hold ends.
+const heldResult = (sessionID: SessionSchema.ID, held: Held) => ({
+  sessionID,
+  status: "held" as const,
+  held,
+  output: [
+    `The subagent is held (sessionID: ${sessionID}): ${held.reason}. It starts by itself at ${new Date(held.until).toISOString()}; you will receive a <background-result kind="subagent"> message when it goes idle.`,
+    "DO NOT sleep, poll, or start the same task elsewhere: the held subagent keeps it.",
+    "Work on non-overlapping tasks, or briefly tell the user what you launched and end your response.",
+  ].join("\n"),
+})
+
+const running = (sessionID: SessionSchema.ID) => ({
   sessionID,
   status: "running" as const,
   output: [
@@ -45,7 +63,9 @@ export const Input = Schema.Struct({
 
 export const Output = Schema.Struct({
   sessionID: SessionSchema.ID,
-  status: Schema.Literal("running"),
+  status: Schema.Literals(["running", "held"]),
+  /** Fork (agent kinds): why an external agent's plugin held the start, and until when (epoch ms). */
+  held: Schema.optionalKey(Schema.Struct({ reason: Schema.String, until: Schema.Number })),
   output: Schema.String,
 })
 export const description = [
@@ -66,6 +86,7 @@ export const Plugin = {
     const permission = yield* Permission.Service
     const models = yield* Model.Service
     const subagents = yield* SubagentJob.Service
+    const externals = yield* ExternalAgent.Service
 
     const resolveModel = (input: string) => resolveModelRef(models, input)
 
@@ -194,7 +215,9 @@ export const Plugin = {
                 description: input.description,
               }
               yield* subagents.start(recovery)
-              return backgroundResult(child.id)
+              // Fork (agent kinds): the plugin's verdict, so a held start is not answered as running.
+              const admission = yield* externals.admit(agent.id, child.id)
+              return backgroundResult(child.id, admission?.held)
             }).pipe(
               Effect.map((output) => ({
                 output,

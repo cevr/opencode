@@ -18,6 +18,7 @@ import { Model } from "@opencode/core/model"
 import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Agent } from "@opencode/core/agent"
+import { ExternalAgent } from "@opencode/core/external-agent"
 import { Job } from "@opencode/core/job"
 import { JobTable } from "@opencode/core/job/sql"
 import { KV } from "@opencode/core/kv"
@@ -128,6 +129,7 @@ const subagentPluginSupervisor = makeLocationNode({
   ),
   deps: [
     Agent.node,
+    ExternalAgent.node,
     Config.node,
     Model.node,
     Permission.node,

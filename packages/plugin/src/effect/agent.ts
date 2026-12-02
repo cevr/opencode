@@ -42,8 +42,17 @@ export interface ExternalAgent {
   /** Shown in the subagent tool's list of available subagents. */
   readonly description: string
   readonly run: (turn: ExternalAgentTurn) => Effect.Effect<ExternalAgentUsage | void, { readonly message: string }>
-  /** Called once when a child this agent ran is stopped (idle or mid-turn), removed or archived. */
+  /**
+   * Asked when the subagent tool starts or continues a child, before it answers its caller: a `held` verdict answers
+   * that the child is held, with its reason, instead of running. Absent, every start runs.
+   */
+  readonly admit?: (sessionID: string) => Effect.Effect<ExternalAgentAdmission>
+  /** Called once when a child this agent ran or admitted is stopped (idle or mid-turn), removed or archived. */
   readonly release?: (sessionID: string) => Effect.Effect<void>
+}
+
+export interface ExternalAgentAdmission {
+  readonly held?: { readonly reason: string; readonly until: number }
 }
 
 export interface AgentDomain extends AgentApi<unknown> {

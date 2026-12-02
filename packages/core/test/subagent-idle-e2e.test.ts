@@ -67,6 +67,7 @@ const pluginSupervisor = makeLocationNode({
   ),
   deps: [
     Agent.node,
+    ExternalAgents.node,
     Config.node,
     Environment.node,
     FileAccess.node,
@@ -1003,6 +1004,29 @@ describe("external agent kinds", () => {
         yield* h.sessions.stop(childID)
         yield* h.sessions.remove(childID)
         expect(released).toEqual([childID])
+      }),
+    30_000,
+  )
+
+  e2e.live(
+    "a start the plugin holds is answered as held, with its reason",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* harness()
+        const until = Date.now() + 100
+        yield* registerAgy(
+          h,
+          (turn) => turn.hold({ reason: "agy is out of quota", until }).pipe(Effect.andThen(turn.text("ran"))),
+          { admit: () => Effect.succeed({ held: { reason: "agy is out of quota", until } }) },
+        )
+        yield* h.llm.serve(parentAcks)
+
+        const started = yield* h.call("call-agy", { agent: "agy" })
+        expect(started).toMatchObject({ status: "completed", metadata: { status: "held" } })
+        if (started.status !== "completed") return
+        expect(JSON.stringify(started.content)).toContain("The subagent is held (sessionID: ")
+        expect(JSON.stringify(started.content)).toContain("agy is out of quota")
+        yield* waitForReports(h, h.parent.id, 1)
       }),
     30_000,
   )
