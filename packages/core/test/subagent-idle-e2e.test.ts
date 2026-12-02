@@ -39,6 +39,7 @@ import { Environment } from "@opencode/core/environment/index"
 import { FileAccess } from "@opencode/core/file-access"
 import { Flag } from "@opencode/core/flag"
 import { Model } from "@opencode/core/model"
+import { Money } from "@opencode/schema/money"
 import { Permission } from "@opencode/core/permission"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { ShellSelect } from "@opencode/core/shell/select"
@@ -1046,6 +1047,160 @@ describe("external agent kinds", () => {
         ])
         expect(fired).toEqual([])
         expect((yield* h.llm.requests()).filter((request) => request.model.id === "agy")).toEqual([])
+      }),
+    30_000,
+  )
+
+  /** The child's assistant messages' model, model facts, usage and cost. */
+  const steps = (h: Harness, childID: Session.ID) =>
+    h.sessions.context(childID).pipe(
+      Effect.map((messages) =>
+        messages.flatMap((message) =>
+          message.type === "assistant"
+            ? [{ model: message.model, facts: message.metadata?.model, tokens: message.tokens, cost: message.cost }]
+            : [],
+        ),
+      ),
+      Effect.map((list): ReadonlyArray<Record<string, unknown>> => list),
+    )
+
+  e2e.live(
+    "a runner's named model and full usage are its step's and its session's, live and final, as a native step's",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* harness()
+        const reported = yield* Deferred.make<void>()
+        const proceed = yield* Deferred.make<void>()
+        const neon = {
+          providerID: "antigravity",
+          id: "gemini-4-neon",
+          variant: "high",
+          name: "Gemini 4 Neon",
+          contextLimit: 1_000_000,
+        }
+        yield* registerAgy(h, (turn) =>
+          Effect.gen(function* () {
+            yield* turn.model!(neon)
+            yield* turn.text("neon answer")
+            yield* turn.usage!({ inputTokens: 100, cacheReadTokens: 50, cost: 0.1 })
+            yield* Deferred.succeed(reported, undefined)
+            yield* Deferred.await(proceed)
+            return {
+              inputTokens: 120,
+              outputTokens: 30,
+              reasoningTokens: 10,
+              cacheReadTokens: 400,
+              cacheWriteTokens: 20,
+              cost: 0.5,
+            }
+          }),
+        )
+        yield* h.llm.serve(parentAcks)
+
+        const childID = outputSessionID((yield* h.call("call-agy", { agent: "agy" })).metadata)
+        yield* Deferred.await(reported)
+        const model = { providerID: "antigravity", id: "gemini-4-neon", variant: "high" }
+        // While the turn runs, the step already shows its model and its usage so far.
+        expect(yield* steps(h, childID)).toEqual([
+          {
+            model,
+            facts: { name: "Gemini 4 Neon", contextLimit: 1_000_000 },
+            tokens: { input: 100, output: 0, reasoning: 0, cache: { read: 50, write: 0 } },
+            cost: 0.1,
+          },
+        ])
+        expect((yield* h.sessions.get(childID))?.model).toMatchObject(model)
+
+        yield* Deferred.succeed(proceed, undefined)
+        yield* waitForReports(h, h.parent.id, 1)
+        yield* h.sessions.wait(childID)
+        expect(yield* steps(h, childID)).toEqual([
+          {
+            model,
+            facts: { name: "Gemini 4 Neon", contextLimit: 1_000_000 },
+            tokens: { input: 120, output: 30, reasoning: 10, cache: { read: 400, write: 20 } },
+            cost: 0.5,
+          },
+        ])
+        const session = yield* h.sessions.get(childID)
+        expect(session?.model).toMatchObject(model)
+        expect(session).toMatchObject({
+          cost: 0.5,
+          tokens: { input: 120, output: 30, reasoning: 10, cache: { read: 400, write: 20 } },
+        })
+      }),
+    30_000,
+  )
+
+  e2e.live(
+    "a step with no cost is priced by the catalogue entry it names, cache reads at the cache rate",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* harness()
+        // A catalogue entry of a provider this location has no credentials for, as models.dev's google is.
+        const pricing = Provider.ID.make("pricing")
+        yield* Provider.Service.use((providers) =>
+          providers.transform((editor) =>
+            editor.add({
+              info: Provider.Info.empty(pricing),
+              models: [
+                {
+                  ...Model.Info.default(pricing, Model.ID.make("gemini-4-neon")),
+                  cost: [
+                    {
+                      input: Money.USDPerMillionTokens.make(2),
+                      output: Money.USDPerMillionTokens.make(8),
+                      cache: { read: Money.USDPerMillionTokens.make(0.5), write: Money.USDPerMillionTokens.make(3) },
+                    },
+                  ],
+                },
+              ],
+            }),
+          ),
+        ).pipe(Effect.provide(h.locations.get(h.location)))
+        yield* registerAgy(h, (turn) =>
+          Effect.gen(function* () {
+            yield* turn.model!({
+              providerID: "antigravity",
+              id: "gemini-4-neon",
+              pricedAs: { providerID: "pricing", modelID: "gemini-4-neon" },
+            })
+            yield* turn.text("priced")
+            return { inputTokens: 1_000_000, outputTokens: 500_000, cacheReadTokens: 2_000_000, cacheWriteTokens: 0 }
+          }),
+        )
+        yield* h.llm.serve(parentAcks)
+
+        const childID = outputSessionID((yield* h.call("call-agy", { agent: "agy" })).metadata)
+        yield* waitForReports(h, h.parent.id, 1)
+        yield* h.sessions.wait(childID)
+        // 1M input at $2, 0.5M output at $8 and 2M cache reads at $0.5 per million.
+        expect((yield* steps(h, childID)).map((step) => step.cost)).toEqual([2 + 4 + 1])
+      }),
+    30_000,
+  )
+
+  e2e.live(
+    "a runner that names no model keeps the session's model and its own usage, as before",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* harness()
+        yield* registerAgy(h, (turn) => turn.text("plain").pipe(Effect.as({ inputTokens: 5, outputTokens: 7 })))
+        yield* h.llm.serve(parentAcks)
+
+        const childID = outputSessionID((yield* h.call("call-agy", { agent: "agy" })).metadata)
+        yield* waitForReports(h, h.parent.id, 1)
+        yield* h.sessions.wait(childID)
+        const child = yield* h.sessions.get(childID)
+        expect(yield* steps(h, childID)).toEqual([
+          {
+            model: child!.model!,
+            facts: undefined,
+            tokens: { input: 5, output: 7, reasoning: 0, cache: { read: 0, write: 0 } },
+            cost: 0,
+          },
+        ])
+        expect(child?.model).toMatchObject({ providerID: "test", id: "parent" })
       }),
     30_000,
   )

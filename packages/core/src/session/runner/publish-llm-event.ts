@@ -27,6 +27,8 @@ type Input = {
   readonly pendingSnapshot?: Effect.Effect<Snapshot.ID | undefined>
   readonly started: number
   readonly assistantMessageID: SessionMessage.ID
+  /** Event metadata for `Step.Started`, which the step's assistant message carries (an external step's model facts). */
+  readonly metadata?: Record<string, unknown>
 }
 
 const asRecord = (value: unknown): Record<string, unknown> => (isRecord(value) ? value : { value })
@@ -133,14 +135,18 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
     // Check again after the await, so the check and the mark below never straddle a yield.
     if (stepStarted) return assistantMessageID
     stepStarted = true
-    yield* bus.publish(SessionEvent.Step.Started, {
-      sessionID: input.sessionID,
-      agent: input.agent,
-      model: input.model,
-      assistantMessageID,
-      snapshot,
-      started: input.started,
-    })
+    yield* bus.publish(
+      SessionEvent.Step.Started,
+      {
+        sessionID: input.sessionID,
+        agent: input.agent,
+        model: input.model,
+        assistantMessageID,
+        snapshot,
+        started: input.started,
+      },
+      input.metadata ? { metadata: input.metadata } : undefined,
+    )
     return assistantMessageID
   })
   const currentAssistantMessageID = () =>

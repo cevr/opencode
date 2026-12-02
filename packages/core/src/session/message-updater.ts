@@ -271,6 +271,11 @@ export function update(adapter: Adapter, event: SessionEvent.DurableEvent) {
           draft.time.streamed = created
         })
       },
+      "session.step.usage": (event) =>
+        updateOwnedAssistant(event.data.assistantMessageID, (draft) => {
+          draft.cost = event.data.cost
+          draft.tokens = event.data.tokens
+        }),
       "session.step.ended": (event) => {
         return updateOwnedAssistant(event.data.assistantMessageID, (draft) => {
           draft.time.completed = created

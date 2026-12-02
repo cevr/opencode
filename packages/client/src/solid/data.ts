@@ -1280,6 +1280,12 @@ export function createData(config: CreateDataInput) {
           assistant.time.firstToken = event.created
         })
         return
+      case "session.step.usage":
+        message.editAssistant(event.data.sessionID, event.data.assistantMessageID, (assistant) => {
+          assistant.cost = event.data.cost
+          assistant.tokens = event.data.tokens
+        })
+        return
       case "session.step.ended": {
         message.editAssistant(event.data.sessionID, event.data.assistantMessageID, (assistant) => {
           assistant.time.completed = event.created
@@ -2073,7 +2079,11 @@ export function createData(config: CreateDataInput) {
         const observed = new Set<string>()
         const request = sendAdmission(input.sessionID, async () => {
           if (input.model)
-            await api().session.switchModel({ sessionID: input.sessionID, model: input.model, origin: input.modelOrigin })
+            await api().session.switchModel({
+              sessionID: input.sessionID,
+              model: input.model,
+              origin: input.modelOrigin,
+            })
           return api().session.compact({ sessionID: input.sessionID, id })
         })
           .then((item) => {

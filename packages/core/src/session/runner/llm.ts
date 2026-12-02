@@ -6,6 +6,10 @@ import { Cause, Clock, Duration, Effect, Exit, FiberMap, Layer } from "effect"
 import type { SessionRouteStep } from "@opencode/plugin/effect/session"
 import type { Agent } from "@opencode/schema/agent"
 import { Model } from "@opencode/schema/model"
+import type { ExternalAgentModel, ExternalAgentUsage } from "@opencode/plugin/effect/agent"
+import { Model as ModelCatalog } from "../../model.js"
+import { Provider as ProviderCatalog } from "../../provider.js"
+import { SessionUsage } from "../usage.js"
 import { Provider } from "@opencode/schema/provider"
 import { Database } from "../../database/database.js"
 import { Bus } from "../../bus.js"
@@ -87,6 +91,8 @@ const layer = Layer.effect(
     const cwd = yield* SessionCwd.make
     const pty = yield* PersistentPty.Service
     const externals = yield* ExternalAgent.Service
+    const catalogue = yield* ModelCatalog.Service
+    const providerCatalogue = yield* ProviderCatalog.Service
     // Title generation starts once input is visible and must not delay model execution.
     const titles = yield* FiberMap.make<SessionSchema.ID, void, never>()
 
@@ -364,18 +370,94 @@ const layer = Layer.effect(
       const session = selection.session
       const sessionID = session.id
       const agent = selection.agent.id
-      const model =
-        session.model ?? Model.Ref.make({ providerID: Provider.ID.make("external"), id: Model.ID.make(agent) })
       externals.ran(agent, sessionID)
       const prompt = turnInput(yield* store.context(sessionID))
+      // The step's model and its display facts. The publisher reads them when the step starts (its first write), so
+      // a model the runner names before then is the one the step shows while it runs.
+      const step: {
+        model: Model.Ref
+        metadata?: Record<string, unknown>
+        pricedAs?: { readonly providerID: string; readonly modelID: string }
+        /** A runner that names no model prices nothing, as before: its step's model is only a stand-in. */
+        named?: boolean
+      } = {
+        model: session.model ?? Model.Ref.make({ providerID: Provider.ID.make("external"), id: Model.ID.make(agent) }),
+      }
+      let sessionModel = session.model
       const publisher = createLLMEventPublisher(bus, {
         sessionID,
         agent,
-        model,
+        get model() {
+          return step.model
+        },
+        get metadata() {
+          return step.metadata
+        },
         providerMetadataKey: "external",
         started: yield* Clock.currentTimeMillis,
         assistantMessageID: state.message,
       })
+      // A named model becomes the step's (until it starts) and the session's, as a native step's model is.
+      const nameModel = (named: ExternalAgentModel) =>
+        Effect.gen(function* () {
+          const ref = Model.Ref.make({
+            providerID: Provider.ID.make(named.providerID),
+            id: Model.ID.make(named.id),
+            ...(named.variant ? { variant: Model.VariantID.make(named.variant) } : {}),
+          })
+          step.pricedAs = named.pricedAs
+          step.named = true
+          if (!publisher.hasStarted()) {
+            step.model = ref
+            const display = {
+              ...(named.name === undefined ? {} : { name: named.name }),
+              ...(named.contextLimit === undefined ? {} : { contextLimit: named.contextLimit }),
+            }
+            step.metadata = Object.keys(display).length > 0 ? { model: display } : undefined
+          }
+          if (
+            sessionModel?.providerID === ref.providerID &&
+            sessionModel.id === ref.id &&
+            sessionModel.variant === ref.variant
+          )
+            return
+          yield* bus.publish(SessionEvent.ModelSelected, { sessionID, model: ref, previous: sessionModel })
+          sessionModel = ref
+        })
+      // The step's usage in the fields a model step fills; with no cost given, the catalogue's prices give it.
+      const recorded = (used: ExternalAgentUsage) =>
+        Effect.gen(function* () {
+          const tokens = {
+            input: used.inputTokens ?? 0,
+            output: used.outputTokens ?? 0,
+            reasoning: used.reasoningTokens ?? 0,
+            cache: { read: used.cacheReadTokens ?? 0, write: used.cacheWriteTokens ?? 0 },
+          }
+          if (used.cost !== undefined) return { tokens, cost: Money.USD.make(used.cost) }
+          if (!step.named) return { tokens, cost: Money.USD.zero }
+          const priced = step.pricedAs ?? { providerID: step.model.providerID, modelID: step.model.id }
+          const providerID = Provider.ID.make(priced.providerID)
+          const modelID = Model.ID.make(priced.modelID)
+          // The location's model as configured, else the catalogue's (models.dev) entry of a provider not connected here.
+          const info =
+            (yield* catalogue.get(providerID, modelID)) ??
+            (yield* providerCatalogue.snapshot()).records.get(providerID)?.models.get(modelID)
+          return { tokens, cost: info ? SessionUsage.calculateCost(info.cost, tokens) : Money.USD.zero }
+        })
+      // The last usage reported mid-step: a step that returns none, or fails, records it.
+      let latest: SessionUsage.Recorded | undefined
+      const usage = (used: ExternalAgentUsage) =>
+        Effect.gen(function* () {
+          if (used.model) yield* nameModel(used.model)
+          const { tokens, cost } = yield* recorded(used)
+          latest = { tokens, cost }
+          yield* bus.publish(SessionEvent.Step.Usage, {
+            sessionID,
+            assistantMessageID: yield* publisher.startAssistant(),
+            cost,
+            tokens,
+          })
+        })
       let holds = state.holds
       // The block (text or reasoning) the runner is writing; another kind of write, or a tool call, ends it.
       let open: { readonly kind: "text" | "reasoning"; readonly id: string } | undefined
@@ -473,9 +555,11 @@ const layer = Layer.effect(
         text: (delta: string) => write("text", delta),
         reasoning: (delta: string) => write("reasoning", delta),
         tool,
+        model: nameModel,
+        usage,
         hold: (input: { readonly reason: string; readonly until: number }) =>
           Effect.suspend(() =>
-            awaitHold(sessionID, { message: state.message, holds: ++holds }, { ...input, agent, model }),
+            awaitHold(sessionID, { message: state.message, holds: ++holds }, { ...input, agent, model: step.model }),
           ),
       }
       return yield* Effect.uninterruptibleMask((restore) =>
@@ -494,19 +578,16 @@ const layer = Layer.effect(
                 : { type: "tool.execution", message: "The agent's turn failed before this call finished" },
           )
           if (Exit.isSuccess(exit)) {
-            const used = exit.value ?? {}
+            const used = exit.value ?? undefined
+            if (used?.model) yield* nameModel(used.model)
+            const final = used ? yield* recorded(used) : (latest ?? (yield* recorded({})))
             yield* publisher.streamed()
             yield* bus.publish(SessionEvent.Step.Ended, {
               sessionID,
               assistantMessageID: yield* publisher.startAssistant(),
               finish: "stop",
-              cost: Money.USD.make(used.cost ?? 0),
-              tokens: {
-                input: used.inputTokens ?? 0,
-                output: used.outputTokens ?? 0,
-                reasoning: 0,
-                cache: { read: 0, write: 0 },
-              },
+              cost: final.cost,
+              tokens: final.tokens,
             })
             return false
           }
@@ -518,7 +599,7 @@ const layer = Layer.effect(
                 message: failure._tag === "Some" ? failure.value.message : Cause.pretty(exit.cause),
               }
           yield* publisher.failAssistant(error)
-          yield* publisher.publishStepFailure()
+          yield* publisher.publishStepFailure(latest)
           if (interrupted) return yield* Effect.interrupt
           return yield* new StepFailedError({ error })
         }),
@@ -854,6 +935,8 @@ export const node = makeLocationNode({
   deps: [
     Bus.node,
     ExternalAgent.node,
+    ModelCatalog.node,
+    ProviderCatalog.node,
     Environment.node,
     Flag.node,
     LocationLifecycle.node,

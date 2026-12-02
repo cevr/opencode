@@ -32,6 +32,17 @@ export interface ExternalAgentTurn {
    * stopped is closed as an error. Optional, as `reasoning` is.
    */
   readonly tool?: (call: ExternalAgentToolCall) => Effect.Effect<ExternalAgentToolHandle>
+  /**
+   * Names the model this turn's step runs on, as a native step records its model: the assistant message and the
+   * session carry it. Call it before the first write so the step shows it while it runs; a later call moves the
+   * session's model only. Optional, as `reasoning` is.
+   */
+  readonly model?: (model: ExternalAgentModel) => Effect.Effect<void>
+  /**
+   * Reports the usage the step has reached while it runs (the step's totals so far, not a delta), so its live context
+   * and cost move. The usage `run` returns is the step's final usage. Optional, as `reasoning` is.
+   */
+  readonly usage?: (usage: ExternalAgentUsage) => Effect.Effect<void>
   /** Holds the turn until `until` (epoch ms), shown as the step's retry state as a routing hold is; interruptible. */
   readonly hold: (input: { readonly reason: string; readonly until: number }) => Effect.Effect<void>
 }
@@ -65,12 +76,37 @@ export interface ExternalAgentToolHandle {
   readonly fail: (message: string) => Effect.Effect<void>
 }
 
-/** What a finished turn used, recorded on its step as a model's usage is. */
+/**
+ * The model a step runs on. Its ids need not be in the host's catalogue: an unknown model shows by `name` (else its
+ * ids) and measures context against `contextLimit`; a known one reads the catalogue as usual.
+ */
+export interface ExternalAgentModel {
+  readonly providerID: string
+  readonly id: string
+  readonly variant?: string
+  /** Display name for a model the catalogue lacks. */
+  readonly name?: string
+  /** Context window in tokens, for a model the catalogue lacks. */
+  readonly contextLimit?: number
+  /**
+   * The catalogue entry whose prices cost the step when the usage gives no `cost`, for a model the catalogue lacks
+   * under its own ids (e.g. Antigravity's gemini-4-neon priced as google's). Absent, the step's own ids price it.
+   */
+  readonly pricedAs?: { readonly providerID: string; readonly modelID: string }
+}
+
+/** What a turn used, recorded on its step in the fields a model's usage fills. */
 export interface ExternalAgentUsage {
+  /** Input tokens not read from or written to the cache. */
   readonly inputTokens?: number
   readonly outputTokens?: number
-  /** USD; absent is zero. */
+  readonly reasoningTokens?: number
+  readonly cacheReadTokens?: number
+  readonly cacheWriteTokens?: number
+  /** USD, as charged. Absent, the catalogue's prices for the step's model (or its `pricedAs`) give it; none, zero. */
   readonly cost?: number
+  /** The step's model, as `turn.model` names it; a later name than the turn's wins. */
+  readonly model?: ExternalAgentModel
 }
 
 /**

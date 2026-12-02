@@ -1179,6 +1179,7 @@ function projectSession(db: DatabaseService, event: SessionEvent.DurableEvent): 
     case SessionEvent.Shell.Ended.type:
     case SessionEvent.Step.FirstToken.type:
     case SessionEvent.Step.Streamed.type:
+    case SessionEvent.Step.Usage.type:
     case SessionEvent.Text.Started.type:
     case SessionEvent.Text.Ended.type:
     case SessionEvent.Tool.Input.Started.type:

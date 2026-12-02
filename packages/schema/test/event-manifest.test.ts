@@ -144,6 +144,7 @@ describe("public event manifest", () => {
         "session.step.started.1",
         "session.step.first-token.1",
         "session.step.streamed.1",
+        "session.step.usage.1",
         "session.step.ended.1",
         "session.step.failed.1",
         "session.text.started.1",

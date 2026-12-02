@@ -389,6 +389,22 @@ export namespace Step {
   })
   export type Ended = typeof Ended.Type
 
+  /**
+   * Fork (external agents): the usage a step has reached while it still runs, for a runner that reports it mid-step.
+   * It moves the step's live figures only; `Ended` (or `Failed`) records the step's final usage and the session totals.
+   */
+  export const Usage = Event.durable({
+    type: "session.step.usage",
+    ...options,
+    schema: {
+      ...Base,
+      assistantMessageID: SessionMessage.ID,
+      cost: Money.USD,
+      tokens: TokenUsage.Info,
+    },
+  })
+  export type Usage = typeof Usage.Type
+
   export const Failed = Event.durable({
     type: "session.step.failed",
     ...options,
@@ -696,6 +712,7 @@ export const Definitions = Event.inventory(
   Step.Started,
   Step.FirstToken,
   Step.Streamed,
+  Step.Usage,
   Step.Ended,
   Step.Failed,
   Text.Started,

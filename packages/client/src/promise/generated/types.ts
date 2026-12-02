@@ -1586,6 +1586,16 @@ export type SessionStepStreamed = {
   data: { sessionID: SessionID; assistantMessageID: SessionMessageID }
 }
 
+export type SessionStepUsage = {
+  id: EventID
+  created: number
+  metadata?: { [x: string]: any }
+  type: "session.step.usage"
+  durable: { aggregateID: string; seq: EventSeq; version: 1 }
+  location?: LocationRef
+  data: { sessionID: SessionID; assistantMessageID: SessionMessageID; cost: MoneyUSD; tokens: TokenUsageInfo }
+}
+
 export type SessionStepEnded = {
   id: EventID
   created: number
@@ -3138,6 +3148,7 @@ export type SessionEventDurable =
   | SessionStepStarted
   | SessionStepFirstToken
   | SessionStepStreamed
+  | SessionStepUsage
   | SessionStepEnded
   | SessionStepFailed
   | SessionTextStarted
@@ -3197,6 +3208,7 @@ export type V2Event =
   | SessionStepStarted
   | SessionStepFirstToken
   | SessionStepStreamed
+  | SessionStepUsage
   | SessionStepEnded
   | SessionStepFailed
   | SessionTextStarted
@@ -4791,6 +4803,7 @@ export type EventSubscribeInput = {
         | "session.step.started"
         | "session.step.first-token"
         | "session.step.streamed"
+        | "session.step.usage"
         | "session.step.ended"
         | "session.step.failed"
         | "session.text.started"

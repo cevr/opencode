@@ -27,6 +27,7 @@ import { useData } from "./data"
 import { usePermission } from "./permission"
 import { useLocation } from "./location"
 import { parse } from "../util/model"
+import { stepModelFacts } from "../util/session"
 
 export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
   name: "Local",
@@ -506,7 +507,15 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           return {
             provider: provider?.name ?? value.providerID,
             // The speed shows beside the name, so the name is the model's own.
-            model: findModel(standardModel(value))?.name ?? `${value.modelID} (unavailable)`,
+            model:
+              findModel(standardModel(value))?.name ??
+              (route.data.type === "session"
+                ? stepModelFacts(data.session.message.list(route.data.sessionID) ?? [], {
+                    providerID: value.providerID,
+                    id: value.modelID,
+                  }).name
+                : undefined) ??
+              `${value.modelID} (unavailable)`,
             reasoning: (info?.variants?.length ?? 0) !== 0,
           }
         }),
