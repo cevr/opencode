@@ -275,6 +275,19 @@ const harness = Effect.fnUntraced(function* (input?: HarnessInput) {
 const outputSessionID = (value: unknown) =>
   Schema.decodeUnknownSync(Schema.Struct({ sessionID: Session.ID }))(value).sessionID
 
+/** Waits until `sessionID` has an assistant reply containing `text`. */
+const waitForText = (app: { readonly sessions: Session.Interface }, sessionID: Session.ID, text: string) =>
+  app.sessions.context(sessionID).pipe(
+    Effect.map((messages) =>
+      messages.some(
+        (message) =>
+          message.type === "assistant" &&
+          message.content.some((part) => part.type === "text" && part.text.includes(text)),
+      ),
+    ),
+    Effect.repeat({ until: (found) => found, times: 500, schedule: Schedule.spaced(20) }),
+  )
+
 const deliveredReports = (app: { readonly sessions: Session.Interface }, sessionID: Session.ID) =>
   app.sessions
     .context(sessionID)
@@ -408,7 +421,38 @@ describe("Code Mode session jobs", () => {
 
 describe("subagent idle reports end to end", () => {
   e2e.live(
-    "reports immediately with running background work and again after the shell exits",
+    "stopping an idle child whose own work still runs reports it cancelled, once",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* harness()
+        const command = process.platform === "win32" ? "Start-Sleep -Seconds 600" : "sleep 600"
+        yield* h.llm.serve(
+          script({
+            reviewer: [
+              TestLLM.toolCall("call-shell", "shell", { command, background: true }),
+              TestLLM.text("Started tests", "turn-1"),
+            ],
+            build: [TestLLM.text("parent ack", "parent-1"), TestLLM.text("parent ack", "parent-2")],
+          }),
+        )
+        const childID = outputSessionID((yield* h.call("call-launch")).metadata)
+        yield* waitForText(h, childID, "Started tests")
+        yield* h.sessions.wait(childID)
+        expect(yield* deliveredReports(h, h.parent.id)).toEqual([])
+
+        yield* h.sessions.stop(childID)
+        yield* waitForReports(h, h.parent.id, 1)
+        yield* h.sessions.wait(h.parent.id)
+        const reports = yield* deliveredReports(h, h.parent.id)
+        expect(reports).toHaveLength(1)
+        expect(reports[0]?.metadata).toMatchObject({ childID, state: "cancelled" })
+        expect((yield* h.jobs.get(childID))?.status).not.toBe("running")
+      }),
+    30_000,
+  )
+
+  e2e.live(
+    "reports once, when the child's own background work has ended",
     () =>
       Effect.gen(function* () {
         const h = yield* harness()
@@ -430,30 +474,26 @@ describe("subagent idle reports end to end", () => {
 
         const launched = yield* h.call("call-launch")
         expect(launched).toMatchObject({ status: "completed", metadata: { status: "running" } })
+        const childID = outputSessionID(launched.metadata)
 
-        yield* waitForReports(h, h.parent.id, 1)
-        const first = yield* deliveredReports(h, h.parent.id)
-        expect(first).toHaveLength(1)
-        expect(first[0]?.text).toContain(
-          `<background-result kind="subagent" sessionID="${outputSessionID(launched.metadata)}" state="running"`,
-        )
-        expect(first[0]?.metadata?.state).toBe("completed")
-        expect(first[0]!.text).toContain("Started tests")
-        expect(first[0]!.text).toContain("Background work still running:\n- shell (")
-        expect(first[0]!.text).toContain(command)
+        // Fork (quiet reports): the first period ends with the child's shell running, which reports nothing and
+        // keeps the child's Job open, so the parent still sees it running.
+        yield* waitForText(h, childID, "Started tests")
+        yield* h.sessions.wait(childID)
+        expect(yield* deliveredReports(h, h.parent.id)).toEqual([])
+        expect((yield* h.jobs.get(childID))?.status).toBe("running")
 
         yield* Effect.promise(() => Bun.write(release, "go"))
-        yield* waitForReports(h, h.parent.id, 2)
-        const second = yield* deliveredReports(h, h.parent.id)
-        expect(second).toHaveLength(2)
-        expect(second[1]!.id).not.toBe(first[0]!.id)
-        expect(second[1]?.text).toContain(
-          `<background-result kind="subagent" sessionID="${outputSessionID(launched.metadata)}" state="completed"`,
+        yield* waitForReports(h, h.parent.id, 1)
+        yield* h.sessions.wait(h.parent.id)
+        const reports = yield* deliveredReports(h, h.parent.id)
+        expect(reports).toHaveLength(1)
+        expect(reports[0]?.text).toContain(
+          `<background-result kind="subagent" sessionID="${childID}" state="completed"`,
         )
-        expect(second[1]?.metadata?.state).toBe("completed")
-        expect(second[1]!.text).toContain("Tests green")
-        expect(second[1]!.text).not.toContain("Started tests")
-        expect(second[1]!.text).not.toContain("Background work still running:")
+        expect(reports[0]!.text).toContain("Tests green")
+        expect(reports[0]!.text).not.toContain("Started tests")
+        expect(reports[0]!.text).not.toContain("Background work still running:")
         expect(yield* h.jobs.pendingBackground).toEqual([])
       }),
     30_000,
@@ -589,35 +629,24 @@ describe("subagent idle reports end to end", () => {
         const launched = yield* h.call("call-child", { description: "child review" })
         const childID = outputSessionID(launched.metadata)
 
-        yield* waitForReports(h, h.parent.id, 1)
-        const firstRoot = (yield* deliveredReports(h, h.parent.id))[0]!
-        expect(firstRoot.text).toContain("child launched grandchild")
-        expect(firstRoot.text).toContain("Background work still running:")
-        expect(firstRoot.text).toMatch(/- (subagent \(fallback, sessionID: ses_|shell \()/)
-
-        yield* waitForReports(h, childID, 1)
-        const firstChild = (yield* deliveredReports(h, childID))[0]!
-        const grandchildID = Schema.decodeUnknownSync(Session.ID)(firstChild.metadata?.childID)
-        expect(firstChild.text).toContain("grandchild started tests")
-        expect(firstChild.text).toContain("Background work still running:\n- shell (")
-
-        // The child reports the grandchild's still-running shell to the root, attributed to
-        // the grandchild's session rather than skipping a level.
-        yield* waitForReports(h, h.parent.id, 2)
-        const secondRoot = (yield* deliveredReports(h, h.parent.id))[1]!
-        expect(secondRoot.text).toContain("child saw first grandchild report")
-        expect(secondRoot.text).toContain("Background work still running:\n- shell (")
-        expect(secondRoot.text).toContain(`in ${grandchildID})`)
+        // Fork (quiet reports): neither level reports while the grandchild's shell runs.
+        yield* waitForText(h, childID, "child launched grandchild")
+        yield* h.sessions.wait(childID)
+        expect(yield* deliveredReports(h, h.parent.id)).toEqual([])
 
         yield* Effect.promise(() => Bun.write(release, "go"))
-        yield* waitForReports(h, childID, 2)
-        yield* waitForReports(h, h.parent.id, 3)
+        yield* waitForReports(h, childID, 1)
+        yield* waitForReports(h, h.parent.id, 1)
+        yield* h.sessions.wait(h.parent.id)
         const childReports = yield* deliveredReports(h, childID)
         const rootReports = yield* deliveredReports(h, h.parent.id)
-        expect(childReports[1]!.text).toContain("grandchild finished")
-        expect(childReports[1]!.text).not.toContain("Background work still running:")
-        expect(childReports.every((report) => report.metadata?.childID === grandchildID)).toBe(true)
-        expect(rootReports.some((report) => report.text.includes("child saw grandchild finish"))).toBe(true)
+        const grandchildID = Schema.decodeUnknownSync(Session.ID)(childReports[0]?.metadata?.childID)
+        expect(childReports).toHaveLength(1)
+        expect(childReports[0]!.text).toContain("grandchild finished")
+        expect(childReports[0]!.text).not.toContain("Background work still running:")
+        expect(rootReports).toHaveLength(1)
+        expect(rootReports[0]!.text).toContain("child saw first grandchild report")
+        expect(rootReports[0]!.text).not.toContain("Background work still running:")
         expect(rootReports.every((report) => report.metadata?.childID === childID)).toBe(true)
         // A grandchild's shell is named in the child's background list, but the grandchild
         // never sends its own `<background-result kind="subagent">` report to the root.

@@ -50,7 +50,10 @@ function run(
     recovery,
     notificationID,
     background: true,
+    // Fork (quiet reports): a turn that ended with the child's own background work running keeps its Job open
+    // until the child reports.
     run: turn.pipe(
+      Effect.andThen(execution.reported?.(id) ?? Effect.void),
       // Only an explicit caller cancel releases the child's claim. A server shutdown
       // interrupts this job but must leave the child resumable on the next start.
       Effect.onInterrupt(() =>

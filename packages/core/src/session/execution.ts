@@ -61,6 +61,12 @@ export interface Interface {
   readonly stop: (sessionID: SessionSchema.ID) => Effect.Effect<boolean>
   /** Whether the Session was stopped and not resumed since. */
   readonly stopped: (sessionID: SessionSchema.ID) => Effect.Effect<boolean>
+  /**
+   * Fork (quiet reports): resolves once the child's report is claimed. A period that ended with the child's own
+   * background work still running reported nothing and left its Job open; a later period's report, or a stop,
+   * settles it. Returns at once otherwise.
+   */
+  readonly reported?: (sessionID: SessionSchema.ID) => Effect.Effect<void>
 }
 
 /** How the restart sweep (SessionRestart) recovered a claim. */
@@ -151,6 +157,19 @@ export const layer = Layer.effect(
       stopped,
       db,
     })
+    // One terminal observation of a busy period: the parent's report, committed with the terminal event.
+    const settle = Effect.fnUntraced(function* (
+      sessionID: SessionSchema.ID,
+      outcome: Exclude<ReturnType<typeof terminal>, { readonly type: "interrupted"; readonly reason: "shutdown" }>,
+    ) {
+      // Claim the Job generation before cancelling it so the settlement commit owns its outbox row.
+      const settlement = yield* subagentReport.prepare(sessionID, outcome)
+      if (outcome.type === "interrupted") yield* jobs.cancel(sessionID)
+      yield* publishTerminal(bus, sessionID, outcome, settlement.commit)
+      // Post-commit delivery is best effort: a retained outbox marker is recovered on the
+      // next restart, and a delivery defect must not fail the settled hook.
+      yield* settlement.deliver.pipe(Effect.ignoreCause({ log: "Error", message: "Subagent report delivery failed" }))
+    })
     // Sessions a `recover` asked to run: their next run's first drain checks the stop mark before running the turn.
     const recovering = new Set<SessionSchema.ID>()
     // A recovered waiting turn's deferred budget charge, carried to each drain of its run until the run settles.
@@ -235,15 +254,7 @@ export const layer = Layer.effect(
               yield* bus.publish(SessionEvent.Execution.Interrupted, { sessionID, reason: "shutdown" })
               return
             }
-            // Claim the Job generation before cancelling it so the settlement commit owns its outbox row.
-            const settlement = yield* subagentReport.prepare(sessionID, outcome)
-            if (outcome.type === "interrupted") yield* jobs.cancel(sessionID)
-            yield* publishTerminal(bus, sessionID, outcome, settlement.commit)
-            // Post-commit delivery is best effort: a retained outbox marker is recovered on the
-            // next restart, and a delivery defect must not fail the settled hook.
-            yield* settlement.deliver.pipe(
-              Effect.ignoreCause({ log: "Error", message: "Subagent report delivery failed" }),
-            )
+            yield* settle(sessionID, outcome)
           }),
         ),
     })
@@ -295,9 +306,13 @@ export const layer = Layer.effect(
           yield* jobs.cancelOwned(sessionID)
           const interrupted = yield* coordinator.interrupt(sessionID, "user")
           yield* coordinator.awaitIdle(sessionID)
+          // Fork (quiet reports): an idle child whose Job a quiet period left open settles as the stop's cancelled report.
+          if (!interrupted && subagentReport.waiting(sessionID))
+            yield* reportLifecycle(sessionID, settle(sessionID, { type: "interrupted", reason: "user" }))
           return interrupted
         }),
       stopped,
+      reported: subagentReport.wait,
     })
   }),
 )

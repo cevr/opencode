@@ -2,7 +2,7 @@ export * as SubagentReport from "./subagent-report.js"
 
 import { Automation } from "@opencode/schema/automation"
 import { CodeModeAgents } from "../../codemode/agents.js"
-import { Effect, Result } from "effect"
+import { Deferred, Effect, Result } from "effect"
 import type { Bus } from "../../bus.js"
 import type { Database } from "../../database/database.js"
 import type { Job } from "../../job.js"
@@ -68,6 +68,20 @@ export const make = (deps: Deps) => {
   const clear = (sessionID: SessionSchema.ID) => {
     periods.delete(sessionID)
   }
+
+  // Fork (quiet reports): children whose Job a quiet period kept open, until a later period reports.
+  const waiting = new Map<SessionSchema.ID, Deferred.Deferred<void>>()
+  const wait = (sessionID: SessionSchema.ID) =>
+    Effect.suspend(() => {
+      const done = waiting.get(sessionID)
+      return done ? Deferred.await(done) : Effect.void
+    })
+  const release = (sessionID: SessionSchema.ID) =>
+    Effect.suspend(() => {
+      const done = waiting.get(sessionID)
+      waiting.delete(sessionID)
+      return done ? Deferred.succeed(done, undefined) : Effect.void
+    })
 
   const resolveBody = Effect.fnUntraced(function* (
     sessionID: SessionSchema.ID,
@@ -177,8 +191,21 @@ export const make = (deps: Deps) => {
   ) {
     const period = periods.get(sessionID)
     periods.delete(sessionID)
-    const jobState = yield* deps.jobs.prepareSubagentReport(sessionID, period?.boundGeneration)
     const initial = yield* deps.store.get(sessionID)
+    const running = initial?.parentID
+      ? yield* SessionBackground.outstanding(deps.jobs, deps.store, sessionID, yield* deps.draining)
+      : []
+    // Fork (quiet reports): a period that ends with the child's own background work still running reports nothing.
+    // Its Job stays open (SubagentJob waits on `wait`), so the child reports once, when a period ends with nothing
+    // outstanding.
+    if (outcome.type === "succeeded" && running.length > 0) {
+      if ((yield* deps.jobs.currentGeneration(sessionID))?.running && !waiting.has(sessionID))
+        waiting.set(sessionID, yield* Deferred.make<void>())
+      return { commit: () => deps.store.release(sessionID), deliver: Effect.void }
+    }
+    const jobState = yield* deps.jobs.prepareSubagentReport(sessionID, period?.boundGeneration)
+    // Claimed (or not the Job's to report): the open Job may settle now.
+    yield* release(sessionID)
     // An automation run's child or a Code Mode agent() child finishes quietly; only a follow-up the parent sent through a Job reports back.
     // A stopped child's later periods, woken by its owner or a stray notice, are not its parent's to hear.
     if (
@@ -193,10 +220,6 @@ export const make = (deps: Deps) => {
         deliver: Effect.void,
       }
     }
-    const running = initial?.parentID
-      ? yield* SessionBackground.outstanding(deps.jobs, deps.store, sessionID, yield* deps.draining)
-      : []
-
     const box: { postCommit: PostCommit } = { postCommit: { type: "none" } }
 
     // Runs inside Bus.publish's BEGIN IMMEDIATE transaction: pure flat db.* + Clock only.
@@ -249,5 +272,5 @@ export const make = (deps: Deps) => {
     return { commit, deliver }
   })
 
-  return { started, clear, prepare }
+  return { started, clear, prepare, wait, waiting: (sessionID: SessionSchema.ID) => waiting.has(sessionID) }
 }
