@@ -3587,6 +3587,7 @@ declare module "opencode:plugin" {
     ordinal: number
     text: string
     native?: SessionMessageNative
+    partial?: true
   }>
 
   export type SessionReasoningStarted = _Event2<"session.reasoning.started", {
@@ -3796,6 +3797,7 @@ declare module "opencode:plugin" {
     ordinal: number
     text: string
     native?: SessionMessageNative
+    partial?: true
   }>
 
   export type SessionTextStarted = _Event2<"session.text.started", {

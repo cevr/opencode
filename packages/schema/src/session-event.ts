@@ -457,6 +457,11 @@ export namespace Text {
       ordinal: NonNegativeInt,
       text: Schema.String,
       native: SessionMessage.Native.pipe(optional),
+      /**
+       * Fork (external agents): the text so far of a block that is still open, so a reader that arrives mid-block
+       * reads it. A later `Ended` of the same block, partial or final, replaces it.
+       */
+      partial: Schema.Literal(true).pipe(optional),
     },
   })
   export type Ended = typeof Ended.Type
@@ -496,6 +501,11 @@ export namespace Reasoning {
       ordinal: NonNegativeInt,
       text: Schema.String,
       native: SessionMessage.Native.pipe(optional),
+      /**
+       * Fork (external agents): the text so far of a block that is still open, so a reader that arrives mid-block
+       * reads it. A later `Ended` of the same block, partial or final, replaces it.
+       */
+      partial: Schema.Literal(true).pipe(optional),
     },
   })
   export type Ended = typeof Ended.Type

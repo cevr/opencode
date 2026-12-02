@@ -32481,6 +32481,10 @@
               },
               "native": {
                 "$ref": "#/components/schemas/Session.Message.Native"
+              },
+              "partial": {
+                "type": "boolean",
+                "enum": [true]
               }
             },
             "required": ["sessionID", "assistantMessageID", "ordinal", "text"],
@@ -33550,6 +33554,10 @@
               },
               "native": {
                 "$ref": "#/components/schemas/Session.Message.Native"
+              },
+              "partial": {
+                "type": "boolean",
+                "enum": [true]
               }
             },
             "required": ["sessionID", "assistantMessageID", "ordinal", "text"],

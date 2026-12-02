@@ -2,7 +2,7 @@ export * as SessionRunnerLLM from "./llm.js"
 
 import { LLMEvent, Message } from "@opencode/ai/effect"
 import { and, desc, eq, inArray, sql } from "drizzle-orm"
-import { Cause, Clock, Duration, Effect, Exit, FiberMap, Layer } from "effect"
+import { Cause, Clock, Duration, Effect, Exit, Fiber, FiberMap, Layer, Scope } from "effect"
 import type { SessionRouteStep } from "@opencode/plugin/effect/session"
 import type { Agent } from "@opencode/schema/agent"
 import { Model } from "@opencode/schema/model"
@@ -462,11 +462,35 @@ const layer = Layer.effect(
       // The block (text or reasoning) the runner is writing; another kind of write, or a tool call, ends it.
       let open: { readonly kind: "text" | "reasoning"; readonly id: string } | undefined
       let blocks = 0
-      const end = Effect.suspend(() => {
+      // An open block's text so far is recorded durably soon after it is written (a partial end), so a reader that
+      // arrives mid-block (an API read, a TUI opened later) has it before the runner's next part, as a model's
+      // continuous stream would give it. Writes stream on as deltas in between.
+      const lifetime = yield* Scope.make()
+      let pending: Fiber.Fiber<void> | undefined
+      const settle = Effect.gen(function* () {
+        if (pending) {
+          const fiber = pending
+          pending = undefined
+          yield* Fiber.interrupt(fiber)
+        }
+      })
+      const schedule = (block: { readonly kind: "text" | "reasoning"; readonly id: string }) =>
+        Effect.gen(function* () {
+          if (pending) return
+          pending = yield* Effect.sleep(EXTERNAL_CHECKPOINT).pipe(
+            Effect.andThen(
+              Effect.suspend(() => (open === block ? publisher.checkpoint(block.kind, block.id) : Effect.void)),
+            ),
+            Effect.ensuring(Effect.sync(() => void (pending = undefined))),
+            Effect.forkIn(lifetime),
+          )
+        })
+      const end = Effect.gen(function* () {
+        yield* settle
         const block = open
         open = undefined
-        if (block === undefined) return Effect.void
-        return publisher.publish(
+        if (block === undefined) return
+        yield* publisher.publish(
           block.kind === "text" ? LLMEvent.textEnd({ id: block.id }) : LLMEvent.reasoningEnd({ id: block.id }),
         )
       })
@@ -478,10 +502,13 @@ const layer = Layer.effect(
             open = { kind, id }
             yield* publisher.publish(kind === "text" ? LLMEvent.textStart({ id }) : LLMEvent.reasoningStart({ id }))
           }
-          const id = open!.id
+          const block = open!
           yield* publisher.publish(
-            kind === "text" ? LLMEvent.textDelta({ id, text: delta }) : LLMEvent.reasoningDelta({ id, text: delta }),
+            kind === "text"
+              ? LLMEvent.textDelta({ id: block.id, text: delta })
+              : LLMEvent.reasoningDelta({ id: block.id, text: delta }),
           )
+          yield* schedule(block)
         })
       // Tool calls the runner made, recorded as hosted calls: the host neither executes them nor asks permission,
       // and no tool hook fires. A call still open when the turn ends is failed below, never left running.
@@ -567,6 +594,8 @@ const layer = Layer.effect(
           const exit = yield* restore(run(turn)).pipe(Effect.exit)
           const interrupted = Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause)
           // Stopped before it wrote anything: nothing is recorded, as for a model Step stopped before its request.
+          yield* settle
+          yield* Scope.close(lifetime, Exit.void)
           if (interrupted && !publisher.hasStarted()) return yield* Effect.interrupt
           yield* publisher.flush()
           // A call the runner left open ends with its turn.
@@ -928,6 +957,9 @@ const turnInput = (messages: ReadonlyArray<SessionMessage.Info>) => {
   const fresh = users.filter((message) => messages.indexOf(message) > last)
   return (fresh.length > 0 ? fresh : users.slice(-1)).map((message) => message.text).join("\n\n")
 }
+
+/** How soon an external runner's open text or reasoning block is recorded durably after a write (a partial end). */
+const EXTERNAL_CHECKPOINT = Duration.millis(200)
 
 export const node = makeLocationNode({
   service: Service,

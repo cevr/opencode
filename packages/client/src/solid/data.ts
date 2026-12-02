@@ -1414,7 +1414,9 @@ export function createData(config: CreateDataInput) {
       case "session.reasoning.ended":
         message.editReasoning(event.data.sessionID, event.data.assistantMessageID, (reasoning) => {
           reasoning.text = event.data.text
-          reasoning.time = { created: reasoning.time?.created ?? event.created, completed: event.created }
+          // A partial end records the text so far of a block that is still open.
+          if (!event.data.partial)
+            reasoning.time = { created: reasoning.time?.created ?? event.created, completed: event.created }
           if (event.data.native !== undefined) reasoning.native = event.data.native
         })
         return

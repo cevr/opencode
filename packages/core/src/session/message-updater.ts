@@ -415,7 +415,8 @@ export function update(adapter: Adapter, event: SessionEvent.DurableEvent) {
           { type: "reasoning", incompleteReasoning: true },
           (match) => {
             match.text = event.data.text
-            match.time = { created: match.time?.created ?? created, completed: created }
+            // A partial end (an external runner's block that is still open) records the text so far only.
+            if (!event.data.partial) match.time = { created: match.time?.created ?? created, completed: created }
             if (event.data.native !== undefined) match.native = event.data.native
           },
         )

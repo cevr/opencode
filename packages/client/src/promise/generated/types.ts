@@ -1660,6 +1660,7 @@ export type SessionTextEnded = {
     ordinal: number
     text: string
     native?: SessionMessageNative1
+    partial?: true
   }
 }
 
@@ -1686,6 +1687,7 @@ export type SessionReasoningEnded = {
     ordinal: number
     text: string
     native?: SessionMessageNative1
+    partial?: true
   }
 }
 

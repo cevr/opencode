@@ -170,13 +170,15 @@ export function createSessionRows(
 
   const messageKeys = createMemo(
     () =>
-      data.session.message.list(sessionID()).flatMap((message) =>
-        message.type === "user" || message.type === "synthetic"
-          ? [`${message.id}:${message.time.created}:${data.session.input.has(sessionID(), message.id)}`]
-          : message.type === "compaction" || message.type === "idle"
-            ? [`${message.id}:${message.time.created}`]
-            : [],
-      ),
+      data.session.message
+        .list(sessionID())
+        .flatMap((message) =>
+          message.type === "user" || message.type === "synthetic"
+            ? [`${message.id}:${message.time.created}:${data.session.input.has(sessionID(), message.id)}`]
+            : message.type === "compaction" || message.type === "idle"
+              ? [`${message.id}:${message.time.created}`]
+              : [],
+        ),
     [],
     { equals: sameKeys },
   )
@@ -289,7 +291,8 @@ export function createSessionRows(
       if (event.data.sessionID === sessionID() && event.data.text.trim())
         appendPart(
           { messageID: event.data.assistantMessageID, partID: `reasoning:${event.data.ordinal}` },
-          { type: "reasoning", time: { completed: event.created } },
+          // A partial end (an external runner's thought still being written) records its text so far, not its end.
+          event.data.partial ? { type: "reasoning" } : { type: "reasoning", time: { completed: event.created } },
         )
     }),
     data.on("session.tool.input.started", (event) => {

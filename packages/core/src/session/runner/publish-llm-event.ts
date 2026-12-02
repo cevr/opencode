@@ -169,7 +169,13 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
   const native = (metadata: ProviderMetadata | undefined) => metadata?.[input.providerMetadataKey]
   const fragments = (
     name: string,
-    ended: (id: string, value: string, ordinal: number, native?: SessionMessage.Native) => Effect.Effect<void>,
+    ended: (
+      id: string,
+      value: string,
+      ordinal: number,
+      native?: SessionMessage.Native,
+      partial?: boolean,
+    ) => Effect.Effect<void>,
     delta?: (id: string, value: string, ordinal: number) => Effect.Effect<void>,
     single = false,
   ) => {
@@ -242,6 +248,16 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
     const flush = Effect.fnUntraced(function* () {
       for (const id of Array.from(chunks.keys())) yield* end(id)
     })
+    /** Records the text so far of an open fragment as a partial end, keeping it open. */
+    const checkpoint = Effect.fnUntraced(function* (id: string) {
+      const current = chunks.get(id)
+      if (!current) return
+      if (current.timer) yield* Fiber.interrupt(current.timer)
+      yield* publishDelta(id)
+      // Chunks appended while that delta published are still pending: they follow as a delta, so leave them out.
+      const all = current.values.join("")
+      yield* ended(id, all.slice(0, all.length - current.pending.length), current.ordinal, current.native, true)
+    })
     /** Publish batched deltas now, keeping every fragment open. */
     const publishPending = Effect.fnUntraced(function* () {
       for (const [id, current] of Array.from(chunks)) {
@@ -249,13 +265,13 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
         yield* publishDelta(id)
       }
     })
-    return { start, append, end, flush, publishPending, has: (id: string) => chunks.has(id) }
+    return { start, append, end, flush, checkpoint, publishPending, has: (id: string) => chunks.has(id) }
   }
 
   const contentFragments = (name: string, events: typeof SessionEvent.Text | typeof SessionEvent.Reasoning) =>
     fragments(
       name,
-      (_id, value, ordinal, native) =>
+      (_id, value, ordinal, native, partial) =>
         Effect.gen(function* () {
           yield* bus.publish(events.Ended, {
             sessionID: input.sessionID,
@@ -263,6 +279,7 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
             ordinal,
             text: value,
             native,
+            ...(partial ? { partial: true as const } : {}),
           })
         }),
       (_id, value, ordinal) =>
@@ -607,6 +624,9 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
     progress,
     toolExecution,
     flush,
+    /** Records an open text or reasoning block's text so far durably, keeping the block open. */
+    checkpoint: (kind: "text" | "reasoning", id: string): Effect.Effect<void> =>
+      Effect.uninterruptible(kind === "text" ? text.checkpoint(id) : reasoning.checkpoint(id)),
     failAssistant,
     failTool,
     publishStepFailure,

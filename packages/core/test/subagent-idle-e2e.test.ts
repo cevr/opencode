@@ -46,7 +46,21 @@ import { ShellSelect } from "@opencode/core/shell/select"
 import { makeGlobalNode, makeLocationNode } from "@opencode/util/effect/app-node"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
-import { Context, Deferred, Effect, Exit, Fiber, Layer, Logger, Ref, Schedule, Schema, Scope, Stream } from "effect"
+import {
+  Context,
+  Deferred,
+  Effect,
+  Exit,
+  Fiber,
+  Layer,
+  Logger,
+  Option,
+  Ref,
+  Schedule,
+  Schema,
+  Scope,
+  Stream,
+} from "effect"
 import { TestClock } from "effect/testing"
 import { tempGlobalLayer } from "./fixture/global"
 import { offlineModels } from "./fixture/models"
@@ -986,6 +1000,16 @@ describe("external agent kinds", () => {
         ),
       )
 
+  /** The child's transcript once its last part reads `text`, polled for up to 2 s; the last read if it never does. */
+  const settledTranscript = (h: Harness, childID: Session.ID, text: string) =>
+    transcript(h, childID).pipe(
+      Effect.repeat({
+        until: (parts) => (parts.at(-1) as { text?: string } | undefined)?.text === text,
+        times: 100,
+        schedule: Schedule.spaced(20),
+      }),
+    )
+
   /** Records tool hook calls other than the parent's own subagent call; a runner's recorded calls must reach none. */
   const countToolHooks = (h: Harness) =>
     Effect.gen(function* () {
@@ -1311,6 +1335,60 @@ describe("external agent kinds", () => {
 
         expect(sessions).toEqual([child.id])
         expect((yield* deliveredReports(h, h.parent.id))[0]?.text).toContain("opened")
+      }),
+    30_000,
+  )
+
+  e2e.live(
+    "a runner's reasoning and text reach live readers as written, before the runner's next write",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* harness()
+        const bus = Context.get(h.context, Bus.Service)
+        const thought = yield* bus
+          .subscribe(SessionEvent.Reasoning.Delta)
+          .pipe(Stream.runHead, Effect.forkScoped({ startImmediately: true }))
+        const said = yield* bus
+          .subscribe(SessionEvent.Text.Delta)
+          .pipe(Stream.runHead, Effect.forkScoped({ startImmediately: true }))
+        const thinking = yield* Deferred.make<void>()
+        const speaking = yield* Deferred.make<void>()
+        yield* registerAgy(h, (turn) =>
+          Effect.gen(function* () {
+            yield* turn.reasoning!("The cell will do it")
+            // A long think: nothing more until the test has seen the thought.
+            yield* Deferred.await(thinking)
+            yield* turn.text("Before a pause")
+            yield* Deferred.await(speaking)
+            yield* turn.text(" and after it")
+          }),
+        )
+        yield* h.llm.serve(parentAcks)
+
+        const childID = outputSessionID((yield* h.call("call-agy", { agent: "agy" })).metadata)
+        const reasoning = yield* Fiber.join(thought).pipe(Effect.timeoutOption("3 seconds"))
+        expect(Option.flatten(reasoning).pipe(Option.map((event) => event.data))).toMatchObject(
+          Option.some({ sessionID: childID, delta: "The cell will do it" }),
+        )
+        // A reader that arrives now (an API read, a TUI opened late) has the thought too, while the runner still waits.
+        expect(yield* settledTranscript(h, childID, "The cell will do it")).toEqual([
+          { type: "reasoning", text: "The cell will do it" },
+        ])
+        yield* Deferred.succeed(thinking, undefined)
+        const text = yield* Fiber.join(said).pipe(Effect.timeoutOption("3 seconds"))
+        expect(Option.flatten(text).pipe(Option.map((event) => event.data))).toMatchObject(
+          Option.some({ sessionID: childID, delta: "Before a pause" }),
+        )
+        expect(yield* settledTranscript(h, childID, "Before a pause")).toEqual([
+          { type: "reasoning", text: "The cell will do it" },
+          { type: "text", text: "Before a pause" },
+        ])
+        yield* Deferred.succeed(speaking, undefined)
+        yield* waitForReports(h, h.parent.id, 1)
+        expect(yield* transcript(h, childID)).toEqual([
+          { type: "reasoning", text: "The cell will do it" },
+          { type: "text", text: "Before a pause and after it" },
+        ])
       }),
     30_000,
   )

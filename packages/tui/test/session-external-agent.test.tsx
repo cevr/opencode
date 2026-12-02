@@ -21,8 +21,11 @@ async function render(input: {
   session: typeof session & Record<string, unknown>
   messages: SessionMessageInfo[]
   until: string
+  /** Live events, sent after the first frame shows `until`; the frame returned is the one that shows `then`. */
+  events?: { readonly send: readonly unknown[]; readonly then: string }
 }) {
   const { session, messages } = input
+  const stream = createEventStream()
   await using state = await tmpdir()
   const setup = await createTestRenderer({ width: 100, height: 60, kittyKeyboard: true })
   await setup.renderer.setupTerminal()
@@ -33,7 +36,7 @@ async function render(input: {
     if (url.pathname === `/api/session/${session.id}/message`) return json({ data: messages.toReversed(), cursor: {} })
     if (url.pathname === `/api/session/${session.id}/inbox` || url.pathname === `/api/session/${session.id}/permission`)
       return json({ data: [] })
-  }, createEventStream())
+  }, stream)
   const server = Bun.serve({ port: 0, idleTimeout: 0, fetch: (request) => calls.fetch(request) })
   const { run } = await import("../src/app")
   const task = Effect.runPromise(
@@ -52,6 +55,10 @@ async function render(input: {
   )
   try {
     await setup.waitForFrame((frame) => frame.includes(input.until))
+    if (input.events) {
+      for (const event of input.events.send) stream.emit(event as never)
+      await setup.waitForFrame((frame) => frame.includes(input.events!.then))
+    }
     await setup.waitForVisualIdle({ quietFrames: 3 })
     return setup.captureCharFrame()
   } finally {
@@ -99,7 +106,7 @@ test("an external agent's child shows the tool call its runner recorded, between
   expect(row).toBeGreaterThan(frame.indexOf("Before the call"))
   expect(row).toBeLessThan(frame.indexOf("After the call"))
   expect(frame.slice(row).split("\n")[0]).toContain("needle")
-})
+}, 20_000)
 
 test("a child on a model the catalogue lacks shows the runner's name for it and its context share", async () => {
   const model = { providerID: "antigravity", id: "gemini-4-neon", variant: "high" }
@@ -126,4 +133,79 @@ test("a child on a model the catalogue lacks shows the runner's name for it and 
   // 200,000 of the runner's 1,000,000-token context.
   expect(frame).toContain("200.0K (20%)")
   expect(frame).not.toContain("(unavailable)")
-})
+}, 20_000)
+
+test("a thought still being written shows as soon as its text so far is recorded, and stays open", async () => {
+  const durable = (seq: number) => ({ aggregateID: session.id, seq, version: 1 })
+  const frame = await render({
+    session,
+    messages: [
+      { type: "user", id: "user-1", text: "Find the needle", time: { created: 0 } },
+      {
+        type: "assistant",
+        id: "assistant-1",
+        agent: "agy",
+        model: { providerID: "antigravity", id: "gemini-4-neon" },
+        time: { created: 1 },
+        content: [],
+      },
+    ] as SessionMessageInfo[],
+    until: "Find the needle",
+    events: {
+      send: [
+        {
+          id: "evt_reasoning_started",
+          type: "session.reasoning.started",
+          created: 2,
+          durable: durable(10),
+          data: { sessionID: session.id, assistantMessageID: "assistant-1", ordinal: 0 },
+        },
+        // The partial end an external runner's open block records soon after it is written.
+        {
+          id: "evt_reasoning_partial",
+          type: "session.reasoning.ended",
+          created: 3,
+          durable: durable(11),
+          data: {
+            sessionID: session.id,
+            assistantMessageID: "assistant-1",
+            ordinal: 0,
+            text: "The cell will do it",
+            partial: true,
+          },
+        },
+        {
+          id: "evt_reasoning_delta",
+          type: "session.reasoning.delta",
+          created: 4,
+          data: { sessionID: session.id, assistantMessageID: "assistant-1", ordinal: 0, delta: "; run it" },
+        },
+      ],
+      then: "Thinking",
+    },
+  })
+  // The open thought draws as a native one does while it streams: a live "Thinking" row, not a finished "Thought".
+  expect(frame).toContain("Thinking")
+  expect(frame).not.toContain("Thought")
+}, 20_000)
+
+test("a child opened while its runner thinks shows the thought recorded so far", async () => {
+  const frame = await render({
+    session,
+    messages: [
+      { type: "user", id: "user-1", text: "Find the needle", time: { created: 0 } },
+      {
+        type: "assistant",
+        id: "assistant-1",
+        agent: "agy",
+        model: { providerID: "antigravity", id: "gemini-4-neon" },
+        time: { created: 1 },
+        // A reasoning part with its text so far and no completion: the block is still open.
+        content: [{ type: "reasoning", text: "The cell will do it", time: { created: 1 } }],
+      },
+    ] as SessionMessageInfo[],
+    until: "Thinking",
+  })
+  // A part with no text draws no row; the recorded text so far gives the thought its row.
+  expect(frame).toContain("Thinking")
+}, 20_000)

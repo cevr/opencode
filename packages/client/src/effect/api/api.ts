@@ -1151,6 +1151,7 @@ export type ExperimentalSessionLogOutput =
             readonly ordinal: number
             readonly text: string
             readonly native?: SessionMessage.Native | undefined
+            readonly partial?: true | undefined
           }
         }
       | {
@@ -1184,6 +1185,7 @@ export type ExperimentalSessionLogOutput =
             readonly ordinal: number
             readonly text: string
             readonly native?: SessionMessage.Native | undefined
+            readonly partial?: true | undefined
           }
         }
       | {
