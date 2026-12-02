@@ -41,6 +41,13 @@ export type Deps = {
    * wake after the admission.
    */
   readonly db?: Database.Interface["db"]
+  /**
+   * Fork (quiet reports): whether the period after `afterSeq` delivered a new task (a user message) to the Session.
+   * A child that already reported, with no Job to report, reports a later period with no new task (woken only by its
+   * own work's notices) to no one.
+   * Absent, every period counts as a task.
+   */
+  readonly tasked?: (sessionID: SessionSchema.ID, afterSeq: number) => Effect.Effect<boolean>
 }
 
 /** Narrow inbox admission so delivery does not depend on the full lifecycle service shape. */
@@ -69,6 +76,8 @@ export const make = (deps: Deps) => {
     periods.delete(sessionID)
   }
 
+  // Fork (quiet reports): children that reported since their last task.
+  const told = new Set<SessionSchema.ID>()
   // Fork (quiet reports): children whose Job a quiet period kept open, until a later period reports.
   const waiting = new Map<SessionSchema.ID, Deferred.Deferred<void>>()
   const wait = (sessionID: SessionSchema.ID) =>
@@ -208,12 +217,17 @@ export const make = (deps: Deps) => {
     yield* release(sessionID)
     // An automation run's child or a Code Mode agent() child finishes quietly; only a follow-up the parent sent through a Job reports back.
     // A stopped child's later periods, woken by its owner or a stray notice, are not its parent's to hear.
+    // Fork (quiet reports): nor are a child's periods after its report that carry no new task, only its own notices.
+    const tasked =
+      period === undefined || deps.tasked === undefined || (yield* deps.tasked(sessionID, period.startedSeq))
+    if (tasked) told.delete(sessionID)
     if (
       jobState.mode === "none" &&
       (!initial?.parentID ||
         Automation.isRunSession(sessionID) ||
         CodeModeAgents.sessionMarker(sessionID, initial.metadata) !== undefined ||
-        (yield* deps.stopped(sessionID)))
+        (yield* deps.stopped(sessionID)) ||
+        (told.has(sessionID) && !tasked))
     ) {
       return {
         commit: () => deps.store.release(sessionID),
@@ -265,6 +279,7 @@ export const make = (deps: Deps) => {
         const current = box.postCommit
         if (current.type === "none") return Effect.void
         if (current.type === "cleanup") return deps.jobs.completeBackground(current.notificationID)
+        told.add(sessionID)
         return deliverReport(current.report)
       }),
     )

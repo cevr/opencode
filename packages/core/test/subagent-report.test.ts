@@ -306,6 +306,7 @@ describe("SubagentReport settlement", () => {
       expect(text(second[0])).not.toContain("Background work still running:")
 
       // A human or parent follow-up prompt is another period with its own answer.
+      yield* seedUser(database, child, 299, "Follow up")
       yield* seedAssistant(database, child, 300, "Follow-up answer")
       const inbox = yield* SessionInbox.Service
       yield* inbox.admit({
@@ -514,6 +515,7 @@ describe("SubagentReport settlement", () => {
         expect(yield* SessionInbox.list(database.db, parent)).toHaveLength(1)
 
         // A resume (a parent's new task) ends the stop: the next answer reports again.
+        yield* seedUser(database, child, 299, "The new task")
         yield* seedAssistant(database, child, 300, "Answer to the new task")
         yield* execution.resume(child)
         expect(yield* execution.stopped(child)).toBe(false)
@@ -918,6 +920,21 @@ function seedSessions(
 }
 
 const encodeMessage = Schema.encodeSync(SessionMessage.Info)
+
+/** A task's prompt, as a delivered user message: a child that already reported reports again only after one. */
+function seedUser(database: Database.Service["Service"], sessionID: SessionID, seq: number, text: string) {
+  const id = SessionMessage.ID.make(`msg_user_${sessionID}_${seq}`)
+  const {
+    id: _,
+    type,
+    ...data
+  } = encodeMessage(SessionMessage.User.make({ id, type: "user", text, time: { created: DateTime.makeUnsafe(0) } }))
+  return database.db
+    .insert(SessionMessageTable)
+    .values({ id, session_id: sessionID, type, seq, time_created: 0, data })
+    .run()
+    .pipe(Effect.orDie)
+}
 
 function seedAssistant(database: Database.Service["Service"], sessionID: SessionID, seq: number, text: string) {
   const id = SessionMessage.ID.make(`msg_seed_${sessionID}_${seq}`)

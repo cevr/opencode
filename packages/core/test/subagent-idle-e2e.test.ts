@@ -1,6 +1,6 @@
 import { describe, expect } from "bun:test"
 import path from "path"
-import { LanguageModel } from "@opencode/ai/effect"
+import { AIError, InvalidRequestError, LanguageModel } from "@opencode/ai/effect"
 import type { LLMClientService } from "@opencode/ai/effect"
 import { OpenAIChat } from "@opencode/ai/protocols"
 import { TestLLM } from "@opencode/ai/testing"
@@ -152,7 +152,7 @@ const crashInbox = (crashed: Deferred.Deferred<void>) =>
 
 type InboxNode = ReturnType<typeof crashInbox>
 
-type Response = ReturnType<typeof TestLLM.text>
+type Response = ReturnType<typeof TestLLM.text> | ReturnType<typeof TestLLM.failAfter>
 
 const script = (responses: Record<string, ReadonlyArray<Response>>) => {
   const queues = new Map(Object.entries(responses).map(([agent, queue]) => [agent, [...queue]]))
@@ -421,6 +421,66 @@ describe("Code Mode session jobs", () => {
 })
 
 describe("subagent idle reports end to end", () => {
+  e2e.live(
+    "a failed child reports once, though its own shell's notice wakes it after",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* harness()
+        const release = path.join(h.dir.path, "release")
+        const command =
+          process.platform === "win32"
+            ? `while (!(Test-Path -LiteralPath '${release}')) { Start-Sleep -Milliseconds 25 }; Write-Output done`
+            : `while [ ! -e '${release}' ]; do sleep 0.025; done; printf done`
+        yield* h.llm.serve(
+          script({
+            reviewer: [
+              TestLLM.toolCall("call-shell", "shell", { command, background: true }),
+              TestLLM.failAfter(new AIError({ reason: new InvalidRequestError({ message: "bad request" }) })),
+              TestLLM.text("after the shell", "turn-2"),
+            ],
+            build: [TestLLM.text("parent ack", "parent-1"), TestLLM.text("parent ack", "parent-2")],
+          }),
+        )
+        const childID = outputSessionID((yield* h.call("call-launch")).metadata)
+        yield* waitForReports(h, h.parent.id, 1)
+
+        yield* Effect.promise(() => Bun.write(release, "go"))
+        yield* waitForText(h, childID, "after the shell")
+        yield* h.sessions.wait(childID)
+        yield* h.sessions.wait(h.parent.id)
+        const reports = yield* deliveredReports(h, h.parent.id)
+        expect(reports).toHaveLength(1)
+        expect(reports[0]?.metadata).toMatchObject({ childID, state: "error" })
+      }),
+    30_000,
+  )
+
+  e2e.live(
+    "a completed child reports once, though a late notice of its own wakes it after",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* harness()
+        yield* h.llm.serve(
+          script({
+            reviewer: [TestLLM.text("first answer", "turn-1"), TestLLM.text("noted the notice", "turn-2")],
+            build: [TestLLM.text("parent ack", "parent-1"), TestLLM.text("parent ack", "parent-2")],
+          }),
+        )
+        const childID = outputSessionID((yield* h.call("call-launch")).metadata)
+        yield* waitForReports(h, h.parent.id, 1)
+        yield* h.sessions.wait(childID)
+
+        yield* h.sessions.synthetic({ sessionID: childID, text: "Your background shell sh_1 exited.", source: "shell" })
+        yield* waitForText(h, childID, "noted the notice")
+        yield* h.sessions.wait(childID)
+        yield* h.sessions.wait(h.parent.id)
+        const reports = yield* deliveredReports(h, h.parent.id)
+        expect(reports).toHaveLength(1)
+        expect(reports[0]?.text).toContain("first answer")
+      }),
+    30_000,
+  )
+
   e2e.live(
     "stopping an idle child whose own work still runs reports it cancelled, once",
     () =>

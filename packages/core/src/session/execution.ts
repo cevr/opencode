@@ -16,6 +16,8 @@ import { SessionRunCoordinator } from "./run-coordinator.js"
 import { SessionRunner } from "./runner/index.js"
 import { SessionSchema } from "./schema.js"
 import { SessionStore } from "./store.js"
+import { SessionMessageTable } from "./sql.js"
+import { and, eq, gt } from "drizzle-orm"
 import { SessionSynthetic } from "./synthetic.js"
 import { toSessionError } from "./to-session-error.js"
 import { ExternalAgent } from "../external-agent.js"
@@ -157,6 +159,23 @@ export const layer = Layer.effect(
       ),
       stopped,
       db,
+      tasked: (sessionID, afterSeq) =>
+        db
+          .select({ id: SessionMessageTable.id })
+          .from(SessionMessageTable)
+          .where(
+            and(
+              eq(SessionMessageTable.session_id, sessionID),
+              eq(SessionMessageTable.type, "user"),
+              gt(SessionMessageTable.seq, afterSeq),
+            ),
+          )
+          .limit(1)
+          .all()
+          .pipe(
+            Effect.orDie,
+            Effect.map((rows) => rows.length > 0),
+          ),
     })
     // One terminal observation of a busy period: the parent's report, committed with the terminal event.
     const settle = Effect.fnUntraced(function* (
