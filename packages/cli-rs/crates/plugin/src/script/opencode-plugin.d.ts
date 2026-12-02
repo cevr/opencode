@@ -1397,6 +1397,7 @@ declare module "opencode:plugin" {
         }
       }
       subagent_depth?: number
+      shell_background_after?: number
       location_idle_timeout?: string | false
       policies?: Array<{
         action: "provider.use" | "tool.use" | "integration.connect" | "integration.use" | "mcp.use" | "skill.use" | "plugin.use" | "websearch.use"
@@ -1663,6 +1664,13 @@ declare module "opencode:plugin" {
     event: "add" | "change" | "unlink"
   }>
 
+  export type FormAction = {
+    key: string
+    label: string
+    value: string
+    mark?: string
+  }
+
   export type FormAnswer = Record<string, FormValue>
 
   export type FormAnswer1 = Record<string, FormValue1>
@@ -1703,6 +1711,7 @@ declare module "opencode:plugin" {
     sessionID: string
     title: string
     metadata?: FormMetadata
+    actions?: FormAction[]
     fields: FormFields
     state: FormState
   }
@@ -1730,6 +1739,7 @@ declare module "opencode:plugin" {
     sessionID: string
     title: string
     metadata?: FormMetadata
+    actions?: FormAction[]
     fields: FormFields
   }
 
@@ -1738,6 +1748,7 @@ declare module "opencode:plugin" {
     sessionID: string
     title: string
     metadata?: FormMetadata
+    actions?: FormAction[]
     fields: FormFields1
   }
 
@@ -2533,6 +2544,8 @@ declare module "opencode:plugin" {
     variant?: string
   }
 
+  export type ModelSelectionOrigin = "explicit" | "default"
+
   export type ModelSettings = Record<string, unknown>
 
   export type ModelSpeed = {
@@ -2991,6 +3004,7 @@ declare module "opencode:plugin" {
     pid: number
     hostname?: string | null
     urls: string[]
+    command?: string[] | null
     paths: {
       tmp: string
     }
@@ -3049,6 +3063,7 @@ declare module "opencode:plugin" {
     title?: string
     agent?: AgentID
     model?: ModelRef
+    modelOrigin?: ModelSelectionOrigin
     metadata?: SessionMetadata
     permissions?: PermissionRuleset
     version: string
@@ -3114,7 +3129,9 @@ declare module "opencode:plugin" {
     delivery: SessionInboxDelivery
   }
 
-  export type SessionInboxCompactionPayload = unknown
+  export type SessionInboxCompactionPayload = {
+    reason?: "auto" | "manual"
+  }
 
   export type SessionInboxDelivered = _Event2<"session.inbox.delivered", {
     sessionID: SessionID
@@ -3190,6 +3207,18 @@ declare module "opencode:plugin" {
     delivery: SessionInboxDelivery
   }
 
+  export type SessionInboxSyntheticAdmitted = {
+    id: SessionMessageID
+    sessionID: SessionID
+    time: {
+      created: number
+    }
+    type: "synthetic"
+    payload: SessionInboxSyntheticPayload
+    delivery: SessionInboxDelivery
+    held?: boolean | null
+  }
+
   export type SessionInboxSyntheticPayload = {
     text: string
     description?: string
@@ -3225,6 +3254,7 @@ declare module "opencode:plugin" {
     projectID: ProjectID
     agent?: AgentID
     model?: ModelRef
+    modelOrigin?: ModelSelectionOrigin
     cost: MoneyUSD
     tokens: TokenUsageInfo
     outcome?: "succeeded" | "failed" | "interrupted"
@@ -3528,6 +3558,7 @@ declare module "opencode:plugin" {
   export type SessionModelSelected = _Event2<"session.model.selected", {
     sessionID: SessionID
     model: ModelRef
+    origin?: ModelSelectionOrigin
     previous?: ModelRef
   }>
 
@@ -3726,6 +3757,13 @@ declare module "opencode:plugin" {
   export type SessionStepStreamed = _Event2<"session.step.streamed", {
     sessionID: SessionID
     assistantMessageID: SessionMessageID
+  }>
+
+  export type SessionStepUsage = _Event2<"session.step.usage", {
+    sessionID: SessionID
+    assistantMessageID: SessionMessageID
+    cost: MoneyUSD
+    tokens: TokenUsageInfo
   }>
 
   export type SessionStructuredError = {
@@ -4047,7 +4085,7 @@ declare module "opencode:plugin" {
     resetsAt: number
   }
 
-  export type V2Event = LocationShutdown | ModelsDevRefreshed | CredentialUpdated | CredentialSwitched | IntegrationUpdated | ProviderUpdated | ModelUpdated | AgentUpdated | SessionCreated | SessionAgentSelected | SessionModelSelected | SessionMoved | SessionRenamed | SessionMetadataUpdated | SessionPermissions | SessionViewed | SessionArchived | SessionUnarchived | SessionUsageUpdated | SessionDeleted | SessionForked | SessionInboxDelivered | SessionInboxEnqueued | SessionInboxCancelled | SessionInboxDeliveryChanged | SessionExecutionStarted | SessionExecutionSucceeded | SessionExecutionFailed | SessionExecutionInterrupted | SessionInstructionsUpdated | SessionSynthetic | SessionSkillActivated | SessionShellStarted | SessionShellEnded | SessionStepStarted | SessionStepFirstToken | SessionStepStreamed | SessionStepEnded | SessionStepFailed | SessionTextStarted | SessionTextDelta | SessionTextEnded | SessionReasoningStarted | SessionReasoningDelta | SessionReasoningEnded | SessionToolInputStarted | SessionToolInputDelta | SessionToolInputEnded | SessionToolCalled | SessionToolProgress | SessionToolSuccess | SessionToolFailed | SessionRetryScheduled | SessionCompactionStarted | SessionCompactionDelta | SessionCompactionEnded | SessionCompactionFailed | SessionRevertStaged | SessionRevertCleared | SessionRevertCommitted | FilesystemChanged | ReferenceUpdated | PermissionAsked | PermissionReplied | PluginUpdated | ProjectUpdated | WorktreeUpdated | WorktreeResolved | CommandUpdated | ConfigUpdated | SkillUpdated | PtyCreated | PtyUpdated | PtyExited | PtyDeleted | PersistentPtyAdded | PersistentPtyRemoved | PersistentPtyUpdated | ShellCreated | ShellExited | ShellDeleted | ExperimentalJobUpdated | FormCreated | FormReplied | FormCancelled | WebsearchUpdated | ExperimentalPushUpdated | ArtifactUpdated | SessionStatusUpdated | SessionIdle | TuiPromptAppend | TuiCommandExecute | TuiToastShow | TuiSessionSelect | InstallationUpdated | InstallationUpdateAvailable | VcsBranchUpdated | McpStatusChanged | McpResourcesChanged | ExperimentalMcpEvent | ExperimentalSpaceResync | ExperimentalSpaceUpdated | ExperimentalSpaceDeleted | V2EventRpc | V2EventServerConnected
+  export type V2Event = LocationShutdown | ModelsDevRefreshed | CredentialUpdated | CredentialSwitched | IntegrationUpdated | ProviderUpdated | ModelUpdated | AgentUpdated | SessionCreated | SessionAgentSelected | SessionModelSelected | SessionMoved | SessionRenamed | SessionMetadataUpdated | SessionPermissions | SessionViewed | SessionArchived | SessionUnarchived | SessionUsageUpdated | SessionDeleted | SessionForked | SessionInboxDelivered | SessionInboxEnqueued | SessionInboxCancelled | SessionInboxDeliveryChanged | SessionExecutionStarted | SessionExecutionSucceeded | SessionExecutionFailed | SessionExecutionInterrupted | SessionInstructionsUpdated | SessionSynthetic | SessionSkillActivated | SessionShellStarted | SessionShellEnded | SessionStepStarted | SessionStepFirstToken | SessionStepStreamed | SessionStepUsage | SessionStepEnded | SessionStepFailed | SessionTextStarted | SessionTextDelta | SessionTextEnded | SessionReasoningStarted | SessionReasoningDelta | SessionReasoningEnded | SessionToolInputStarted | SessionToolInputDelta | SessionToolInputEnded | SessionToolCalled | SessionToolProgress | SessionToolSuccess | SessionToolFailed | SessionRetryScheduled | SessionCompactionStarted | SessionCompactionDelta | SessionCompactionEnded | SessionCompactionFailed | SessionRevertStaged | SessionRevertCleared | SessionRevertCommitted | FilesystemChanged | ReferenceUpdated | PermissionAsked | PermissionReplied | PluginUpdated | ProjectUpdated | WorktreeUpdated | WorktreeResolved | CommandUpdated | ConfigUpdated | SkillUpdated | PtyCreated | PtyUpdated | PtyExited | PtyDeleted | PersistentPtyAdded | PersistentPtyRemoved | PersistentPtyUpdated | ShellCreated | ShellExited | ShellDeleted | ExperimentalJobUpdated | FormCreated | FormReplied | FormCancelled | WebsearchUpdated | ExperimentalPushUpdated | ArtifactUpdated | SessionStatusUpdated | SessionIdle | TuiPromptAppend | TuiCommandExecute | TuiToastShow | TuiSessionSelect | InstallationUpdated | InstallationUpdateAvailable | VcsBranchUpdated | McpStatusChanged | McpResourcesChanged | ExperimentalMcpEvent | ExperimentalSpaceResync | ExperimentalSpaceUpdated | ExperimentalSpaceDeleted | V2EventRpc | V2EventServerConnected
 
   export type V2EventRpc = {
     id: EventID
@@ -5454,7 +5492,7 @@ declare module "opencode:plugin" {
         metadata?: Record<string, unknown>
         delivery?: SessionInboxDelivery | null
         resume?: boolean | null
-      }) => Promise<SessionInboxSynthetic>
+      }) => Promise<SessionInboxSyntheticAdmitted>
       update: (input: {
         sessionID: string
         title?: string | null
