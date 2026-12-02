@@ -578,10 +578,12 @@ export function FormPrompt(props: { form: FormWithLocation }) {
   })
 
   function pasteClipboard() {
+    // The clipboard answers later; its text belongs to the question it was asked on, so drop it if the form moved on.
+    const asked = answerField()
     return clipboard
       .read()
       .then((content) => {
-        if (!active() || content?.mime !== "text/plain") return
+        if (!active() || answerField() !== asked || content?.mime !== "text/plain") return
         const value = stripAnsiSequences(content.data).replace(/\r\n?/g, "\n")
         if (store.noting) {
           if (notesArea && !notesArea.isDestroyed) notesArea.insertText(value.replace(/\n/g, " "))
@@ -1311,7 +1313,8 @@ export function FormPrompt(props: { form: FormWithLocation }) {
                             </text>
                           </Show>
                           <Show
-                            when={store.editing}
+                            when={store.editing ? answerField()?.key : undefined}
+                            keyed
                             fallback={
                               <>
                                 <text fg={other() ? theme.text.formfield.focused : theme.text.formfield.base}>
@@ -1323,33 +1326,39 @@ export function FormPrompt(props: { form: FormWithLocation }) {
                               </>
                             }
                           >
-                            <textarea
-                              flexGrow={1}
-                              cursorStyle={cursorStyle()}
-                              ref={(val: TextareaRenderable) => {
-                                textarea = val
-                                val.traits = { status: "ANSWER" }
-                                queueMicrotask(() => {
-                                  if (val.isDestroyed) return
-                                  val.setText(input())
-                                  val.gotoLineEnd()
-                                  setInputTarget(val)
-                                })
-                              }}
-                              initialValue={input()}
-                              placeholder="Type your own answer"
-                              placeholderColor={theme.text.muted}
-                              minHeight={1}
-                              maxHeight={6}
-                              textColor={theme.text.formfield.focused}
-                              focusedTextColor={theme.text.formfield.focused}
-                              cursorColor={theme.text.formfield.focused}
-                              onContentChange={(value) => {
-                                const current = answerField()
-                                if (!current || !textarea || textarea.isDestroyed) return
-                                updateCustom(current, typeof value === "string" ? value : textarea.plainText)
-                              }}
-                            />
+                            {(_key) => {
+                              // Bound to the question it opened on: its content events can arrive after the form moved on.
+                              const owner = answerField()!
+                              let own: TextareaRenderable | undefined
+                              return (
+                                <textarea
+                                  flexGrow={1}
+                                  cursorStyle={cursorStyle()}
+                                  ref={(val: TextareaRenderable) => {
+                                    textarea = own = val
+                                    val.traits = { status: "ANSWER" }
+                                    queueMicrotask(() => {
+                                      if (val.isDestroyed) return
+                                      val.setText(store.custom[owner.key] ?? "")
+                                      val.gotoLineEnd()
+                                      setInputTarget(val)
+                                    })
+                                  }}
+                                  initialValue={input()}
+                                  placeholder="Type your own answer"
+                                  placeholderColor={theme.text.muted}
+                                  minHeight={1}
+                                  maxHeight={6}
+                                  textColor={theme.text.formfield.focused}
+                                  focusedTextColor={theme.text.formfield.focused}
+                                  cursorColor={theme.text.formfield.focused}
+                                  onContentChange={(value) => {
+                                    if (!own || own.isDestroyed) return
+                                    updateCustom(owner, typeof value === "string" ? value : own.plainText)
+                                  }}
+                                />
+                              )
+                            }}
                           </Show>
                         </box>
                       </box>

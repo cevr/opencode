@@ -1445,3 +1445,152 @@ test("escape closes an open command palette instead of cancelling an arriving qu
     scene.app.renderer.destroy()
   }
 })
+
+/** Three choice questions that each take an answer of one's own. */
+const ownAnswer = (key: string): FormWithLocation["fields"][number] => ({
+  key,
+  type: "string",
+  title: `Which ${key}`,
+  options: [
+    { value: `${key}-a`, label: `First ${key}` },
+    { value: `${key}-b`, label: `Second ${key}` },
+  ],
+  custom: true,
+})
+const ownAnswers: FormWithLocation["fields"] = [ownAnswer("port"), ownAnswer("colour"), ownAnswer("size")]
+
+/** Sends `text` as one input read, as a quick Enter after the last key, a paste or dictation delivers it. */
+function oneRead(app: { renderer: { stdin: NodeJS.EventEmitter } }, text: string) {
+  app.renderer.stdin.emit("data", Buffer.from(text))
+}
+
+/** Lets any content event the editor still owes arrive. */
+const settleEditor = () => new Promise((resolve) => setTimeout(resolve, 200))
+
+/** On the question `key`, opens its own answer's editor and types `text`; the last key and Enter come in one read. */
+async function answerOwn(app: Awaited<ReturnType<typeof mountForm>>["app"], key: string, text: string) {
+  await app.waitForFrame((frame) => frame.includes(`1. First ${key}`))
+  app.mockInput.pressArrow("down")
+  app.mockInput.pressArrow("down")
+  await app.mockInput.typeText(text.slice(0, -1))
+  await app.waitFor(() => app.renderer.currentFocusedEditor?.plainText === text.slice(0, -1))
+  oneRead(app, `${text.slice(-1)}\r`)
+}
+
+test("an own answer whose last key and Enter come in one read stays on its question, not the next", async () => {
+  await using tmp = await tmpdir()
+  const prompt = await mountForm(tmp.path, 80, ownAnswers)
+  try {
+    await answerOwn(prompt.app, "port", "teal")
+    await prompt.app.waitForFrame((frame) => frame.includes("1. First colour"))
+    await settleEditor()
+    // The next question's own answer is empty, not the text typed on the one before.
+    const frame = prompt.app.captureCharFrame()
+    expect(frame).toContain("Type your own answer")
+    expect(frame).not.toContain("teal")
+
+    prompt.app.mockInput.pressEnter()
+    await prompt.app.waitForFrame((frame) => frame.includes("1. First size"))
+    prompt.app.mockInput.pressEnter()
+    await prompt.app.waitForFrame((frame) => frame.includes("enter submit"))
+    prompt.app.mockInput.pressEnter()
+    await prompt.app.waitFor(() => prompt.replies.length === 1)
+    expect(prompt.replies).toEqual([{ answer: { port: "teal", colour: "colour-a", size: "size-a" } }])
+  } finally {
+    prompt.app.renderer.destroy()
+  }
+})
+
+test("an own answer on the last question, its last key and Enter in one read, is submitted as typed", async () => {
+  await using tmp = await tmpdir()
+  const prompt = await mountForm(tmp.path, 80, ownAnswers)
+  try {
+    prompt.app.mockInput.pressEnter()
+    await prompt.app.waitForFrame((frame) => frame.includes("1. First colour"))
+    prompt.app.mockInput.pressEnter()
+    await answerOwn(prompt.app, "size", "huge")
+    await prompt.app.waitFor(() => prompt.app.renderer.currentFocusedEditor === null)
+    await settleEditor()
+    prompt.app.mockInput.pressEnter()
+    await prompt.app.waitFor(() => prompt.replies.length === 1)
+    expect(prompt.replies).toEqual([{ answer: { port: "port-a", colour: "colour-a", size: "huge" } }])
+  } finally {
+    prompt.app.renderer.destroy()
+  }
+})
+
+test("going back to earlier questions finds each one's own answer, not another's", async () => {
+  await using tmp = await tmpdir()
+  const prompt = await mountForm(tmp.path, 80, ownAnswers)
+  try {
+    await answerOwn(prompt.app, "port", "teal")
+    await answerOwn(prompt.app, "colour", "navy")
+    await prompt.app.waitForFrame((frame) => frame.includes("1. First size"))
+    await settleEditor()
+
+    prompt.app.mockInput.pressTab({ shift: true })
+    await prompt.app.waitForFrame((frame) => frame.includes("1. First colour"))
+    expect(prompt.app.captureCharFrame()).toContain("navy")
+    expect(prompt.app.captureCharFrame()).not.toContain("teal")
+    prompt.app.mockInput.pressTab({ shift: true })
+    await prompt.app.waitForFrame((frame) => frame.includes("1. First port"))
+    expect(prompt.app.captureCharFrame()).toContain("teal")
+    expect(prompt.app.captureCharFrame()).not.toContain("navy")
+
+    prompt.app.mockInput.pressTab()
+    prompt.app.mockInput.pressTab()
+    await prompt.app.waitForFrame((frame) => frame.includes("1. First size"))
+    prompt.app.mockInput.pressEnter()
+    await prompt.app.waitForFrame((frame) => frame.includes("enter submit"))
+    prompt.app.mockInput.pressEnter()
+    await prompt.app.waitFor(() => prompt.replies.length === 1)
+    expect(prompt.replies).toEqual([{ answer: { port: "teal", colour: "navy", size: "size-a" } }])
+  } finally {
+    prompt.app.renderer.destroy()
+  }
+})
+
+test("an own answer pasted with its Enter in one read stays on its question, not the next", async () => {
+  await using tmp = await tmpdir()
+  const prompt = await mountForm(tmp.path, 80, ownAnswers)
+  try {
+    await prompt.app.waitForFrame((frame) => frame.includes("1. First port"))
+    prompt.app.mockInput.pressArrow("down")
+    prompt.app.mockInput.pressArrow("down")
+    oneRead(prompt.app, "\x1b[200~teal\x1b[201~\r")
+    await prompt.app.waitForFrame((frame) => frame.includes("1. First colour"))
+    await settleEditor()
+    const frame = prompt.app.captureCharFrame()
+    expect(frame).toContain("Type your own answer")
+    expect(frame).not.toContain("teal")
+
+    prompt.app.mockInput.pressEnter()
+    await prompt.app.waitForFrame((frame) => frame.includes("1. First size"))
+    prompt.app.mockInput.pressEnter()
+    await prompt.app.waitForFrame((frame) => frame.includes("enter submit"))
+    prompt.app.mockInput.pressEnter()
+    await prompt.app.waitFor(() => prompt.replies.length === 1)
+    expect(prompt.replies).toEqual([{ answer: { port: "teal", colour: "colour-a", size: "size-a" } }])
+  } finally {
+    prompt.app.renderer.destroy()
+  }
+})
+
+test("a clipboard paste asked for on one question never lands on the next one the form moved to", async () => {
+  await using tmp = await tmpdir()
+  const prompt = await mountForm(tmp.path, 80, ownAnswers, 20, "teal")
+  try {
+    await prompt.app.waitForFrame((frame) => frame.includes("1. First port"))
+    prompt.app.mockInput.pressArrow("down")
+    prompt.app.mockInput.pressArrow("down")
+    // The clipboard shortcut and a Tab in one read: the form moves on before the clipboard answers.
+    oneRead(prompt.app, "\x16\t")
+    await prompt.app.waitForFrame((frame) => frame.includes("1. First colour"))
+    await settleEditor()
+    const frame = prompt.app.captureCharFrame()
+    expect(frame).toContain("Type your own answer")
+    expect(frame).not.toContain("teal")
+  } finally {
+    prompt.app.renderer.destroy()
+  }
+})
