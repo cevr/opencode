@@ -18,6 +18,7 @@ import { SessionSchema } from "./schema.js"
 import { SessionStore } from "./store.js"
 import { SessionSynthetic } from "./synthetic.js"
 import { toSessionError } from "./to-session-error.js"
+import { ExternalAgent } from "../external-agent.js"
 
 export interface Interface {
   /** Snapshots active execution owned by this process. */
@@ -259,6 +260,16 @@ export const layer = Layer.effect(
         ),
     })
     holder.coordinator = coordinator
+    // Fork (agent kinds): an external agent's plugin hears that its child stopped, idle or not.
+    const releaseExternal = (sessionID: SessionSchema.ID) =>
+      store.get(sessionID).pipe(
+        Effect.flatMap((session) =>
+          session
+            ? ExternalAgent.Service.use((agents) => agents.release(sessionID)).pipe(instances.provide(session))
+            : Effect.void,
+        ),
+        Effect.ignoreCause({ log: "Warn", message: "External agent release failed" }),
+      )
 
     interruption = coordinator.interruption
     return Service.of({
@@ -309,6 +320,7 @@ export const layer = Layer.effect(
           // Fork (quiet reports): an idle child whose Job a quiet period left open settles as the stop's cancelled report.
           if (!interrupted && subagentReport.waiting(sessionID))
             yield* reportLifecycle(sessionID, settle(sessionID, { type: "interrupted", reason: "user" }))
+          yield* releaseExternal(sessionID)
           return interrupted
         }),
       stopped,

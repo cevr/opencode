@@ -860,11 +860,11 @@ describe("external agent kinds", () => {
   type Harness = Effect.Success<ReturnType<typeof harness>>
 
   /** Registers `agy` through the plugin API, as a plugin's own effect would; the host maps it to its location's registry. */
-  const registerAgy = (h: Harness, run: ExternalAgent["run"]) =>
+  const registerAgy = (h: Harness, run: ExternalAgent["run"], extra: Partial<ExternalAgent> = {}) =>
     ExternalAgents.Service.pipe(
       Effect.provide(h.locations.get(h.location)),
       Effect.map((externals) => host({ agent: { ...host().agent, external: externals.register } })),
-      Effect.flatMap((ctx) => ctx.agent.external({ id: "agy", description: "An Antigravity worker", run })),
+      Effect.flatMap((ctx) => ctx.agent.external({ id: "agy", description: "An Antigravity worker", run, ...extra })),
     )
 
   const parentAcks = script({ build: [TestLLM.text("parent ack", "parent-1"), TestLLM.text("parent ack", "parent-2")] })
@@ -913,11 +913,15 @@ describe("external agent kinds", () => {
         const h = yield* harness()
         const started = yield* Deferred.make<void>()
         const stopped = yield* Deferred.make<void>()
-        yield* registerAgy(h, () =>
-          Deferred.succeed(started, undefined).pipe(
-            Effect.andThen(Effect.never),
-            Effect.onInterrupt(() => Deferred.succeed(stopped, undefined)),
-          ),
+        const released: string[] = []
+        yield* registerAgy(
+          h,
+          () =>
+            Deferred.succeed(started, undefined).pipe(
+              Effect.andThen(Effect.never),
+              Effect.onInterrupt(() => Deferred.succeed(stopped, undefined)),
+            ),
+          { release: (sessionID) => Effect.sync(() => void released.push(sessionID)) },
         )
         yield* h.llm.serve(parentAcks)
 
@@ -926,6 +930,7 @@ describe("external agent kinds", () => {
         yield* Deferred.await(started)
         expect(yield* h.sessions.stop(childID)).toBe(true)
         expect(yield* Deferred.await(stopped).pipe(Effect.timeoutOption("5 seconds"))).toMatchObject({ _tag: "Some" })
+        expect(released).toEqual([childID])
       }),
     30_000,
   )
@@ -976,6 +981,28 @@ describe("external agent kinds", () => {
           value: { data: { error: { type: "route.deferred", message: "agy is out of quota" } } },
         })
         expect((yield* deliveredReports(h, h.parent.id))[0]?.text).toContain("after the hold")
+      }),
+    30_000,
+  )
+
+  e2e.live(
+    "stopping an idle external child releases it once",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* harness()
+        const released: string[] = []
+        yield* registerAgy(h, (turn) => turn.text("done"), {
+          release: (sessionID) => Effect.sync(() => void released.push(sessionID)),
+        })
+        yield* h.llm.serve(parentAcks)
+        const childID = outputSessionID((yield* h.call("call-agy", { agent: "agy" })).metadata)
+        yield* waitForReports(h, h.parent.id, 1)
+        yield* h.sessions.wait(childID)
+        expect(released).toEqual([])
+
+        yield* h.sessions.stop(childID)
+        yield* h.sessions.remove(childID)
+        expect(released).toEqual([childID])
       }),
     30_000,
   )

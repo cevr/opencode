@@ -365,6 +365,7 @@ const layer = Layer.effect(
       const agent = selection.agent.id
       const model =
         session.model ?? Model.Ref.make({ providerID: Provider.ID.make("external"), id: Model.ID.make(agent) })
+      externals.ran(agent, sessionID)
       const prompt = turnInput(yield* store.context(sessionID))
       const publisher = createLLMEventPublisher(bus, {
         sessionID,

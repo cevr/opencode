@@ -42,6 +42,8 @@ export interface ExternalAgent {
   /** Shown in the subagent tool's list of available subagents. */
   readonly description: string
   readonly run: (turn: ExternalAgentTurn) => Effect.Effect<ExternalAgentUsage | void, { readonly message: string }>
+  /** Called once when a child this agent ran is stopped (idle or mid-turn), removed or archived. */
+  readonly release?: (sessionID: string) => Effect.Effect<void>
 }
 
 export interface AgentDomain extends AgentApi<unknown> {

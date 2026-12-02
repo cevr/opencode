@@ -2,9 +2,11 @@ export * as ExternalAgent from "./external-agent.js"
 
 import type { ExternalAgent as Definition } from "@opencode/plugin/effect/agent"
 import type { Registration } from "@opencode/plugin/effect/registration"
+import { SessionEvent } from "@opencode/schema/session-event"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
-import { Context, Effect, Layer, type Scope } from "effect"
+import { Context, Effect, Layer, type Scope, Stream } from "effect"
 import { Agent } from "./agent.js"
+import { Bus } from "./bus.js"
 
 export type { Definition }
 export type Run = Definition["run"]
@@ -14,6 +16,10 @@ export interface Interface {
   readonly register: (definition: Definition) => Effect.Effect<Registration, never, Scope.Scope>
   /** The runner of an external agent, or undefined for an agent the host runs. */
   readonly runner: (id: Agent.ID) => Run | undefined
+  /** Notes that `sessionID` runs external agent `id`, so a later stop, removal or archive releases it. */
+  readonly ran: (id: Agent.ID, sessionID: string) => void
+  /** Tells the plugin of a session it ran that the session stopped; once until it runs again. */
+  readonly release: (sessionID: string) => Effect.Effect<void>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/ExternalAgent") {}
@@ -22,12 +28,29 @@ const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const agents = yield* Agent.Service
-    const runners = new Map<Agent.ID, Run>()
+    const bus = yield* Bus.Service
+    const definitions = new Map<Agent.ID, Definition>()
+    // Sessions an external agent ran, by its definition then, until released.
+    const sessions = new Map<string, Definition>()
+    const ran = (id: Agent.ID, sessionID: string) => {
+      const definition = definitions.get(id)
+      if (definition) sessions.set(sessionID, definition)
+    }
+    const release = (sessionID: string) =>
+      Effect.suspend(() => {
+        const definition = sessions.get(sessionID)
+        sessions.delete(sessionID)
+        return definition?.release ? definition.release(sessionID) : Effect.void
+      }).pipe(Effect.ignoreCause({ log: "Warn", message: "External agent release failed" }))
+    // A removed or archived session is released as a stopped one is.
+    yield* bus.subscribe([SessionEvent.Deleted, SessionEvent.Archived]).pipe(
+      Stream.runForEach((event) => release(event.data.sessionID)),
+      Effect.forkScoped({ startImmediately: true }),
+    )
     return Service.of({
       register: Effect.fn("ExternalAgent.register")(function* (definition) {
         const id = Agent.ID.make(definition.id)
-        const run = definition.run
-        runners.set(id, run)
+        definitions.set(id, definition)
         const listed = yield* agents.transform((editor) =>
           editor.update(id, (agent) => {
             agent.mode = "subagent"
@@ -35,15 +58,17 @@ const layer = Layer.effect(
           }),
         )
         const dispose = Effect.suspend(() => {
-          if (runners.get(id) === run) runners.delete(id)
+          if (definitions.get(id) === definition) definitions.delete(id)
           return listed.dispose
         })
         yield* Effect.addFinalizer(() => dispose)
         return { dispose }
       }),
-      runner: (id) => runners.get(id),
+      runner: (id) => definitions.get(id)?.run,
+      ran,
+      release,
     })
   }),
 )
 
-export const node = makeLocationNode({ service: Service, layer, deps: [Agent.node] })
+export const node = makeLocationNode({ service: Service, layer, deps: [Agent.node, Bus.node] })
