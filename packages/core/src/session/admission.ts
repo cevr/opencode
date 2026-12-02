@@ -113,8 +113,16 @@ export const Exempt: Record<string, { readonly sites: number; readonly why: stri
     why: "an automation's scheduled prompt: the user's standing instruction naming the session; upstream kept (owner question)",
   },
   "packages/core/src/tool/plugin/subagent.ts": {
+    sites: 2,
+    why: "the parent's turn prompting its own child (a deliberate act of a live, prompted parent; upstream kept), and the external agent kind's admit check (`externals.admit`): no session admission",
+  },
+  "packages/core/src/tool/plugin/codemode-agents.ts": {
     sites: 1,
-    why: "the parent's turn prompting its own child (a deliberate act of a live, prompted parent); upstream kept",
+    why: "Code Mode's agent() prompting the child it just created (a deliberate act of a live, prompted parent); upstream kept",
+  },
+  "packages/core/src/external-agent.ts": {
+    sites: 1,
+    why: "an external agent kind's own `admit` hook, asked before its child starts: no session admission",
   },
   "packages/core/src/config/plugin/command.ts": {
     sites: 1,
