@@ -967,6 +967,147 @@ describe("external agent kinds", () => {
     30_000,
   )
 
+  /** The parts of the child's assistant messages, in order, with the volatile fields left out. */
+  const transcript = (h: Harness, childID: Session.ID) =>
+    h.sessions
+      .context(childID)
+      .pipe(
+        Effect.map((messages) =>
+          messages.flatMap((message) =>
+            message.type === "assistant"
+              ? message.content.map((part) =>
+                  part.type === "tool"
+                    ? { type: part.type, id: part.id, name: part.name, executed: part.executed, state: part.state }
+                    : { type: part.type, text: part.text },
+                )
+              : [],
+          ),
+        ),
+      )
+
+  /** Records tool hook calls other than the parent's own subagent call; a runner's recorded calls must reach none. */
+  const countToolHooks = (h: Harness) =>
+    Effect.gen(function* () {
+      const fired: string[] = []
+      const hooks = yield* PluginHooks.Service.pipe(Effect.provide(h.locations.get(h.location)))
+      yield* hooks.register("tool", "execute.before", (event) =>
+        Effect.sync(() => void (event.tool === "subagent" || fired.push(`before ${event.tool}`))),
+      )
+      yield* hooks.register("tool", "execute.after", (event) =>
+        Effect.sync(() => void (event.tool === "subagent" || fired.push(`after ${event.tool}`))),
+      )
+      return fired
+    })
+
+  e2e.live(
+    "a runner's reasoning, text and tool calls land in the child's transcript in order, run by no one",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* harness()
+        const fired = yield* countToolHooks(h)
+        yield* registerAgy(h, (turn) =>
+          Effect.gen(function* () {
+            yield* turn.reasoning!("thinking it ")
+            yield* turn.reasoning!("over")
+            yield* turn.text("before ")
+            yield* turn.text("the call")
+            const call = yield* turn.tool!({ callID: "agy-call-1", tool: "grep_search", input: { pattern: "needle" } })
+            yield* call.update({ title: "Searching", output: "1 match so far" })
+            yield* call.complete({ output: "3 matches", metadata: { matches: 3 } })
+            yield* turn.text("after the call")
+          }),
+        )
+        yield* h.llm.serve(parentAcks)
+
+        const childID = outputSessionID((yield* h.call("call-agy", { agent: "agy" })).metadata)
+        yield* waitForReports(h, h.parent.id, 1)
+        yield* h.sessions.wait(childID)
+        yield* h.sessions.wait(h.parent.id)
+
+        expect(yield* transcript(h, childID)).toEqual([
+          { type: "reasoning", text: "thinking it over" },
+          { type: "text", text: "before the call" },
+          {
+            type: "tool",
+            id: "agy-call-1",
+            name: "grep_search",
+            executed: true,
+            state: {
+              status: "completed",
+              input: { pattern: "needle" },
+              content: [{ type: "text", text: "3 matches" }],
+              metadata: { title: "Searching", matches: 3 },
+            },
+          },
+          { type: "text", text: "after the call" },
+        ])
+        expect((yield* deliveredReports(h, h.parent.id)).map((report) => report.text)).toEqual([
+          `<background-result kind="subagent" sessionID="${childID}" state="completed" description="review">\nbefore the call\n\nafter the call\n</background-result>`,
+        ])
+        expect(fired).toEqual([])
+        expect((yield* h.llm.requests()).filter((request) => request.model.id === "agy")).toEqual([])
+      }),
+    30_000,
+  )
+
+  e2e.live(
+    "a failed run closes its open tool call as an error",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* harness()
+        const fired = yield* countToolHooks(h)
+        yield* registerAgy(h, (turn) =>
+          Effect.gen(function* () {
+            yield* turn.tool!({ callID: "agy-call-1", tool: "kernel", input: { code: "1 + 1" } })
+            return yield* Effect.fail({ message: "runner crashed" })
+          }),
+        )
+        yield* h.llm.serve(parentAcks)
+
+        const childID = outputSessionID((yield* h.call("call-agy", { agent: "agy" })).metadata)
+        yield* waitForReports(h, h.parent.id, 1)
+        yield* h.sessions.wait(childID)
+        yield* h.sessions.wait(h.parent.id)
+
+        expect(yield* transcript(h, childID)).toMatchObject([
+          {
+            type: "tool",
+            name: "kernel",
+            state: { status: "error", input: { code: "1 + 1" }, error: { type: "tool.execution" } },
+          },
+        ])
+        expect((yield* deliveredReports(h, h.parent.id))[0]?.metadata).toMatchObject({ childID, state: "error" })
+        expect(fired).toEqual([])
+      }),
+    30_000,
+  )
+
+  e2e.live(
+    "a stopped run closes its open tool call as aborted",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* harness()
+        const opened = yield* Deferred.make<void>()
+        yield* registerAgy(h, (turn) =>
+          turn.tool!({ callID: "agy-call-1", tool: "grep_search", input: { pattern: "needle" } }).pipe(
+            Effect.andThen(Deferred.succeed(opened, undefined)),
+            Effect.andThen(Effect.never),
+          ),
+        )
+        yield* h.llm.serve(parentAcks)
+
+        const childID = outputSessionID((yield* h.call("call-agy", { agent: "agy" })).metadata)
+        yield* Deferred.await(opened)
+        expect(yield* h.sessions.stop(childID)).toBe(true)
+        yield* h.sessions.wait(childID)
+
+        expect(yield* transcript(h, childID)).toMatchObject([
+          { type: "tool", name: "grep_search", state: { status: "error", error: { type: "aborted" } } },
+        ])
+      }),
+    30_000,
+  )
+
   e2e.live(
     "stop reaches the runner",
     () =>

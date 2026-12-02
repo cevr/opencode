@@ -23,6 +23,7 @@ import { SessionEvent } from "../event.js"
 import { SessionInbox } from "../inbox.js"
 import { SessionBackground } from "../background.js"
 import { Job } from "../../job.js"
+import type { Tool } from "../../tool.js"
 import { SessionHistory } from "../history.js"
 import { SessionModelRequest } from "../model-request.js"
 import { SessionModelTransport } from "../model-transport.js"
@@ -375,20 +376,103 @@ const layer = Layer.effect(
         started: yield* Clock.currentTimeMillis,
         assistantMessageID: state.message,
       })
-      const id = "external"
-      let writing = false
       let holds = state.holds
+      // The block (text or reasoning) the runner is writing; another kind of write, or a tool call, ends it.
+      let open: { readonly kind: "text" | "reasoning"; readonly id: string } | undefined
+      let blocks = 0
+      const end = Effect.suspend(() => {
+        const block = open
+        open = undefined
+        if (block === undefined) return Effect.void
+        return publisher.publish(
+          block.kind === "text" ? LLMEvent.textEnd({ id: block.id }) : LLMEvent.reasoningEnd({ id: block.id }),
+        )
+      })
+      const write = (kind: "text" | "reasoning", delta: string) =>
+        Effect.gen(function* () {
+          if (open?.kind !== kind) {
+            yield* end
+            const id = `${kind}-${blocks++}`
+            open = { kind, id }
+            yield* publisher.publish(kind === "text" ? LLMEvent.textStart({ id }) : LLMEvent.reasoningStart({ id }))
+          }
+          const id = open!.id
+          yield* publisher.publish(
+            kind === "text" ? LLMEvent.textDelta({ id, text: delta }) : LLMEvent.reasoningDelta({ id, text: delta }),
+          )
+        })
+      // Tool calls the runner made, recorded as hosted calls: the host neither executes them nor asks permission,
+      // and no tool hook fires. A call still open when the turn ends is failed below, never left running.
+      const calls = new Map<string, { settled: boolean; metadata: Tool.Metadata }>()
+      const meta = (
+        call: { metadata: Tool.Metadata },
+        input: { readonly title?: string; readonly metadata?: Record<string, unknown>; readonly output?: string },
+      ) => {
+        call.metadata = {
+          ...call.metadata,
+          ...(input.metadata as Tool.Metadata | undefined),
+          ...(input.title === undefined ? {} : { title: input.title }),
+          ...(input.output === undefined ? {} : { output: input.output }),
+        }
+        return call.metadata
+      }
+      const tool = (input: {
+        readonly callID: string
+        readonly tool: string
+        readonly input: Record<string, unknown>
+        readonly title?: string
+      }) =>
+        Effect.gen(function* () {
+          if (calls.has(input.callID))
+            return yield* Effect.die(new Error(`Duplicate external tool call: ${input.callID}`))
+          yield* end
+          const call = { settled: false, metadata: {} as Tool.Metadata }
+          calls.set(input.callID, call)
+          yield* publisher.publish(
+            LLMEvent.toolCall({ id: input.callID, name: input.tool, input: input.input, providerExecuted: true }),
+          )
+          if (input.title !== undefined) yield* publisher.progress(input.callID, meta(call, { title: input.title }))
+          const settle = Effect.sync(() => {
+            if (call.settled) return false
+            call.settled = true
+            return true
+          })
+          return {
+            update: (update: {
+              readonly title?: string
+              readonly metadata?: Record<string, unknown>
+              readonly output?: string
+            }) =>
+              Effect.suspend(() => (call.settled ? Effect.void : publisher.progress(input.callID, meta(call, update)))),
+            complete: (result: {
+              readonly output: string
+              readonly title?: string
+              readonly metadata?: Record<string, unknown>
+            }) =>
+              Effect.gen(function* () {
+                if (!(yield* settle)) return
+                // The output so far gives way to the final output, the part's content.
+                const { output: _, ...metadata } = meta(call, { title: result.title, metadata: result.metadata })
+                yield* publisher.toolExecution(input.callID, input.tool, {
+                  content: [{ type: "text", text: result.output }],
+                  metadata,
+                })
+              }),
+            fail: (message: string) =>
+              Effect.gen(function* () {
+                if (!(yield* settle)) return
+                yield* publisher.failTool(input.callID, { type: "tool.execution", message }, call.metadata)
+              }),
+          }
+        })
       const turn = {
         sessionID,
         parentID: session.parentID,
         agent,
         prompt,
-        text: (delta: string) =>
-          Effect.gen(function* () {
-            if (!writing) yield* publisher.publish(LLMEvent.textStart({ id }))
-            writing = true
-            yield* publisher.publish(LLMEvent.textDelta({ id, text: delta }))
-          }),
+        text: (delta: string) => write("text", delta),
+        reasoning: (delta: string) => write("reasoning", delta),
+        tool,
         hold: (input: { readonly reason: string; readonly until: number }) =>
           Effect.suspend(() =>
             awaitHold(sessionID, { message: state.message, holds: ++holds }, { ...input, agent, model }),
@@ -401,6 +485,14 @@ const layer = Layer.effect(
           // Stopped before it wrote anything: nothing is recorded, as for a model Step stopped before its request.
           if (interrupted && !publisher.hasStarted()) return yield* Effect.interrupt
           yield* publisher.flush()
+          // A call the runner left open ends with its turn.
+          yield* publisher.failUnsettledTools(
+            interrupted
+              ? { type: "aborted", message: "Tool execution aborted" }
+              : Exit.isSuccess(exit)
+                ? { type: "tool.execution", message: "The agent's turn ended before this call finished" }
+                : { type: "tool.execution", message: "The agent's turn failed before this call finished" },
+          )
           if (Exit.isSuccess(exit)) {
             const used = exit.value ?? {}
             yield* publisher.streamed()

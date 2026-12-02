@@ -20,8 +20,49 @@ export interface ExternalAgentTurn {
   readonly prompt: string
   /** Streams part of the turn's reply. The reply is all the text written, in order; it is the turn's final message. */
   readonly text: (delta: string) => Effect.Effect<void>
+  /**
+   * Streams part of the turn's reasoning, as a reasoning part ordered with the text and tool calls around it. Optional
+   * so a runner can tell a host older than transcript parts: `if (turn.reasoning) …`.
+   */
+  readonly reasoning?: (delta: string) => Effect.Effect<void>
+  /**
+   * Records a tool call the runner made, as a tool part in state running that shows in the transcript as a model's
+   * call does: the host does not execute it, ask permission for it or fire tool hooks. A registered tool's name renders
+   * with that tool's view; any other name renders generically. A call left open when the turn ends, fails or is
+   * stopped is closed as an error. Optional, as `reasoning` is.
+   */
+  readonly tool?: (call: ExternalAgentToolCall) => Effect.Effect<ExternalAgentToolHandle>
   /** Holds the turn until `until` (epoch ms), shown as the step's retry state as a routing hold is; interruptible. */
   readonly hold: (input: { readonly reason: string; readonly until: number }) => Effect.Effect<void>
+}
+
+/** A tool call an external agent's runner made. */
+export interface ExternalAgentToolCall {
+  /** Unique within the turn. */
+  readonly callID: string
+  /** The runner's tool name; it need not be a tool the host has. */
+  readonly tool: string
+  readonly input: Record<string, unknown>
+  /** Kept in the part's metadata as `title`. */
+  readonly title?: string
+}
+
+/** An open tool call. Each method after the call is closed does nothing. */
+export interface ExternalAgentToolHandle {
+  /** Merges into the running part's metadata; `title` and `output` (the output so far) land as those keys. */
+  readonly update: (input: {
+    readonly title?: string
+    readonly metadata?: Record<string, unknown>
+    readonly output?: string
+  }) => Effect.Effect<void>
+  /** Completes the call with its output as the part's text content; metadata merges as `update`'s does. */
+  readonly complete: (input: {
+    readonly output: string
+    readonly title?: string
+    readonly metadata?: Record<string, unknown>
+  }) => Effect.Effect<void>
+  /** Fails the call with `message` as its error. */
+  readonly fail: (message: string) => Effect.Effect<void>
 }
 
 /** What a finished turn used, recorded on its step as a model's usage is. */
