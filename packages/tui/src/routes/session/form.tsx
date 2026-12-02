@@ -354,9 +354,9 @@ export function FormPrompt(props: { form: FormWithLocation }) {
   )
 
   // Typing with the custom row highlighted starts the custom answer with that key,
-  // no Enter first. On an option row, letters do nothing but the notes key, and a
-  // digit picks the row it numbers. Keys typed before the notes field takes focus
-  // land in its draft.
+  // no Enter first; a digit that numbers a row still picks that row and types nothing.
+  // On an option row, letters do nothing but the notes key, and a digit picks the row
+  // it numbers. Keys typed before the notes field takes focus land in its draft.
   onCleanup(
     keymap.intercept("key", ({ event, consume }) => {
       if (!active()) return
@@ -370,6 +370,7 @@ export function FormPrompt(props: { form: FormWithLocation }) {
       }
       if (textual() || !other() || (store.editing && renderer.currentFocusedEditor === textarea)) return
       if ((!store.editing && event.sequence === " ") || !/^[^\p{C}\p{Zl}\p{Zp}]$/u.test(event.sequence)) return
+      if (!store.editing && /^[1-9]$/.test(event.sequence) && Number(event.sequence) <= rows().length + 1) return
       const current = answerField()
       if (!current) return
       updateCustom(current, input() + event.sequence)

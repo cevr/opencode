@@ -1594,3 +1594,133 @@ test("a clipboard paste asked for on one question never lands on the next one th
     prompt.app.renderer.destroy()
   }
 })
+
+type FormApp = Awaited<ReturnType<typeof mountForm>>["app"]
+
+/** Answers the first question with its own answer `text`, then goes back to it from the second. */
+async function revisitOwn(app: FormApp, text: string) {
+  await answerOwn(app, "port", text)
+  await app.waitForFrame((frame) => frame.includes("1. First colour"))
+  await settleEditor()
+  app.mockInput.pressTab({ shift: true })
+  await app.waitForFrame((frame) => frame.includes("1. First port") && frame.includes(text))
+}
+
+/** Waits for the focused editor, then lets any key it still owes arrive. */
+async function editorText(app: FormApp) {
+  await app.waitFor(() => app.renderer.currentFocusedEditor !== null)
+  await settleEditor()
+  return app.renderer.currentFocusedEditor?.plainText
+}
+
+test("going back to an own answer and pressing its number opens it as it was, with no digit added", async () => {
+  await using tmp = await tmpdir()
+  const prompt = await mountForm(tmp.path, 80, ownAnswers)
+  try {
+    await revisitOwn(prompt.app, "teal")
+    prompt.app.mockInput.pressKey("3")
+    expect(await editorText(prompt.app)).toBe("teal")
+  } finally {
+    prompt.app.renderer.destroy()
+  }
+})
+
+test("an own answer's number opens an empty editor the first time, from any row", async () => {
+  await using tmp = await tmpdir()
+  const prompt = await mountForm(tmp.path, 80, ownAnswers)
+  try {
+    await prompt.app.waitForFrame((frame) => frame.includes("1. First port"))
+    prompt.app.mockInput.pressKey("3")
+    expect(await editorText(prompt.app)).toBe("")
+    prompt.app.mockInput.pressEscape()
+    await prompt.app.waitFor(() => prompt.app.renderer.currentFocusedEditor === null)
+
+    // With its own row highlighted, the number still only opens it.
+    prompt.app.mockInput.pressKey("3")
+    expect(await editorText(prompt.app)).toBe("")
+  } finally {
+    prompt.app.renderer.destroy()
+  }
+})
+
+test("a number on the own answer's row picks the option it numbers, typing nothing", async () => {
+  await using tmp = await tmpdir()
+  const prompt = await mountForm(tmp.path, 80, ownAnswers)
+  try {
+    await revisitOwn(prompt.app, "teal")
+    prompt.app.mockInput.pressKey("2")
+    await prompt.app.waitForFrame((frame) => frame.includes("1. First colour"))
+    prompt.app.mockInput.pressTab({ shift: true })
+    await prompt.app.waitForFrame((frame) => frame.includes("1. First port"))
+    expect(prompt.app.captureCharFrame()).toContain("teal")
+    expect(prompt.app.captureCharFrame()).not.toContain("teal2")
+  } finally {
+    prompt.app.renderer.destroy()
+  }
+})
+
+test("digits typed once the own answer's editor is open are ordinary text", async () => {
+  await using tmp = await tmpdir()
+  const prompt = await mountForm(tmp.path, 80, ownAnswers)
+  try {
+    await revisitOwn(prompt.app, "teal")
+    prompt.app.mockInput.pressKey("3")
+    expect(await editorText(prompt.app)).toBe("teal")
+    await prompt.app.mockInput.typeText("42")
+    await prompt.app.waitFor(() => prompt.app.renderer.currentFocusedEditor?.plainText === "teal42")
+    prompt.app.mockInput.pressEnter()
+    await prompt.app.waitForFrame((frame) => frame.includes("1. First colour"))
+    prompt.app.mockInput.pressEnter()
+    await prompt.app.waitForFrame((frame) => frame.includes("1. First size"))
+    prompt.app.mockInput.pressEnter()
+    await prompt.app.waitForFrame((frame) => frame.includes("enter submit"))
+    prompt.app.mockInput.pressEnter()
+    await prompt.app.waitFor(() => prompt.replies.length === 1)
+    expect(prompt.replies).toEqual([{ answer: { port: "teal42", colour: "colour-a", size: "size-a" } }])
+  } finally {
+    prompt.app.renderer.destroy()
+  }
+})
+
+for (const reads of ["one read", "two reads"] as const) {
+  test(`an own answer's number and the next characters in ${reads} open it and add only those characters`, async () => {
+    await using tmp = await tmpdir()
+    const prompt = await mountForm(tmp.path, 80, ownAnswers)
+    try {
+      await revisitOwn(prompt.app, "teal")
+      if (reads === "one read") oneRead(prompt.app, "3x5")
+      else {
+        oneRead(prompt.app, "3")
+        oneRead(prompt.app, "x5")
+      }
+      await prompt.app.waitFor(() => prompt.app.renderer.currentFocusedEditor?.plainText === "tealx5")
+      expect(await editorText(prompt.app)).toBe("tealx5")
+    } finally {
+      prompt.app.renderer.destroy()
+    }
+  })
+}
+
+for (const [name, key] of [
+  ["Enter", "\r"],
+  ["the notes key", "n"],
+] as const) {
+  test(`${name} opening a text box on a question types nothing into it, alone or with a key after it in one read`, async () => {
+    await using tmp = await tmpdir()
+    const prompt = await mountForm(tmp.path, 80, ownAnswers)
+    try {
+      if (key === "\r") await revisitOwn(prompt.app, "teal")
+      else await prompt.app.waitForFrame((frame) => frame.includes("1. First port"))
+      const before = key === "\r" ? "teal" : ""
+      oneRead(prompt.app, key)
+      expect(await editorText(prompt.app)).toBe(before)
+      prompt.app.mockInput.pressEscape()
+      await prompt.app.waitFor(() => prompt.app.renderer.currentFocusedEditor === null)
+      oneRead(prompt.app, `${key}x`)
+      await prompt.app.waitFor(() => prompt.app.renderer.currentFocusedEditor?.plainText === `${before}x`)
+      expect(await editorText(prompt.app)).toBe(`${before}x`)
+    } finally {
+      prompt.app.renderer.destroy()
+    }
+  })
+}
