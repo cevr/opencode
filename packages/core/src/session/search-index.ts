@@ -19,7 +19,12 @@ import { SessionMessage } from "./message.js"
 type DatabaseService = Database.Interface["db"]
 
 /** Bump when the columns, tokenizer, triggers or extracted text change, so {@link ensure} rebuilds. */
-export const Version = 1
+export const Version = 2
+/**
+ * Message types whose indexed text changed in each version, from the one before. An index from a version since the first
+ * listed here keeps its tables and rows and reindexes only these types; an older one is rebuilt.
+ */
+const Changed: Record<number, ReadonlyArray<SessionMessage.Type>> = { 2: ["assistant", "shell"] }
 
 export type Layout = "compact" | "text"
 
@@ -34,15 +39,52 @@ export const MessageTypes = {
   synthetic: false,
   system: false,
   skill: false,
-  shell: false,
+  shell: true,
   idle: false,
 } satisfies Record<SessionMessage.Type, boolean>
 
 /** Characters indexed per column. Longer text is nearly always a pasted log or file; its start is enough to find it. */
 export const MaxText = 64 * 1024
+/**
+ * Characters of a tool call's input and of the head of its output or error (and of a shell turn's command and output)
+ * that are indexed. A command, a path or an error's first lines are what gets searched for; a whole output is not.
+ */
+export const ToolInput = 8 * 1024
+export const ToolOutput = 4 * 1024
+/** Leading characters checked for whitespace: a run this long without any is a base64 or binary payload. */
+const Payload = 200
+
+/** The head of `text`, or undefined when it looks like a binary or base64 payload. */
+export const readableHead = (text: string | undefined, length: number) => {
+  const head = text?.slice(0, length)
+  if (!head) return undefined
+  if (head.includes("\u0000") || head.includes("\uFFFD")) return undefined
+  if (head.length >= Payload && !/[ \n]/.test(head.slice(0, Payload))) return undefined
+  return head
+}
+
+/** A tool call's indexed text: its name, its input and the head of its error and output. Mirrors {@link SourceView}. */
+export const toolText = (part: SessionMessage.AssistantTool) => {
+  const state = part.state
+  const input = state.status === "streaming" ? state.input : JSON.stringify(state.input)
+  const output = [
+    state.status === "error" ? state.error.message : undefined,
+    ...(state.status === "completed" || state.status === "error"
+      ? (state.content ?? []).flatMap((item) => (item.type === "text" ? [item.text] : []))
+      : []),
+  ]
+    .filter((item) => item !== undefined)
+    .join("\n")
+  return [part.name, readableHead(input, ToolInput) ?? "", readableHead(output, ToolOutput) ?? ""].join("\n")
+}
+
+/** A shell turn's indexed text: its command and the head of its output. Mirrors {@link SourceView}. */
+export const shellText = (message: SessionMessage.Shell) =>
+  [message.command.slice(0, ToolInput), readableHead(message.output?.output, ToolOutput) ?? ""].join("\n")
+
 /** Stored bytes a build chunk reads at most, beyond its first message. */
 export const MaxChunkBytes = 1024 * 1024
-export const ChunkLimit = 50
+export const ChunkLimit = 25
 
 export const State = Schema.Struct({
   version: Schema.Number,
@@ -56,6 +98,8 @@ export const State = Schema.Struct({
   total: Schema.Number,
   skipped: Schema.Number,
   error: Schema.optional(Schema.String),
+  /** An upgrade in place reindexes only these message types; the others keep their entries. */
+  upgrade: Schema.optional(Schema.Array(Schema.String)),
 })
 export type State = typeof State.Type
 
@@ -86,7 +130,10 @@ export const ensure = Effect.fn("SessionSearchIndex.ensure")(function* (
   if (current(before) && expected(before.layout).every((name) => names.has(name)))
     return { status: "ready", state: before }
   // An index this version built keeps its layout while this SQLite can still create it.
-  const kept = current(before) && (yield* creatable(db, before.layout)) === undefined ? before.layout : undefined
+  const kept =
+    (current(before) || upgradable(before)) && (yield* creatable(db, before.layout)) === undefined
+      ? before.layout
+      : undefined
   const layout = kept ?? (yield* pick(db))
   if (typeof layout !== "string") return { status: "unsupported", reason: layout.reason }
   return yield* immediate(
@@ -102,15 +149,23 @@ export const ensure = Effect.fn("SessionSearchIndex.ensure")(function* (
       )
       if (state && current(state) && state.layout === layout && expected(layout).every((name) => present.has(name)))
         return { status: "ready", state } as const
-      yield* reset(db, layout)
+      // An older index with the same tables keeps its rows, which answer searches until the build reaches them. Once it
+      // was complete, only the message types whose text changed since are reindexed.
+      const inPlace = upgradable(state) && state.layout === layout && Tables.every((name) => present.has(name))
+      if (inPlace) {
+        yield* unlink(db)
+        yield* link(db, layout)
+      } else yield* reset(db, layout)
+      const upgrade = inPlace && state.status === "done" ? changedSince(state.version) : undefined
       const next: State = {
         version: Version,
         layout,
         status: "building",
-        phase: "titles",
+        phase: upgrade ? "messages" : "titles",
         processed: 0,
-        total: yield* total(db),
+        total: yield* total(db, upgrade !== undefined),
         skipped: 0,
+        ...(upgrade ? { upgrade } : {}),
       }
       yield* writeState(db, next)
       return { status: "ready", state: next } as const
@@ -161,10 +216,11 @@ export const buildChunk = Effect.fn("SessionSearchIndex.buildChunk")(function* (
       // header but needs SQLite 3.43+, like the compact layout.
       const size = sql.raw(state.layout === "compact" ? "octet_length" : "length")
       const before = state.after === undefined ? sql`1 = 1` : sql`id < ${state.after}`
+      const types = state.upgrade ? quoted(IndexedTypes.filter((type) => state.upgrade?.includes(type))) : Indexed
       const candidates = yield* db.all<{ id: string; session: string; indexed: number; bytes: number }>(sql`
         SELECT message.id, message.session_id AS session,
-          CASE WHEN message.type IN (${sql.raw(Indexed)}) THEN 1 ELSE 0 END AS indexed,
-          CASE WHEN message.type IN (${sql.raw(Indexed)}) THEN ${size}(message.data) + coalesce((
+          CASE WHEN message.type IN (${sql.raw(types)}) THEN 1 ELSE 0 END AS indexed,
+          CASE WHEN message.type IN (${sql.raw(types)}) THEN ${size}(message.data) + coalesce((
             SELECT sum(${size}(part.data)) FROM session_part AS part WHERE part.message_id = message.id
           ), 0) ELSE 0 END AS bytes
         FROM session_message AS message WHERE ${before}
@@ -192,7 +248,16 @@ export const fail = (db: DatabaseService, error: string) =>
 export const retry = (db: DatabaseService) =>
   update(db, (state) =>
     state.status === "failed"
-      ? { ...state, status: "building", phase: "titles", after: undefined, processed: 0, skipped: 0, error: undefined }
+      ? {
+          ...state,
+          status: "building",
+          phase: "titles",
+          after: undefined,
+          processed: 0,
+          skipped: 0,
+          error: undefined,
+          upgrade: undefined,
+        }
       : undefined,
   )
 
@@ -209,10 +274,10 @@ export const isBusy = (cause: Cause.Cause<unknown>) => {
 
 const Columns = "title, summary, user_text, assistant_text"
 const Tokenizer = "tokenize='porter unicode61 remove_diacritics 2'"
-const Indexed = Object.entries(MessageTypes)
-  .filter((entry) => entry[1])
-  .map((entry) => `'${entry[0]}'`)
-  .join(", ")
+const IndexedTypes = Object.entries(MessageTypes).flatMap(([type, indexed]) => (indexed ? [type] : []))
+/** An SQL list of message types; empty matches none. */
+const quoted = (types: ReadonlyArray<string>) => (types.length > 0 ? types.map((type) => `'${type}'`).join(", ") : "NULL")
+const Indexed = quoted(IndexedTypes)
 
 /**
  * Letters the tokenizer's remove_diacritics leaves alone because they aren't a base letter plus a mark, as in Lucene's
@@ -248,6 +313,33 @@ export const foldText = (value: string) =>
   Folds.reduce((text, [from, to]) => text.replaceAll(from, to), value)
 
 /**
+ * The SQL of {@link readableHead}: the first `length` characters of `text`, or NULL for a binary or base64 payload.
+ * `text` is read once.
+ */
+const readable = (text: string, length: "ToolInput" | "ToolOutput") => `(SELECT CASE
+  WHEN instr(h, char(0)) > 0 OR instr(h, char(65533)) > 0
+    OR (length(h) >= ${Payload} AND instr(substr(h, 1, ${Payload}), ' ') = 0 AND instr(substr(h, 1, ${Payload}), char(10)) = 0)
+  THEN NULL ELSE nullif(h, '') END FROM (SELECT substr(${text}, 1, ${length === "ToolInput" ? ToolInput : ToolOutput}) AS h))`
+
+/**
+ * The SQL of {@link toolText}, for the tool part at JSON path `at` (an SQL expression) of `data`: its name, input, and
+ * the head of its error and text output, a line each.
+ */
+const tool = (data: string, at: string) => {
+  const path = (suffix: string) => `${at} || '${suffix}'`
+  const output = `(SELECT group_concat(x, char(10)) FROM (
+      SELECT json_extract(${data}, ${path(".state.error.message")}) AS x
+      UNION ALL
+      SELECT json_extract(o.value, '$.text') FROM json_each(${data}, ${path(".state.content")}) AS o
+      WHERE json_extract(${data}, ${path(".state.status")}) IN ('completed', 'error') AND o.type = 'object'
+        AND json_extract(o.value, '$.type') = 'text'
+    ) WHERE x IS NOT NULL)`
+  return `coalesce(json_extract(${data}, ${path(".name")}), '') || char(10)
+    || coalesce(${readable(`json_extract(${data}, ${path(".state.input")})`, "ToolInput")}, '') || char(10)
+    || coalesce(${readable(output, "ToolOutput")}, '')`
+}
+
+/**
  * One row per title or message with text to index: user text, a finished assistant's text (part rows, then inline
  * content), a completed compaction's summary. Rows that are not JSON objects are passed rather than failing the write
  * that queued them; each column keeps its first {@link MaxText} characters.
@@ -263,21 +355,25 @@ SELECT source_id, session_id, ${fold("title")}, ${fold("summary")}, ${fold("user
     CASE WHEN m.type = 'user' THEN nullif(substr(json_extract(m.data, '$.text'), 1, ${MaxText}), '') END,
     CASE WHEN m.type = 'assistant' AND json_extract(m.data, '$.time.completed') IS NOT NULL THEN substr((
       SELECT group_concat(t, char(10) || char(10)) FROM (
-        SELECT 0 AS o, p.ordinal AS k, substr(json_extract(p.data, '$.text'), 1, ${MaxText}) AS t
-        FROM session_part AS p WHERE p.message_id = m.id AND p.type = 'text' AND json_valid(p.data)
+        SELECT 0 AS o, p.ordinal AS k, CASE p.type WHEN 'text' THEN substr(json_extract(p.data, '$.text'), 1, ${MaxText})
+          ELSE ${tool("p.data", "'$'")} END AS t
+        FROM session_part AS p WHERE p.message_id = m.id AND p.type IN ('text', 'tool') AND json_valid(p.data)
         UNION ALL
-        SELECT 1, c.key, substr(json_extract(m.data, c.fullkey || '.text'), 1, ${MaxText})
-        FROM json_each(m.data, '$.content') AS c WHERE json_extract(m.data, c.fullkey || '.type') = 'text'
+        SELECT 1, c.key, CASE json_extract(m.data, c.fullkey || '.type') WHEN 'text'
+          THEN substr(json_extract(m.data, c.fullkey || '.text'), 1, ${MaxText}) ELSE ${tool("m.data", "c.fullkey")} END
+        FROM json_each(m.data, '$.content') AS c WHERE json_extract(m.data, c.fullkey || '.type') IN ('text', 'tool')
         ORDER BY 1, 2
       ) WHERE trim(t) <> ''
-    ), 1, ${MaxText}) END
+    ), 1, ${MaxText})
+    WHEN m.type = 'shell' THEN substr(json_extract(m.data, '$.command'), 1, ${ToolInput}) || char(10)
+      || coalesce(${readable("json_extract(m.data, '$.output.output')", "ToolOutput")}, '') END
   FROM session_message AS m
   WHERE m.type IN (${Indexed}) AND json_valid(m.data) AND json_type(m.data) = 'object'
 ) WHERE coalesce(title, summary, user_text, assistant_text) IS NOT NULL`
 
 // OR and CASE short-circuit, so json_extract never sees invalid JSON.
 const finished = (row: string) =>
-  `(${row}.type <> 'assistant' OR NOT json_valid(${row}.data) OR json_extract(${row}.data, '$.time.completed') IS NOT NULL)`
+  `(${row}.type NOT IN ('assistant', 'shell') OR NOT json_valid(${row}.data) OR CASE ${row}.type WHEN 'shell' THEN json_extract(${row}.data, '$.status') <> 'running' ELSE json_extract(${row}.data, '$.time.completed') IS NOT NULL END)`
 const parentFinished = (row: string) =>
   `EXISTS (SELECT 1 FROM session_message AS m WHERE m.id = ${row}.message_id AND m.type = 'assistant' AND json_valid(m.data) AND json_extract(m.data, '$.time.completed') IS NOT NULL)`
 
@@ -301,16 +397,16 @@ const reindex = (layout: Layout, id: string, session: string) =>
        INSERT INTO session_search_document (source_id, session_id, ${Columns})
          SELECT source_id, session_id, ${Columns} FROM session_search_source WHERE source_id = ${id};`
 
-/** A streaming assistant is not indexed until it finishes, so it keeps its last finished text meanwhile. */
+/** A streaming assistant or a running shell is not indexed until it finishes, so it keeps its last finished text meanwhile. */
 const sourceTriggers = (layout: Layout) => ({
   session_search_message_insert: `AFTER INSERT ON session_message WHEN NEW.type IN (${Indexed}) AND ${finished("NEW")} BEGIN ${reindex(layout, "NEW.id", "NEW.session_id")} END`,
   session_search_message_update: `AFTER UPDATE OF type, data ON session_message WHEN (NEW.type IN (${Indexed}) AND ${finished("NEW")}) OR (OLD.type IN (${Indexed}) AND NEW.type NOT IN (${Indexed})) BEGIN ${reindex(layout, "NEW.id", "NEW.session_id")} END`,
   session_search_message_delete: `AFTER DELETE ON session_message WHEN OLD.type IN (${Indexed}) BEGIN ${remove(layout, "OLD.id")} END`,
-  session_search_part_insert: `AFTER INSERT ON session_part WHEN NEW.type = 'text' AND ${parentFinished("NEW")} BEGIN ${reindex(layout, "NEW.message_id", "NEW.session_id")} END`,
-  session_search_part_update: `AFTER UPDATE OF type, data, ordinal ON session_part WHEN (NEW.type = 'text' OR OLD.type = 'text') AND ${parentFinished("NEW")} BEGIN ${reindex(layout, "NEW.message_id", "NEW.session_id")} END`,
+  session_search_part_insert: `AFTER INSERT ON session_part WHEN NEW.type IN ('text', 'tool') AND ${parentFinished("NEW")} BEGIN ${reindex(layout, "NEW.message_id", "NEW.session_id")} END`,
+  session_search_part_update: `AFTER UPDATE OF type, data, ordinal ON session_part WHEN (NEW.type IN ('text', 'tool') OR OLD.type IN ('text', 'tool')) AND ${parentFinished("NEW")} BEGIN ${reindex(layout, "NEW.message_id", "NEW.session_id")} END`,
   // In a cascade from session_message or session_v2, the parent row is already gone, so this is skipped and the
   // message's own trigger removes the entry.
-  session_search_part_delete: `AFTER DELETE ON session_part WHEN OLD.type = 'text' AND EXISTS (SELECT 1 FROM session_v2 AS s WHERE s.id = OLD.session_id) AND ${parentFinished("OLD")} BEGIN ${reindex(layout, "OLD.message_id", "OLD.session_id")} END`,
+  session_search_part_delete: `AFTER DELETE ON session_part WHEN OLD.type IN ('text', 'tool') AND EXISTS (SELECT 1 FROM session_v2 AS s WHERE s.id = OLD.session_id) AND ${parentFinished("OLD")} BEGIN ${reindex(layout, "OLD.message_id", "OLD.session_id")} END`,
   session_search_session_insert: `AFTER INSERT ON session_v2 WHEN trim(coalesce(NEW.title, '')) <> '' BEGIN ${reindex(layout, "NEW.id", "NEW.id")} END`,
   session_search_session_update: `AFTER UPDATE OF title ON session_v2 WHEN NEW.title IS NOT OLD.title BEGIN ${reindex(layout, "NEW.id", "NEW.id")} END`,
   session_search_session_delete: `AFTER DELETE ON session_v2 BEGIN ${remove(layout, "OLD.id")} END`,
@@ -414,11 +510,15 @@ const link = Effect.fnUntraced(function* (db: DatabaseService, layout: Layout) {
     yield* db.run(`CREATE TRIGGER ${name} ${body}`)
 })
 
-const total = (db: DatabaseService) =>
+const total = (db: DatabaseService, messagesOnly = false) =>
   db
     .get<{
       count: number
-    }>(sql`SELECT (SELECT count(*) FROM session_v2) + (SELECT count(*) FROM session_message) AS count`)
+    }>(
+      messagesOnly
+        ? sql`SELECT count(*) AS count FROM session_message`
+        : sql`SELECT (SELECT count(*) FROM session_v2) + (SELECT count(*) FROM session_message) AS count`,
+    )
     .pipe(Effect.map((row) => row?.count ?? 0))
 
 /**
@@ -515,6 +615,18 @@ const readState = (db: DatabaseService) =>
         return Option.getOrUndefined(decodeState(row.value)) ?? Option.getOrUndefined(decodeVersion(row.value))
       }),
     )
+
+/** Message types whose indexed text changed after `version`. */
+const changedSince = (version: number) => [
+  ...new Set(Object.entries(Changed).flatMap(([at, types]) => (Number(at) > version ? types : []))),
+]
+
+/** A state an older version wrote over the same tables, which this one upgrades in place. */
+const upgradable = (state: { readonly version: number } | undefined): state is State =>
+  state !== undefined &&
+  "status" in state &&
+  state.version < Version &&
+  state.version >= Math.min(...Object.keys(Changed).map(Number)) - 1
 
 /** A state this version wrote and can read. */
 export const current = (state: { readonly version: number } | undefined): state is State =>
