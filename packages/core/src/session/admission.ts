@@ -117,8 +117,8 @@ export const Exempt: Record<string, { readonly sites: number; readonly why: stri
     why: "the parent's turn prompting its own child (a deliberate act of a live, prompted parent; upstream kept), and the external agent kind's admit check (`externals.admit`): no session admission",
   },
   "packages/core/src/tool/plugin/codemode-agents.ts": {
-    sites: 1,
-    why: "Code Mode's agent() prompting the child it just created (a deliberate act of a live, prompted parent); upstream kept",
+    sites: 5,
+    why: "Code Mode's agent() prompting the child it created: its task, a retry of it, a schema reminder, and a worker handle's turn (a deliberate act of a live, prompted parent); upstream kept",
   },
   "packages/core/src/external-agent.ts": {
     sites: 1,
