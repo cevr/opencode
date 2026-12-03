@@ -25,10 +25,11 @@ export const SearchInput = Schema.Struct({
     description: "When listing, include subagent sessions (default false). Searches include them by default.",
   }),
   limit: Schema.optionalKey(Schema.Int).annotate({
-    description: "Max sessions. Default 5 when searching (max 20), 20 when listing (max 100).",
+    description:
+      "Page size: sessions, default 5 when searching (max 20) and 20 when listing (max 100); with sessionID and a query, matches of that session, default 3 (max 20).",
   }),
   offset: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))).annotate({
-    description: "When listing, skip this many sessions.",
+    description: "Skip this many ranked results: pass back the `next` of the previous page.",
   }),
 })
 
@@ -63,7 +64,7 @@ export const Plugin = {
         editor.add({
           name: "search",
           description:
-            'Find the user\'s past sessions, in this project unless scope is "all". With query: full-text search over session titles, user and assistant messages, and compaction summaries. Matches any query word, ranked so messages with more and rarer words come first; supports "exact phrase", prefix*, AND, OR, NOT. Returns the best-matching sessions with up to 3 snippets and messageIDs each. Without query: lists sessions, most recently updated first. Filter either way by directory. Follow up with opencode.session.read({ sessionID, messageID }).',
+            'Find the user\'s past sessions, in this project unless scope is "all". With query: full-text search over session titles, user and assistant messages, and compaction summaries. Matches any query word, ranked so messages with more and rarer words come first; supports "exact phrase", prefix*, AND, OR, NOT. Returns the best-matching sessions with up to 3 snippets and messageIDs each; pass next back as offset for the next page, or the sessionID with the same query to page through the matches of one session. Without query: lists sessions, most recently updated first. Filter either way by directory. Follow up with opencode.session.read({ sessionID, messageID }).',
           input: SearchInput,
           output: SessionSearch.SearchOutput,
           options: { namespace: "opencode.session", codemode: { idempotent: true } },

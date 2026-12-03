@@ -244,28 +244,50 @@ const searchSessions = Effect.fnUntraced(function* (
   const fallback = plainOrQuery(folded)
   if (!fallback) return { results: [] }
 
-  const limit = clamp(input.limit ?? 5, 1, 20)
-  const hitLimit = Math.min(400, Math.max(100, limit * 20))
+  // With `sessionID` a page is that session's matches; without it, ranked sessions with their best matches each.
+  const scoped = input.sessionID !== undefined
+  const limit = clamp(input.limit ?? (scoped ? MAX_MATCHES_PER_SESSION : 5), 1, 20)
+  const offset = Math.max(0, Math.floor(input.offset ?? 0))
   const filters = sessionConditions({
     sessionID: input.sessionID,
     projectID: input.sessionID ? undefined : input.projectID,
     directory: input.directory,
     subagents: input.sessionID ? true : (input.subagents ?? true),
   })
-  const runMatch = (expression: string) =>
-    db.all<{ source_id: string; session_id: string; score: number }>(sql`
-      SELECT d.source_id AS source_id, d.session_id AS session_id,
+  // Every hit, scored. MATERIALIZED keeps bm25 inside the full-text query, out of the aggregate and window that rank it;
+  // the page's sessions are filtered with IN, one pass over the hits, rather than joined, which scans them once per session.
+  // Ties fall to the session ID and the index row, so the same index pages the same way every time.
+  const hits = (expression: string) => sql`
+    WITH hit AS MATERIALIZED (
+      SELECT d.id AS doc, d.source_id AS source_id, d.session_id AS session_id,
         bm25(session_search, 3.0, 2.0, 1.5, 1.0) AS score
       FROM session_search
       JOIN session_search_document AS d ON d.id = session_search.rowid
       JOIN session_v2 ON session_v2.id = d.session_id
       WHERE session_search MATCH ${expression}${filters.length > 0 ? sql` AND ${and(...filters)}` : sql``}
-      ORDER BY score
-      LIMIT ${hitLimit}
-    `)
+    )`
+  const runMatch = (expression: string) =>
+    db.all<{ source_id: string; session_id: string }>(
+      scoped
+        ? sql`${hits(expression)}
+          SELECT source_id, session_id FROM hit ORDER BY score, doc LIMIT ${limit + 1} OFFSET ${offset}`
+        : sql`${hits(expression)},
+          ranked AS MATERIALIZED (
+            SELECT session_id, min(score) AS best FROM hit GROUP BY session_id
+            ORDER BY best, session_id LIMIT ${limit + 1} OFFSET ${offset}
+          ),
+          numbered AS (
+            SELECT hit.source_id, hit.session_id, hit.score, hit.doc,
+              (SELECT best FROM ranked WHERE ranked.session_id = hit.session_id) AS best,
+              row_number() OVER (PARTITION BY hit.session_id ORDER BY hit.score, hit.doc) AS n
+            FROM hit WHERE hit.session_id IN (SELECT session_id FROM ranked)
+          )
+          SELECT source_id, session_id FROM numbered WHERE n <= ${MAX_MATCHES_PER_SESSION}
+          ORDER BY best, session_id, score, doc`,
+    )
 
   const raw = hasFtsSyntax(folded) ? folded : fallback
-  const hits = yield* runMatch(raw).pipe(
+  const rows = yield* runMatch(raw).pipe(
     Effect.catch((error) => {
       if (!SessionSearchIndex.isQueryError(error)) return Effect.die(error)
       if (raw !== fallback) {
@@ -286,18 +308,25 @@ const searchSessions = Effect.fnUntraced(function* (
       ? { index: { status: state.status, processed: state.processed, total: state.total } }
       : {}
 
+  // One row past the page says another page exists.
   const grouped = new Map<Session.ID, string[]>()
-  for (const hit of hits) {
-    const sessionID = Session.ID.make(hit.session_id)
-    const list = grouped.get(sessionID)
-    if (list) {
-      if (list.length < MAX_MATCHES_PER_SESSION && !list.includes(hit.source_id)) list.push(hit.source_id)
-      continue
+  let more = false
+  if (scoped) {
+    more = rows.length > limit
+    for (const row of rows.slice(0, limit)) {
+      const sessionID = Session.ID.make(row.session_id)
+      grouped.set(sessionID, [...(grouped.get(sessionID) ?? []), row.source_id])
     }
-    if (grouped.size >= limit) continue
-    grouped.set(sessionID, [hit.source_id])
-  }
-  if (grouped.size === 0) return { results: [], ...progress }
+  } else
+    for (const row of rows) {
+      const sessionID = Session.ID.make(row.session_id)
+      const list = grouped.get(sessionID)
+      if (list) list.push(row.source_id)
+      else if (grouped.size < limit) grouped.set(sessionID, [row.source_id])
+      else more = true
+    }
+  const paging = more ? { next: offset + limit } : {}
+  if (grouped.size === 0) return { results: [], ...paging, ...progress }
 
   const sessionIDs = Array.from(grouped.keys())
   const sessionMap = new Map(
@@ -348,7 +377,7 @@ const searchSessions = Effect.fnUntraced(function* (
     results.push({ ...summary, matches })
   }
 
-  return { results, ...progress }
+  return { results, ...paging, ...progress }
 })
 
 /**

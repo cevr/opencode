@@ -495,4 +495,69 @@ describe("SessionSearch", () => {
       for (const token of tokens(args)) expect(inputTokens.has(token)).toBe(true)
     }),
   )
+  it.effect("pages every ranked session and every match of a session exactly once, for any page size", () =>
+    Effect.gen(function* () {
+      const { search, addSession, addMessages, buildIndex } = yield* setup
+      let seed = 7
+      const random = (n: number) => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) % n)
+      const expected = new Map<string, string[]>()
+      for (let s = 0; s < 47; s++) {
+        const id = `p${String(s).padStart(2, "0")}`
+        yield* addSession({ id, title: s % 5 === 0 ? "walrus colony" : `session ${s}` })
+        const count = 1 + random(7)
+        const messages = Array.from({ length: count }, (_, m) =>
+          user(`${id}m${m}`, `${"walrus ".repeat(1 + random(4))}${"filler ".repeat(random(30))}note ${s} ${m}`),
+        )
+        yield* addMessages(id, messages)
+        expected.set(ses(id), [...(s % 5 === 0 ? [ses(id)] : []), ...messages.map((message) => message.id)])
+      }
+      yield* buildIndex
+
+      for (const round of [0, 1, 2]) {
+        const seen: string[] = []
+        let offset: number | undefined = undefined
+        let pages = 0
+        do {
+          const limit = 1 + random(round === 0 ? 3 : 20)
+          const page: SessionSearch.SearchOutput = yield* search.search({ query: "walrus", limit, offset })
+          seen.push(...(page.results ?? []).map((result) => result.sessionID))
+          expect((page.results ?? []).length).toBeLessThanOrEqual(limit)
+          offset = page.next ?? undefined
+          pages++
+        } while (offset !== undefined && pages < 100)
+        expect(seen.length).toBe(new Set(seen).size)
+        expect(seen.toSorted()).toEqual([...expected.keys()].toSorted())
+      }
+
+      // A session's matches past its best 3, by paging with sessionID.
+      for (const [sessionID, sources] of [...expected].filter(([, list]) => list.length > 3).slice(0, 4)) {
+        const seen: string[] = []
+        let offset: number | undefined = undefined
+        do {
+          const page: SessionSearch.SearchOutput = yield* search.search({
+            query: "walrus",
+            sessionID: sessionID as Session.ID,
+            limit: 1 + random(3),
+            offset,
+          })
+          seen.push(...(page.results?.[0]?.matches ?? []).map((match) => match.messageID ?? sessionID))
+          offset = page.next ?? undefined
+        } while (offset !== undefined)
+        expect(seen.length).toBe(new Set(seen).size)
+        expect(seen.toSorted()).toEqual(sources.toSorted())
+      }
+
+      // The same query pages the same way, and an offset past the end is empty with no next.
+      const first = yield* search.search({ query: "walrus", limit: 7 })
+      expect(yield* search.search({ query: "walrus", limit: 7, offset: 0 })).toEqual(first)
+      expect(first.next).toBe(7)
+      expect(first.results?.every((result) => result.matches.length <= 3)).toBe(true)
+      const past = yield* search.search({ query: "walrus", limit: 5, offset: 47 })
+      expect(past.results).toEqual([])
+      expect(past.next).toBeUndefined()
+      const scopedPast = yield* search.search({ query: "walrus", sessionID: ses("p00"), offset: 50 })
+      expect(scopedPast.results).toEqual([])
+      expect(scopedPast.next).toBeUndefined()
+    }),
+  )
 })
