@@ -216,14 +216,14 @@ describe("SessionSearchIndex", () => {
         compact: yield* hash("compact"),
         text: yield* hash("text"),
       }).toEqual({
-        version: 1,
-        compact: "2e71a11e28e2a65887e43b78786ab1b19d4c2f57f758008f7c8aa13a8a13ca36",
-        text: "26eb886bf1c5d1098ded9280ba792b37c46bdb8fd3ed2d81b4efc8f6ad0f8437",
+        version: 2,
+        compact: "89cd137222a755a7f4b1bb90a79c60640233cc0f9bcc44d6a4e1b3f209488e0c",
+        text: "af6015fb1229c3980d020bbf3c13580b3f74c0eb463610770bd4e029a74cc2ee",
       })
     }),
   )
 
-  it.effect("indexes the title once, user text, finished assistant text and completed summaries only", () =>
+  it.effect("indexes the title once, user text, finished assistant text and tool calls, and completed summaries only", () =>
     Effect.gen(function* () {
       const db = yield* database()
       const compaction = { type: "compaction", reason: "auto", time: { created } } as const
@@ -275,11 +275,10 @@ describe("SessionSearchIndex", () => {
       expect(yield* find(db, "assistantword")).toEqual([id("02")])
       expect(yield* find(db, "inlineword partword")).toEqual([id("03")])
       expect(yield* find(db, "summaryword")).toEqual([id("04")])
+      expect(yield* find(db, "toolword toolwordinput")).toEqual([id("02")])
+      expect(yield* find(db, "parttool bash")).toEqual([id("02"), id("03")])
       expect(
-        yield* find(
-          db,
-          "attachmentword reasoningword toolword toolwordinput bash parttool draftword failedword syntheticword systemword skillword",
-        ),
+        yield* find(db, "attachmentword reasoningword draftword failedword syntheticword systemword skillword"),
       ).toEqual([])
       expect(yield* documents(db)).toEqual([id("01"), id("02"), id("03"), id("04"), sessionA])
     }),
@@ -370,7 +369,8 @@ describe("SessionSearchIndex", () => {
       yield* rewrite(db, assistant("1", parts))
       yield* rewrite(db, assistant("2", []))
       expect(yield* find(db, "partial0 partial4 streamedpart")).toEqual([id("1"), id("2")])
-      expect(yield* find(db, "firstanswer output1")).toEqual([])
+      expect(yield* find(db, "firstanswer")).toEqual([])
+      expect(yield* find(db, "output1")).toEqual([id("1")])
     }),
   )
 
@@ -440,14 +440,14 @@ describe("SessionSearchIndex", () => {
     }),
   )
 
-  it.effect("rebuilds an index from an older version or missing trigger and leaves a newer version's alone", () =>
+  it.effect("rebuilds an index from before version 1 or missing a trigger and leaves a newer version's alone", () =>
     Effect.gen(function* () {
       const db = yield* database()
       yield* addSession(db, sessionA, null)
       yield* addMessages(db, sessionA, [user("1", "kept prompt")])
       yield* index(db)
 
-      yield* writeState(db, { version: SessionSearchIndex.Version - 1 })
+      yield* writeState(db, { version: 0 })
       expect(yield* SessionSearchIndex.ensure(db)).toMatchObject({ status: "ready", state: { status: "building" } })
       expect(yield* documents(db)).toEqual([])
       yield* build(db)
@@ -519,6 +519,61 @@ describe("SessionSearchIndex", () => {
 
       expect(yield* find(db, "pelican heron")).toEqual([id("1"), id("2")])
       expect(yield* find(db, "albatross cormorant")).toEqual([])
+    }),
+  )
+  it.effect("upgrades a version 1 index in place: its rows stay searchable while tool calls are added", () =>
+    Effect.gen(function* () {
+      const db = yield* database()
+      yield* addSession(db, sessionA, "upgrade title")
+      yield* addMessages(db, sessionA, [user("1", "kept prompt"), assistant("2", [tool("call_1", "upgradetool")])])
+      yield* index(db)
+      yield* writeState(db, { version: 1, status: "done", phase: "messages" })
+      const before = yield* documents(db)
+
+      expect(yield* SessionSearchIndex.ensure(db)).toMatchObject({
+        status: "ready",
+        state: { version: SessionSearchIndex.Version, status: "building", phase: "messages", upgrade: ["assistant", "shell"] },
+      })
+      // Nothing is dropped: the version 1 rows answer while the build runs.
+      expect(yield* documents(db)).toEqual(before)
+      expect(yield* find(db, "kept")).toEqual([id("1")])
+      yield* build(db, 1)
+      expect(yield* find(db, "kept upgradetool")).toEqual([id("1"), id("2")])
+      expect(yield* SessionSearchIndex.state(db)).toMatchObject({ status: "done", processed: 2, total: 2, skipped: 0 })
+      // No row was lost on the way.
+      expect(yield* documents(db)).toEqual(before)
+    }),
+  )
+
+  it.effect("keeps a tool-heavy message's index bytes under a bound", () =>
+    Effect.gen(function* () {
+      const db = yield* database()
+      yield* addSession(db, sessionA, null)
+      yield* index(db)
+      // Distinct words, so the index cannot share postings: the worst case for its size.
+      const words = (seed: number, count: number) =>
+        Array.from({ length: count }, (_, i) => `w${((seed * 7919 + i * 104729) % 1_000_003).toString(36)}`).join(" ")
+      const messages = 50
+      for (let n = 0; n < messages; n++) {
+        const calls = [0, 1, 2].map((call) =>
+          SessionMessage.AssistantTool.make({
+            type: "tool",
+            id: `call_${n}_${call}`,
+            name: "shell",
+            state: SessionMessage.ToolStateCompleted.make({
+              status: "completed",
+              input: { command: words(n * 3 + call + 1, 40) },
+              content: [{ type: "text", text: words(n * 31 + call + 7, 6000) }],
+            }),
+            time: { created },
+          }),
+        )
+        yield* addMessages(db, sessionA, [assistant(String(n), calls)], n + 1)
+      }
+      const size = yield* ftsWrites(db)
+      // Each call indexes its input and the first ToolOutput characters of its output, not its 40 KiB: under 8 KiB of
+      // index a call (22.1 KiB for these three when measured).
+      expect((size?.bytes ?? 0) / messages).toBeLessThan(3 * 8 * 1024)
     }),
   )
 })

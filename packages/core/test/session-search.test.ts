@@ -12,6 +12,7 @@ import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { SessionMessage } from "@opencode/core/session/message"
+import { Shell } from "@opencode/schema/shell"
 import { SessionSearch } from "@opencode/core/session/search"
 import { SessionSearchIndex } from "@opencode/core/session/search-index"
 import { SessionMessageTable, SessionPartTable, SessionTable } from "@opencode/core/session/sql"
@@ -372,4 +373,126 @@ describe("SessionSearch", () => {
     }),
   )
 
+  it.effect("finds a turn by a string only in its tool calls or a shell turn, with its message id", () =>
+    Effect.gen(function* () {
+      const { search, addSession, addMessages, addParts, buildIndex } = yield* setup
+      const filler = "plain output line\n".repeat(400)
+      const base64 = Buffer.from(Array.from({ length: 600 }, (_, i) => (i * 37) % 251)).toString("base64")
+      yield* addSession({ id: "t", title: "Tools" })
+      yield* addMessages("t", [
+        user("t1", "run the checks"),
+        // A kernel cell's code, inline in the message.
+        assistant("t2", [toolPart("c1", "kernel", { code: "const cell = 'kernelcellmarker'" }, "done")]),
+        // A shell command, the head of an output and an error, in part rows.
+        assistant("t3", []),
+        assistant("t4", []),
+        assistant("t5", []),
+        // Past the indexed head of a long output, a binary output and a base64 payload.
+        assistant("t6", []),
+        SessionMessage.Shell.make({
+          id: msg("t7"),
+          type: "shell",
+          shellID: Shell.ID.make("sh_law"),
+          command: "git log --grep shellturnmarker",
+          status: "exited",
+          exit: 0,
+          output: { output: "commit abc shelloutputmarker", cursor: 28, size: 28, truncated: false },
+          time: { created: DateTime.makeUnsafe(NOW), completed: DateTime.makeUnsafe(NOW) },
+        }),
+      ])
+      yield* addParts("t", "t3", [toolPart("c2", "shell", { command: "rg -n commandmarker src" }, "no matches")])
+      yield* addParts("t", "t4", [toolPart("c3", "read", { path: "a.ts" }, `outputheadmarker\n${filler}`)])
+      yield* addParts("t", "t5", [toolPart("c4", "shell", { command: "bun test" }, "errormarker: exit code 1", true)])
+      yield* addParts("t", "t6", [
+        toolPart("c5", "read", { path: "b.ts" }, `${filler}beyondheadmarker`),
+        toolPart("c6", "read", { path: "c.bin" }, "\u0000ELF\u0001 binarymarker"),
+        toolPart("c7", "read", { path: "d.png" }, base64),
+      ])
+      yield* buildIndex
+
+      const found = (query: string) =>
+        search.search({ query }).pipe(Effect.map((out) => out.results?.flatMap((r) => r.matches.map((m) => m.messageID))))
+      expect(yield* found("kernelcellmarker")).toEqual([msg("t2")])
+      expect(yield* found("commandmarker")).toEqual([msg("t3")])
+      expect(yield* found("outputheadmarker")).toEqual([msg("t4")])
+      expect(yield* found("errormarker")).toEqual([msg("t5")])
+      expect(yield* found("shellturnmarker")).toEqual([msg("t7")])
+      expect(yield* found("shelloutputmarker")).toEqual([msg("t7")])
+      // The snippet shows the call it matched.
+      const snippet = (yield* search.search({ query: "commandmarker" })).results?.[0]?.matches[0]?.snippet
+      expect(snippet).toContain("rg -n commandmarker src")
+      // The bound holds, and binary or base64 payloads are skipped.
+      expect(yield* found("beyondheadmarker")).toEqual([])
+      expect(yield* found("binarymarker")).toEqual([])
+      expect(yield* found(base64.slice(0, 200))).toEqual([])
+    }),
+  )
+
+  it.effect("lists sessions with their message and compaction counts", () =>
+    Effect.gen(function* () {
+      const { search, addSession, addMessages } = yield* setup
+      yield* addSession({ id: "c", title: "Counted" })
+      yield* addMessages("c", [
+        user("c1", "one"),
+        SessionMessage.CompactionCompleted.make({
+          id: msg("c2"),
+          type: "compaction",
+          reason: "auto",
+          status: "completed",
+          summary: "summary",
+          time: { created: DateTime.makeUnsafe(NOW) },
+        }),
+        user("c3", "three"),
+      ])
+      const listed = yield* search.search()
+      expect(listed.sessions?.[0]).toMatchObject({ sessionID: ses("c"), messageCount: 3, compactionCount: 1 })
+    }),
+  )
+  it.effect("reports the index's progress with the results so far while it builds", () =>
+    Effect.gen(function* () {
+      const { db, search, addSession, addMessages } = yield* setup
+      yield* addSession({ id: "p", title: "Progress" })
+      yield* addMessages("p", [user("p1", "older puffin note"), user("p2", "newer puffin note")])
+      yield* SessionSearchIndex.ensure(db)
+      // Titles, then the newest message only.
+      yield* SessionSearchIndex.buildChunk(db)
+      yield* SessionSearchIndex.buildChunk(db, { limit: 1 })
+
+      const partial = yield* search.search({ query: "puffin" })
+      expect(partial.results?.flatMap((r) => r.matches.map((m) => m.messageID))).toEqual([msg("p2")])
+      expect(partial.index).toEqual({ status: "building", processed: 2, total: 3 })
+
+      while (!(yield* SessionSearchIndex.buildChunk(db)).done) {}
+      const full = yield* search.search({ query: "puffin" })
+      expect(full.results?.[0]?.matches).toHaveLength(2)
+      expect(full.index).toBeUndefined()
+    }),
+  )
+
+  it.effect("cuts snippets and call summaries between tokens, never inside one", () =>
+    Effect.gen(function* () {
+      const { search, addSession, addMessages, buildIndex } = yield* setup
+      const tokens = (text: string) => new Set(text.split(/\s+/).filter(Boolean))
+      const secret = `sk-${"a1b2c3".repeat(12)}`
+      const tail = `ghp_${"z9".repeat(120)}`
+      // The snippet's window starts inside the secret and ends inside the tail.
+      const text = `${"word ".repeat(28)}${secret} ${"word ".repeat(10)}gannetmarker ${"word ".repeat(10)}${tail} end`
+      const input = { command: `curl -H "Authorization: Bearer ${secret}" ${"https://example.test/path ".repeat(3)}` }
+      yield* addSession({ id: "k", title: "Tokens" })
+      yield* addMessages("k", [user("k1", text), assistant("k2", [toolPart("c1", "shell", input, "ok")])])
+      yield* buildIndex
+
+      const snippet = (yield* search.search({ query: "gannetmarker" })).results?.[0]?.matches[0]?.snippet ?? ""
+      expect(snippet).toContain("gannetmarker")
+      const whole = tokens(text)
+      for (const token of tokens(snippet.replaceAll("…", " "))) expect(whole.has(token)).toBe(true)
+
+      const call = (yield* search.read({ sessionID: ses("k"), messageID: msg("k2"), limit: 1 })).messages[0]?.calls?.[0]
+      expect(typeof call).toBe("string")
+      const args = String(call).replace(/^shell\(/, "").replace(/… \[\d+ more chars\]\)$/, "")
+      expect(args.length).toBeGreaterThan(0)
+      const inputTokens = tokens(JSON.stringify(input))
+      for (const token of tokens(args)) expect(inputTokens.has(token)).toBe(true)
+    }),
+  )
 })

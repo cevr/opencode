@@ -70,6 +70,14 @@ export const SessionSummary = Schema.Struct({
 })
 export type SessionSummary = typeof SessionSummary.Type
 
+/** A listed session also says how many messages and compactions it holds. */
+export const ListedSession = Schema.Struct({
+  ...SessionSummary.fields,
+  messageCount: Schema.Number,
+  compactionCount: Schema.Number,
+})
+export type ListedSession = typeof ListedSession.Type
+
 export const Match = Schema.Struct({
   messageID: SessionMessage.ID.pipe(optional),
   type: Schema.String,
@@ -89,10 +97,19 @@ export const SearchResult = Schema.Struct({
 })
 export type SearchResult = typeof SearchResult.Type
 
+/** The index's progress while its build runs: the results so far cover only what it has reached. */
+export const IndexProgress = Schema.Struct({
+  status: Schema.Literals(["building", "failed"]),
+  processed: Schema.Number,
+  total: Schema.Number,
+})
+export type IndexProgress = typeof IndexProgress.Type
+
 export const SearchOutput = Schema.Struct({
   next: Schema.NullOr(Schema.Number).pipe(optional),
+  index: IndexProgress.pipe(optional),
   results: Schema.Array(SearchResult).pipe(optional),
-  sessions: Schema.Array(SessionSummary).pipe(optional),
+  sessions: Schema.Array(ListedSession).pipe(optional),
 })
 export type SearchOutput = typeof SearchOutput.Type
 
@@ -195,8 +212,26 @@ const listSessions = Effect.fnUntraced(function* (
     .offset(offset)
     .all()
     .pipe(Effect.orDie)
+  const page = rows.slice(0, limit)
+  const counts = new Map(
+    page.length === 0
+      ? []
+      : (yield* db
+          .all<{ session_id: string; messages: number; compactions: number }>(sql`
+            SELECT session_id, count(*) AS messages, coalesce(sum(type = 'compaction'), 0) AS compactions
+            FROM session_message WHERE session_id IN (${sql.join(
+              page.map((row) => sql`${row.id}`),
+              sql`, `,
+            )}) GROUP BY session_id
+          `)
+          .pipe(Effect.orDie)).map((row) => [row.session_id, row] as const),
+  )
   return {
-    sessions: rows.slice(0, limit).map(toSummary),
+    sessions: page.map((row) => ({
+      ...toSummary(row),
+      messageCount: counts.get(row.id)?.messages ?? 0,
+      compactionCount: counts.get(row.id)?.compactions ?? 0,
+    })),
     next: rows.length > limit ? offset + limit : null,
   }
 })
@@ -245,6 +280,12 @@ const searchSessions = Effect.fnUntraced(function* (
     }),
   )
 
+  const state = yield* SessionSearchIndex.state(db)
+  const progress =
+    SessionSearchIndex.current(state) && state.status !== "done"
+      ? { index: { status: state.status, processed: state.processed, total: state.total } }
+      : {}
+
   const grouped = new Map<Session.ID, string[]>()
   for (const hit of hits) {
     const sessionID = Session.ID.make(hit.session_id)
@@ -256,7 +297,7 @@ const searchSessions = Effect.fnUntraced(function* (
     if (grouped.size >= limit) continue
     grouped.set(sessionID, [hit.source_id])
   }
-  if (grouped.size === 0) return { results: [] }
+  if (grouped.size === 0) return { results: [], ...progress }
 
   const sessionIDs = Array.from(grouped.keys())
   const sessionMap = new Map(
@@ -307,7 +348,7 @@ const searchSessions = Effect.fnUntraced(function* (
     results.push({ ...summary, matches })
   }
 
-  return { results }
+  return { results, ...progress }
 })
 
 /**
@@ -527,9 +568,18 @@ function extractIndexedText(message: SessionMessage.MediaInfo) {
     return message.summary.slice(0, SessionSearchIndex.MaxText)
   if (message.type === "assistant")
     return message.content
-      .flatMap((part) => (part.type === "text" && part.text.trim() ? [part.text.slice(0, SessionSearchIndex.MaxText)] : []))
+      .flatMap((part) => {
+        const text =
+          part.type === "text"
+            ? part.text.slice(0, SessionSearchIndex.MaxText)
+            : part.type === "tool"
+              ? SessionSearchIndex.toolText(part)
+              : ""
+        return text.trim() ? [text] : []
+      })
       .join("\n\n")
       .slice(0, SessionSearchIndex.MaxText)
+  if (message.type === "shell") return SessionSearchIndex.shellText(message)
   return ""
 }
 
@@ -620,10 +670,22 @@ function makeSnippet(text: string, query: string) {
           .map((term) => normalized.indexOf(stemPrefix(term)))
           .find((at) => at >= 0)
   const origin = stemmed !== undefined ? (offsets[stemmed] ?? 0) : 0
-  const start = Math.max(0, origin - SNIPPET_CONTEXT)
-  const end = Math.min(text.length, origin + SNIPPET_CONTEXT)
+  const { start, end } = tokenBounds(text, Math.max(0, origin - SNIPPET_CONTEXT), Math.min(text.length, origin + SNIPPET_CONTEXT))
   const body = text.slice(start, end).replace(/\s+/g, " ").trim()
   return `${start > 0 ? "…" : ""}${body}${end < text.length ? "…" : ""}`
+}
+
+/**
+ * Narrows `[start, end)` to whole whitespace-separated tokens, so a cut never keeps part of one: a secret cut in
+ * half no longer looks like one to the mask a reader applies.
+ */
+function tokenBounds(text: string, start: number, end: number) {
+  const inside = (at: number) => at > 0 && at < text.length && /\S/.test(text[at - 1]!) && /\S/.test(text[at]!)
+  let from = start
+  if (inside(from)) while (from < end && /\S/.test(text[from]!)) from++
+  let to = end
+  if (inside(to)) while (to > from && /\S/.test(text[to - 1]!)) to--
+  return { start: from, end: Math.max(from, to) }
 }
 
 /** Strips common English inflection suffixes (including doubled consonants like `running` -> `run`) for snippet centering. */
@@ -664,7 +726,8 @@ function nonEmpty(text: string | undefined) {
 function cap(text: string | undefined, max: number) {
   if (!text) return undefined
   if (text.length <= max) return text
-  return `${text.slice(0, max)}… [${text.length - max} more chars]`
+  const { end } = tokenBounds(text, 0, max)
+  return `${text.slice(0, end).trimEnd()}… [${text.length - end} more chars]`
 }
 
 function clamp(value: number, min: number, max: number) {
