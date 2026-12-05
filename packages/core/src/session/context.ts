@@ -22,7 +22,7 @@ import { AgentInstructions } from "../instructions/agent.js"
 import { InstructionBuiltIns } from "../instructions/builtins.js"
 import { Location } from "../location.js"
 import { MachineInstructions } from "../machine/instructions.js"
-import { Environments } from "../environment/environments.js"
+import { Environments } from "../environments.js"
 import { McpInstructions } from "../mcp/instructions.js"
 import { McpTool } from "../tool/mcp.js"
 import { ReferenceInstructions } from "../reference/instructions.js"
@@ -40,6 +40,7 @@ import { SessionModelRequest } from "./model-request.js"
 import { SessionRunnerModel } from "./runner/model.js"
 import { SessionSchema } from "./schema.js"
 import { SessionStore } from "./store.js"
+import { ThinkingSignature } from "./thinking-signature.js"
 
 export interface Selection {
   readonly session: SessionSchema.Info
@@ -122,11 +123,12 @@ const layer = Layer.effect(
     const api = yield* CodeModeApi.Service
     const agentRunner = yield* CodeModeAgents.Service
     const websearch = yield* WebSearch.Service
+    const signatures = yield* ThinkingSignature.Service
 
     const resolveModel = (
       session: SessionSchema.Info,
       request: { readonly kind: SessionRequestKind; readonly agent: Agent.ID },
-    ) => models.resolve(session, model.available, request)
+    ) => models.resolve(session, model.available, request).pipe(Effect.map(signatures.apply))
 
     const selectTitle = Effect.fn("SessionContext.selectTitle")(function* (session: SessionSchema.Info) {
       const agent = yield* agents.get(Agent.ID.make("title"))
@@ -179,28 +181,32 @@ const layer = Layer.effect(
       if (!agent.info) return yield* new AgentNotFoundError({ sessionID: session.id, agent: session.agent ?? agent.id })
       // Session permissions narrow discovery the same way they narrow the tool snapshot.
       const policy = Permission.Policy.fromRules(agent.info.permissions, session.permissions ?? [])
-      const [selected, routed, hasWebSearch, fullCodeMode, opencodeApi, codeModeAgents] = yield* Effect.all(
-        [
-          models.select(session, model.available).pipe(Effect.orElseSucceed(() => undefined)),
-          // A runner Step routes here, before the tool snapshot, so tools follow the model that serves it.
-          options?.step
-            ? models
-                .resolve(session, model.available, { kind: "primary", agent: agent.id, step: options.step })
-                .pipe(Effect.exit)
-            : Effect.succeed(undefined),
-          websearch.available(),
-          flags.enabled("full_codemode"),
-          flags.enabled("opencode_api"),
-          flags.enabled("codemode_agents"),
-        ],
-        { concurrency: "unbounded" },
-      )
+      const [selected, routed, hasWebSearch, fullCodeMode, opencodeApi, agentsFlag, agentsImplementation] =
+        yield* Effect.all(
+          [
+            models.select(session, model.available).pipe(Effect.orElseSucceed(() => undefined)),
+            // A runner Step routes here, before the tool snapshot, so tools follow the model that serves it.
+            options?.step
+              ? models
+                  .resolve(session, model.available, { kind: "primary", agent: agent.id, step: options.step })
+                  .pipe(Effect.exit)
+              : Effect.succeed(undefined),
+            websearch.available(),
+            flags.enabled("full_codemode"),
+            flags.enabled("opencode_api"),
+            flags.enabled("codemode_agents"),
+            agentRunner.current,
+          ],
+          { concurrency: "unbounded" },
+        )
       // A route to another provider takes that model's tools; a same-provider route (a router model) keeps the
       // selection's, as before routing could cross providers.
       const crossed =
         routed && Exit.isSuccess(routed) && routed.value.ref.providerID !== selected?.ref.providerID
           ? routed.value.ref
           : undefined
+      // The flag alone isn't enough: the plugin that runs agent() and llm() registers only if it was on at startup.
+      const codeModeAgents = agentsFlag && agentsImplementation !== undefined
       const fallbackRef = session.model ?? agent.info.model
       const policyModel = crossed
         ? ((yield* model.get(crossed.providerID, crossed.id)) ?? Model.Info.default(crossed.providerID, crossed.id))
@@ -327,6 +333,7 @@ export const node = makeLocationNode({
     SessionModelRequest.node,
     SessionStore.node,
     SkillInstructions.node,
+    ThinkingSignature.node,
     Tool.node,
     WebSearch.node,
   ],

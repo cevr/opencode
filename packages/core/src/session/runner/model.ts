@@ -10,6 +10,7 @@ import { Agent } from "../../agent.js"
 import { ModelResolver } from "../../model-resolver.js"
 import { PluginHooks } from "../../plugin/hooks.js"
 import { SessionSchema } from "../schema.js"
+import { SessionStore } from "../store.js"
 
 export class ModelNotSelectedError extends Schema.TaggedError<ModelNotSelectedError>()(
   "SessionRunnerModel.ModelNotSelectedError",
@@ -111,6 +112,7 @@ const layer = Layer.effect(
     const resolver = yield* ModelResolver.Service
     const agents = yield* Agent.Service
     const hooks = yield* PluginHooks.Service
+    const store = yield* SessionStore.Service
     // Location plugins populate and filter the catalog asynchronously during layer startup.
     const select = Effect.fn("SessionRunnerModel.select")(function* (
       session: SessionSchema.Info,
@@ -137,6 +139,17 @@ const layer = Layer.effect(
           ref: ref(preferred, agent.variant),
           variant: agent.variant,
           origin: "agent",
+        } satisfies Selected
+      // The server default follows the latest Session used anywhere, so a Session without a model stays on the model
+      // its last step ran on instead of moving to a newer default mid-conversation.
+      const ran = yield* store.lastModel(session.id)
+      const previous = ran && (yield* find(ran))
+      if (previous)
+        return {
+          info: previous,
+          ref: ref(previous, ran.variant),
+          variant: ran.variant,
+          origin: "fallback",
         } satisfies Selected
       const info = yield* resolver.fallback()
       if (info) return { info, ref: ref(info, undefined), variant: undefined, origin: "fallback" } satisfies Selected
@@ -195,5 +208,5 @@ const layer = Layer.effect(
 export const node = makeLocationNode({
   service: Service,
   layer,
-  deps: [ModelResolver.node, Agent.node, PluginHooks.node],
+  deps: [ModelResolver.node, Agent.node, PluginHooks.node, SessionStore.node],
 })

@@ -1,5 +1,6 @@
 export * as ShellTool from "./shell.js"
 
+import path from "path"
 import { ToolFailure } from "@opencode/ai/effect"
 import type { Context } from "@opencode/plugin/effect/plugin"
 import type { ShellCreateBefore } from "@opencode/plugin/effect/shell"
@@ -16,6 +17,7 @@ import { Flag } from "../../flag.js"
 import { Job } from "../../job.js"
 import { FileAccess } from "../../file-access.js"
 import { Permission } from "../../permission.js"
+import { RipgrepBinary } from "../../ripgrep/binary.js"
 import { NonNegativeInt } from "../../schema.js"
 import { Session } from "../../session.js"
 import { SessionMessage } from "../../session/message.js"
@@ -359,11 +361,11 @@ const startJob = Effect.fnUntraced(function* (
       // Interrupting the job (its registry closing) stops the command too, unless the server is handing its daemon
       // over: then the command keeps running for the next server.
       Effect.onInterrupt(() =>
-        shell.handoffPrepared() ? Effect.void : shell.stop(info.id, "killed").pipe(Effect.ignore, Effect.asVoid),
+        shell.handoffPrepared(info.id) ? Effect.void : shell.stop(info.id, "killed").pipe(Effect.ignore),
       ),
     ),
     // Cancelling the job stops the command, keeping it and its output file.
-    cancel: shell.stop(info.id, "killed").pipe(Effect.ignore, Effect.asVoid),
+    cancel: shell.stop(info.id, "killed").pipe(Effect.ignore),
   })
   return { job, settled }
 })
@@ -592,6 +594,7 @@ export const Plugin = {
     })
 
     const flags = yield* Flag.Service
+    const ripgrep = yield* RipgrepBinary.Service
 
     const prepare = Effect.fn("ShellTool.prepare")(function* (
       invocation: ShellCreateBefore,
@@ -755,6 +758,8 @@ export const Plugin = {
                 stoppedBeforeStart,
               ),
             )
+            // The rg the grep and glob tools use, if already there; the shell never downloads it.
+            const rg = target.environment.local ? yield* ripgrep.installed : undefined
             const info = yield* shell.create(
               {
                 command,
@@ -784,6 +789,11 @@ export const Plugin = {
                   invocation.env.OPENCODE = "1"
                   invocation.env.AI_AGENT ||= "opencode"
                   invocation.env.OPENCODE_SESSION_ID = context.sessionID
+                  // Appended, so an rg already on the user's PATH still wins, as it does for the search tools.
+                  if (rg) {
+                    const key = Object.keys(invocation.env).find((name) => name.toUpperCase() === "PATH") ?? "PATH"
+                    invocation.env[key] = [invocation.env[key], path.dirname(rg)].filter(Boolean).join(path.delimiter)
+                  }
                   // Asking for permission can take a while; a stop then ends the call before any command starts.
                   finalTimeout = yield* restore(
                     Effect.raceFirst(prepare(invocation, context, { cwd, target }), stoppedBeforeStart),
@@ -873,7 +883,7 @@ export const Plugin = {
               ),
             ).pipe(
               Effect.onInterrupt(() =>
-                shell.handoffPrepared() ? Effect.void : jobs.cancel(job.id).pipe(Effect.ignore),
+                shell.handoffPrepared(info.id) ? Effect.void : jobs.cancel(job.id).pipe(Effect.ignore),
               ),
             )
             if (outcome.type === "cancelled") return yield* cancelled(info, job.id)

@@ -62,6 +62,8 @@ export interface Interface {
      * spent.
      */
     readonly onRunnable?: Effect.Effect<void, StepFailedError>
+    /** Records that the drain is about to stop itself deliberately, e.g. because the user declined a tool call. */
+    readonly stopReason?: (reason: "user") => Effect.Effect<void>
   }) => Effect.Effect<DrainResult, RunError>
 }
 

@@ -16,7 +16,7 @@ import {
 import path from "path"
 import { stat } from "fs/promises"
 import { fileURLToPath } from "url"
-import type { AutocompleteSource, ComposerTab, Layout, Page } from "@opencode/plugin/tui/context"
+import type { AutocompleteSource, ComposerTab, InlineMathRenderer, Layout, Page } from "@opencode/plugin/tui/context"
 import { Host } from "@opencode/plugin/host"
 import { resolveSlots, type Claim } from "./structure"
 import { createStore, produce, reconcile as reconcileStore, unwrap } from "solid-js/store"
@@ -30,6 +30,7 @@ import { errorMessage } from "../util/error"
 import { BootTrace } from "@opencode/util/boot-trace"
 import {
   createPluginContext,
+  INLINE_MATH,
   usePluginHost,
   type Dispose,
   type RegisteredModelPickerAction,
@@ -79,6 +80,8 @@ type Value = {
   readonly composerTabs: () => readonly ComposerTab[]
   /** The model picker's plugin actions of active plugins, in enable order. */
   readonly modelPickerActions: () => readonly RegisteredModelPickerAction[]
+  /** The inline math renderer of the last active plugin that registered one. */
+  readonly inlineMath: () => InlineMathRenderer | undefined
   readonly activate: (id: string) => Promise<boolean>
   readonly deactivate: (id: string) => Promise<boolean>
 }
@@ -97,6 +100,7 @@ type Registration = {
   autocomplete: Record<string, AutocompleteSource>
   composer: Record<string, ComposerTab>
   modelPicker: Record<string, RegisteredModelPickerAction>
+  inlineMath: Record<string, InlineMathRenderer>
   cleanups: Dispose[]
 }
 
@@ -172,6 +176,11 @@ export function PluginProvider(props: ParentProps<{ packages: PackageSource; dir
   const markdown = createMarkdownRenderer(() =>
     Object.values(store.registrations).flatMap((registration) => (registration.active ? [registration.markdown] : [])),
   )
+  const inlineMath = createMemo(() =>
+    Object.values(store.registrations)
+      .flatMap((registration) => (registration.active ? [registration.inlineMath[INLINE_MATH]] : []))
+      .findLast((render) => render !== undefined),
+  )
   const clearContributions = (id: string) => {
     setStore("registrations", id, "routes", reconcileStore({}))
     setStore("registrations", id, "slots", reconcileStore({}))
@@ -180,6 +189,7 @@ export function PluginProvider(props: ParentProps<{ packages: PackageSource; dir
     setStore("registrations", id, "autocomplete", reconcileStore({}))
     setStore("registrations", id, "composer", reconcileStore({}))
     setStore("registrations", id, "modelPicker", reconcileStore({}))
+    setStore("registrations", id, "inlineMath", reconcileStore({}))
   }
   // Registration-store key order is enable order, so later items win.
   const layout = createMemo<Layout>(() =>
@@ -246,7 +256,8 @@ export function PluginProvider(props: ParentProps<{ packages: PackageSource; dir
             | Layout
             | AutocompleteSource
             | ComposerTab
-            | RegisteredModelPickerAction,
+            | RegisteredModelPickerAction
+            | InlineMathRenderer,
         ) => setStore("registrations", id, kind, name, () => value),
         remove: (kind, name) =>
           setStore(
@@ -694,6 +705,7 @@ export function PluginProvider(props: ParentProps<{ packages: PackageSource; dir
         autocomplete,
         composerTabs,
         modelPickerActions: activePickerActions,
+        inlineMath,
         // Manual dialog toggles join the same chain as reconciles so a
         // toggle mid-reload cannot mix registrations across generations.
         activate: (id) => enqueue(() => activate(id)),
@@ -798,6 +810,7 @@ function toRegistration(item: Desired): Registration {
     autocomplete: {},
     composer: {},
     modelPicker: {},
+    inlineMath: {},
     cleanups: [],
   }
 }

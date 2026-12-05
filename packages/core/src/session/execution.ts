@@ -27,8 +27,14 @@ export interface Interface {
   readonly active: Effect.Effect<ReadonlySet<SessionSchema.ID>>
   /** Checks process-local ownership, including interruption cleanup and terminal settlement. */
   readonly isActive: (sessionID: SessionSchema.ID) => Effect.Effect<boolean>
-  /** Starts execution while idle or joins the active execution. */
-  readonly resume: (sessionID: SessionSchema.ID) => Effect.Effect<void, SessionRunner.RunError>
+  /**
+   * Starts execution while idle or joins the active execution. `continued` picks up a turn a
+   * restart interrupted, so queued prompts keep waiting until that turn ends.
+   */
+  readonly resume: (
+    sessionID: SessionSchema.ID,
+    options?: { readonly continued?: boolean },
+  ) => Effect.Effect<void, SessionRunner.RunError>
   /**
    * Continues a turn a dead server left claimed (the restart sweep's resume). Unlike `resume` it is not new work:
    * it never ends a stop. A Session stopped when its turn's first drain begins (marked before the sweep looked, or
@@ -196,6 +202,17 @@ export const layer = Layer.effect(
     const onRunnable = new Map<SessionSchema.ID, Effect.Effect<void, StepFailedError>>()
     // Why a Session's execution is being interrupted, read from the coordinator once it exists.
     let interruption: (sessionID: SessionSchema.ID) => InterruptReason | undefined = () => undefined
+    // Stops a running execution as a user's stop, retiring its doorbells without resuming steering.
+    const stop = (sessionID: SessionSchema.ID, reason: InterruptReason) =>
+      db
+        .transaction(() =>
+          Effect.gen(function* () {
+            if (!(yield* coordinator.isActive(sessionID)) || coordinator.interruption(sessionID)) return false
+            yield* SessionInbox.retireWakes(db, sessionID)
+            return yield* coordinator.interrupt(sessionID, reason)
+          }),
+        )
+        .pipe(Effect.orDie)
     const drain = Effect.fnUntraced(function* (
       sessionID: SessionSchema.ID,
       at: SessionRunner.Position,
@@ -210,6 +227,7 @@ export const layer = Layer.effect(
           promotable,
           interruption: () => interruption(sessionID),
           onRunnable: onRunnable.get(sessionID),
+          stopReason: (reason) => stop(sessionID, reason),
         }),
       ).pipe(
         Effect.provideServiceEffect(CodeModeJob.Current, background),
@@ -246,7 +264,7 @@ export const layer = Layer.effect(
       // and building the request is one long synchronous stretch (tens to hundreds of ms on a large
       // session), and the events and replies of what woke it (an answer's message, its form closing)
       // would otherwise reach their clients only after it.
-      drain: (sessionID, force, promotable) =>
+      drain: (sessionID, force, promotable, continued) =>
         nextTurn.pipe(
           Effect.andThen(
             Effect.gen(function* () {
@@ -257,7 +275,11 @@ export const layer = Layer.effect(
                 yield* Effect.suspend(() => holder.coordinator?.interrupt(sessionID, "user") ?? Effect.void)
                 return yield* Effect.never
               }
-              return yield* drain(sessionID, { _tag: "Fresh", forced: force }, promotable)
+              return yield* drain(
+                sessionID,
+                continued ? { _tag: "Continue", step: 1 } : { _tag: "Fresh", forced: force },
+                promotable,
+              )
             }),
           ),
         ),
@@ -298,15 +320,7 @@ export const layer = Layer.effect(
         Effect.gen(function* () {
           // The user stops pending doorbells along with the current execution. Serialize
           // their retirement with report acknowledgement; later notices get fresh wakes.
-          const interrupted = yield* db
-            .transaction(() =>
-              Effect.gen(function* () {
-                if (!(yield* coordinator.isActive(sessionID)) || coordinator.interruption(sessionID)) return false
-                yield* SessionInbox.retireWakes(db, sessionID)
-                return yield* coordinator.interrupt(sessionID, "user")
-              }),
-            )
-            .pipe(Effect.orDie)
+          const interrupted = yield* stop(sessionID, "user")
           if (!options?.resume) return interrupted
           // Resume steering input and between-turn control work from the interrupted
           // intent. Queued next-turn prompts stay parked: a steer-scoped drain never
@@ -321,7 +335,8 @@ export const layer = Layer.effect(
           return interrupted
         }),
       // New work ends a stop: the mark goes before the run starts, so its period reports as any other.
-      resume: (sessionID) => kv.remove(STOPPED + sessionID).pipe(Effect.andThen(coordinator.run(sessionID))),
+      resume: (sessionID, options) =>
+        kv.remove(STOPPED + sessionID).pipe(Effect.andThen(coordinator.run(sessionID, options))),
       // Only a run's first drain consumes the flag (see `drain`). One left by a recover that joined a running
       // period is read by the next run's first drain, after a resume removed the mark or as the stop it is.
       recover: (sessionID, recovery) =>
@@ -329,7 +344,8 @@ export const layer = Layer.effect(
           recovering.add(sessionID)
           if (recovery?.onRunnable) onRunnable.set(sessionID, recovery.onRunnable)
         }).pipe(
-          Effect.andThen(coordinator.run(sessionID)),
+          // A recovered turn continues: queued prompts stay parked until it ends (upstream's `continued`).
+          Effect.andThen(coordinator.run(sessionID, { continued: true })),
           // A stop that settled the recovered turn is its outcome, not an interruption of the caller.
           Effect.catchCause((cause) =>
             Cause.hasInterruptsOnly(cause)

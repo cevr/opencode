@@ -47,11 +47,21 @@ import { SessionRunner } from "@opencode/core/session/runner/index"
 import { SessionTable } from "@opencode/core/session/sql"
 import { SessionStore } from "@opencode/core/session/store"
 import { Shell } from "@opencode/core/shell"
+import { CodeModeSnapshotFile } from "@opencode/core/codemode/snapshot-file"
 import { testEffect } from "../lib/effect"
 
 export const it = testEffect(
   AppNodeBuilder.build(
-    LayerNode.group([Database.node, Bus.node, SessionStore.node, SessionInbox.node, Job.node, KV.node, Session.node]),
+    LayerNode.group([
+      Database.node,
+      Bus.node,
+      SessionStore.node,
+      SessionInbox.node,
+      Job.node,
+      KV.node,
+      CodeModeSnapshotFile.node,
+      Session.node,
+    ]),
   ),
 )
 
@@ -444,7 +454,9 @@ function build(
     const locations = Layer.effect(
       LocationServiceMap.Service,
       // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- only the runner is used from a Location
-      makeLocationServiceMap(() => runner as unknown as Layer.Layer<LocationServices, FileSystem.DirectoryNotFoundError>),
+      makeLocationServiceMap(
+        () => runner as unknown as Layer.Layer<LocationServices, FileSystem.DirectoryNotFoundError>,
+      ),
     )
     return yield* Layer.buildWithScope(
       SessionRestart.layer().pipe(

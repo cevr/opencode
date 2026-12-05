@@ -36,7 +36,7 @@ import { it } from "./lib/effect.js"
 const model = new LanguageModel({
   id: ModelID.make("fake-model"),
   provider: ProviderID.make("fake-provider"),
-  route: OpenAIChat.route,
+  api: OpenAIChat.api,
 })
 
 const decodeStreamEvent = Schema.decodeUnknownSync(StreamEvent as unknown as Schema.Decoder<StreamEvent>)
@@ -63,10 +63,10 @@ describe("llm schema", () => {
   })
 
   test("part makers accept optional fields", () => {
-    expect(TextPart.make("hi", { providerMetadata: { openai: { id: "x" } } })).toEqual({
+    expect(TextPart.make("hi", { native: { openai: { id: "x" } } })).toEqual({
       type: "text",
       text: "hi",
-      providerMetadata: { openai: { id: "x" } },
+      native: { openai: { id: "x" } },
     })
     expect(SystemPart.make("rules", { metadata: { source: "agent" } })).toEqual({
       type: "text",

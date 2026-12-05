@@ -207,6 +207,13 @@ export function host(overrides: Overrides = {}): Plugin.Context {
       stop: overrides.session?.stop ?? (() => Effect.die("unused session.stop")),
       wait: overrides.session?.wait ?? (() => Effect.die("unused session.wait")),
       context: overrides.session?.context ?? (() => Effect.die("unused session.context")),
+      form: overrides.session?.form ?? {
+        list: () => Effect.die("unused session.form.list"),
+        create: () => Effect.die("unused session.form.create"),
+        get: () => Effect.die("unused session.form.get"),
+        reply: () => Effect.die("unused session.form.reply"),
+        cancel: () => Effect.die("unused session.form.cancel"),
+      },
       instructions: overrides.session?.instructions ?? {
         entry: {
           list: () => Effect.die("unused session.instructions.entry.list"),

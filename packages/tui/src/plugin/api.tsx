@@ -20,6 +20,7 @@ import type {
   DialogSelectOptions,
   Layout,
   MarkdownProps,
+  InlineMathRenderer,
   Page,
   SlotClaim,
   SlotMap,
@@ -78,10 +79,21 @@ const placements = ["prepend", "append", "before", "after", "replace"] as const 
 /** The composer panel's own tabs, which a plugin's tab cannot share an id with. */
 export const HOST_COMPOSER_TABS: readonly string[] = ["subagents", "shell", "terminals"]
 
+/** The one name a plugin's inline math renderer registers under. */
+export const INLINE_MATH = "math"
+
 // The provider's registration store, narrowed to what a plugin context needs:
 // route/slot registration lands there, but ordering and lifecycle stay owned
 // by the provider.
-export type RegistryKind = "routes" | "slots" | "markdown" | "layout" | "autocomplete" | "composer" | "modelPicker"
+export type RegistryKind =
+  | "routes"
+  | "slots"
+  | "markdown"
+  | "inlineMath"
+  | "layout"
+  | "autocomplete"
+  | "composer"
+  | "modelPicker"
 
 // A plugin's model picker action as the registry keeps it: `command` names its binding in the picker, unique across plugins.
 export type RegisteredModelPickerAction = ModelPickerAction & { readonly command: string }
@@ -95,6 +107,7 @@ export type Registry = {
   set(kind: "autocomplete", name: string, source: AutocompleteSource): void
   set(kind: "composer", name: string, tab: ComposerTab): void
   set(kind: "modelPicker", name: string, action: RegisteredModelPickerAction): void
+  set(kind: "inlineMath", name: typeof INLINE_MATH, render: InlineMathRenderer): void
   remove(kind: RegistryKind, name: string): void
   active(): boolean
 }
@@ -221,6 +234,11 @@ export function createPluginContext(input: {
         input.registry.set("markdown", name, render)
         return registration("markdown", name)
       },
+      registerInlineMathRenderer(render) {
+        if (input.registry.has("inlineMath", INLINE_MATH)) throw new Error("Inline math renderer already registered")
+        input.registry.set("inlineMath", INLINE_MATH, render)
+        return registration("inlineMath", INLINE_MATH)
+      },
     },
     keymap: {
       layer(factory) {
@@ -262,7 +280,7 @@ export function createPluginContext(input: {
                   () => false,
                 ),
               append: (sessionID, prompt, separator) =>
-                appendToSessionPrompt(sessionID, prompt, host.renderer.widthMethod, separator),
+                appendToSessionPrompt(sessionID, prompt, host.renderer.widthMethod, { separator, redoable: false }),
               widthMethod: host.renderer.widthMethod,
             },
             request,
