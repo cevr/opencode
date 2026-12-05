@@ -3279,44 +3279,48 @@ describe("RestartWake: recovered shell notices wake their owner", () => {
     }),
   )
 
-  it.effect("leaves every other recovered tool job's owner idle (upstream's resume: false)", () =>
-    Effect.gen(function* () {
-      const database = yield* Database.Service
-      const jobs = yield* Job.Service
-      const image = Session.ID.make("ses_restart_wake_image")
-      const video = Session.ID.make("ses_restart_wake_video")
-      const codemode = Session.ID.make("ses_restart_wake_codemode")
-      const shell = Session.ID.make("ses_restart_wake_shell")
-      yield* seedSessions(database, [image, video, codemode, shell])
-      const running = (id: string, type: string, recovery: Job.Recovery) =>
-        jobs.start({ id, type, recovery, run: Effect.never }).pipe(Effect.andThen(jobs.background(id)))
-      yield* running("image_lost", "experimental_image_generate", {
-        kind: "image",
-        sessionID: image,
-        path: "/tmp/lost.png",
-        model: "test/painter",
-      })
-      // The harness's Locations have no video service, so a running video is reported as lost too.
-      yield* running("video_lost", "experimental_video_generate", {
-        kind: "video",
-        sessionID: video,
-        path: "/tmp/lost.mp4",
-        videoID: VideoID.create(),
-      })
-      yield* running("codemode_lost", "codemode", { kind: "codemode", sessionID: codemode, jobID: "codemode_lost" })
-      yield* seedBackground(jobs, shell, [{ id: "sh_lost", shellID: "sh_lost", command: "sleep 60" }])
+  it.effect(
+    "leaves every other recovered tool job's owner idle but a lost Code Mode script's (upstream's resume)",
+    () =>
+      Effect.gen(function* () {
+        const database = yield* Database.Service
+        const jobs = yield* Job.Service
+        const image = Session.ID.make("ses_restart_wake_image")
+        const video = Session.ID.make("ses_restart_wake_video")
+        const codemode = Session.ID.make("ses_restart_wake_codemode")
+        const shell = Session.ID.make("ses_restart_wake_shell")
+        yield* seedSessions(database, [image, video, codemode, shell])
+        const running = (id: string, type: string, recovery: Job.Recovery) =>
+          jobs.start({ id, type, recovery, run: Effect.never }).pipe(Effect.andThen(jobs.background(id)))
+        yield* running("image_lost", "experimental_image_generate", {
+          kind: "image",
+          sessionID: image,
+          path: "/tmp/lost.png",
+          model: "test/painter",
+        })
+        // The harness's Locations have no video service, so a running video is reported as lost too.
+        yield* running("video_lost", "experimental_video_generate", {
+          kind: "video",
+          sessionID: video,
+          path: "/tmp/lost.mp4",
+          videoID: VideoID.create(),
+        })
+        yield* running("codemode_lost", "codemode", { kind: "codemode", sessionID: codemode, jobID: "codemode_lost" })
+        yield* seedBackground(jobs, shell, [{ id: "sh_lost", shellID: "sh_lost", command: "sleep 60" }])
 
-      const drained: Session.ID[] = []
-      const restarted = yield* boot(drained)
-      yield* Effect.forEach([image, video, codemode, shell], restarted.execution.awaitIdle, { discard: true })
-      expect(drained).toEqual([shell])
-      for (const sessionID of [image, video, codemode])
-        expect(yield* SessionInbox.list(database.db, sessionID)).toMatchObject([
-          { type: "synthetic", payload: { text: expect.stringContaining('state="cancelled"') } },
-        ])
-      expect(yield* restarted.jobs.pendingBackground).toEqual([])
-      yield* Scope.close(restarted.scope, Exit.void)
-    }),
+        const drained: Session.ID[] = []
+        const restarted = yield* boot(drained)
+        yield* Effect.forEach([image, video, codemode, shell], restarted.execution.awaitIdle, { discard: true })
+        // Upstream (#68382) wakes the idle owner of a Code Mode script that could not resume; the others stay idle.
+        expect([...drained].sort()).toEqual([codemode, shell].sort())
+        // The woken Code Mode owner took its notice into its turn; the idle owners still hold theirs.
+        for (const sessionID of [image, video])
+          expect(yield* SessionInbox.list(database.db, sessionID)).toMatchObject([
+            { type: "synthetic", payload: { text: expect.stringContaining('state="cancelled"') } },
+          ])
+        expect(yield* restarted.jobs.pendingBackground).toEqual([])
+        yield* Scope.close(restarted.scope, Exit.void)
+      }),
   )
 
   it.effect("tells the agent what happened: the handle, when it started, and that nothing reran", () =>

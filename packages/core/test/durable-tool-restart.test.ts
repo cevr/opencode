@@ -1649,7 +1649,8 @@ describe("Code Mode scripts across a graceful restart", () => {
           state: {
             status: "completed",
             content: [
-              { type: "text", text: expect.stringContaining("Command moved to the background") },
+              // Fork: the handle shell tool's restart text ("… moved to the background when the server restarted").
+              { type: "text", text: expect.stringContaining("moved to the background") },
               { type: "text", text: expect.any(String) },
             ],
             metadata: { status: "running" },

@@ -28,6 +28,7 @@ import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
+import { Flag } from "@opencode/core/flag"
 import { Instance } from "@opencode/core/instance/service"
 import { Job } from "@opencode/core/job"
 import { JobTable } from "@opencode/core/job/sql"
@@ -455,7 +456,12 @@ function build(
       LocationServiceMap.Service,
       // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- only the runner is used from a Location
       makeLocationServiceMap(
-        () => runner as unknown as Layer.Layer<LocationServices, FileSystem.DirectoryNotFoundError>,
+        () =>
+          // Restart reads full_codemode on the session's Location; off, as the owner's build runs.
+          Layer.mergeAll(runner, Flag.testLayer([], { overrides: "-full_codemode" })) as unknown as Layer.Layer<
+            LocationServices,
+            FileSystem.DirectoryNotFoundError
+          >,
       ),
     )
     return yield* Layer.buildWithScope(
