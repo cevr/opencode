@@ -20,7 +20,6 @@ import {
 } from "effect"
 import { TestClock } from "effect/testing"
 import { ToolFailure } from "@opencode/ai/effect"
-import { CodeMode, Tool } from "@opencode/codemode"
 import { Money } from "@opencode/schema/money"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -63,8 +62,8 @@ import { ID, type Info as ShellInfo } from "@opencode/schema/shell"
 import { ShellTool } from "@opencode/core/tool/plugin/shell"
 import { ToolOutput } from "@opencode/core/tool-output"
 import { definition } from "@opencode/core/tool/runtime"
-import { CallID, Service, durable as durableExecute, durablePhases, node } from "@opencode/core/tool"
-import type { Context, Info, Interface, Metadata } from "@opencode/core/tool"
+import { CallID, Service, durable as durableExecute, node } from "@opencode/core/tool"
+import type { Info, Interface, Metadata } from "@opencode/core/tool"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { SessionStep } from "@opencode/core/session/runner/step"
 import { PersistentPty } from "@opencode/core/persistent-pty"
@@ -76,7 +75,7 @@ import { offlineModels } from "./fixture/models"
 import { testEffect } from "./lib/effect"
 import { permissionLayer } from "./lib/permission"
 import { Expected } from "./lib/session-message"
-import { toolIdentity, executeTool, noToolCalls, registerToolPlugin, toolDefinitions } from "./lib/tool"
+import { toolIdentity, executeTool, registerToolPlugin, toolDefinitions } from "./lib/tool"
 
 const sessionID = Session.ID.make("ses_shell_tool_test")
 const sessionModel = Model.Ref.make({ id: Model.ID.make("test"), providerID: Provider.ID.make("test") })
@@ -393,33 +392,6 @@ const runQuietShells = (shell: Shell.Interface) =>
       }),
     { concurrency: 4, discard: true },
   )
-
-// The shell's own durable Code Mode spec over a fresh runtime, so a test holds the program and suspends it itself.
-const durableShell = (
-  info: Info,
-  context: Context,
-  counters: { starts: number; cancels: number; started: Deferred.Deferred<string> },
-) => {
-  const durable = durablePhases(info.execute)
-  if (durable === undefined) throw new Error("shell is not registered as a durable tool")
-  return Tool.make({
-    description: info.description,
-    input: ShellTool.Input,
-    output: Schema.Json,
-    execute: Tool.durable({
-      start: (input) =>
-        Effect.gen(function* () {
-          counters.starts += 1
-          const data = yield* durable.start(input, context)
-          yield* Deferred.succeed(counters.started, (data as { shellID: string }).shellID)
-          return data
-        }),
-      wait: (data) => durable.wait(data, context).pipe(Effect.map((result) => result.output)),
-      cancel: (data) =>
-        Effect.sync(() => void (counters.cancels += 1)).pipe(Effect.andThen(durable.cancel(data, context))),
-    }),
-  })
-}
 
 const withScanner = <A, E, R>(
   body: (registry: Interface, fixture: { active: string; outside: string }) => Effect.Effect<A, E, R>,
@@ -1272,37 +1244,6 @@ describe("ShellTool", () => {
     }),
   )
 
-  // Fork: the handle shell tool is not durable and retains no shell yet (follow-up unit: port it onto Tool.durable).
-  codeModeIt.live.skip("saves a durable shell call whose input gained a BigInt in a before hook", () =>
-    withTempDir((tmp) => {
-      reset()
-      return withSession(tmp.path, (registry) =>
-        Effect.gen(function* () {
-          const hooks = yield* PluginHooks.Service
-          const inputs: unknown[] = []
-          yield* hooks.register("tool", "execute.before", (event) =>
-            Effect.sync(() => {
-              if (event.tool !== "shell") return
-              event.input = { ...(event.input as Record<string, unknown>), count: 1n }
-            }),
-          )
-          yield* hooks.register("tool", "execute.after", (event) =>
-            Effect.sync(() => {
-              if (event.tool === "shell" && event.status === "completed") inputs.push(event.input)
-            }),
-          )
-          const result = yield* runScript(registry, "call-durable-bigint", {
-            code: `return await tools.shell(${JSON.stringify({ command: helloCommand })})`,
-          })
-          // The BigInt cannot be saved, so the decoded input stands in rather than failing after the spawn.
-          expect(result.status).toBe("completed")
-          expect(JSON.parse(result.output.output)).toMatchObject({ exitCode: 0, output: "hello" })
-          expect(inputs).toEqual([{ command: helloCommand }])
-        }),
-      )
-    }),
-  )
-
   codeModeIt.live("names a durable shell's call on its start and wait spans", () =>
     withTempDir((tmp) => {
       reset()
@@ -1338,301 +1279,6 @@ describe("ShellTool", () => {
           }
         }),
       ).pipe(Effect.withTracer(tracer))
-    }),
-  )
-
-  // Fork: the handle shell tool is not durable and retains no shell yet (follow-up unit: port it onto Tool.durable).
-  codeModeIt.live.skip("keeps a durable Code Mode shell running across a suspend and resumes its output", () =>
-    withTempDir((tmp) => {
-      reset()
-      return withSession(tmp.path, (registry) =>
-        Effect.gen(function* () {
-          const info = (yield* registry.list()).find((tool) => tool.id === "shell")!
-          const context: Context = {
-            sessionID,
-            ...toolIdentity,
-            id: CallID.make("call-durable-shell"),
-            progress: () => Effect.void,
-            tool: noToolCalls,
-          }
-          const counters = { starts: 0, cancels: 0, started: yield* Deferred.make<string>() }
-          const tool = durableShell(info, context, counters)
-          const runtime = () => CodeMode.make({ tools: { shell: tool } })
-          // Prints, then waits for a gate the test opens only after the suspend succeeds: the suspend lands while
-          // the command is still running.
-          const gate = path.join(tmp.path, "gate")
-          const command = isWindows
-            ? `[Console]::Out.Write('started'); while (!(Test-Path ${JSON.stringify(gate)})) { Start-Sleep -Milliseconds 20 }; [Console]::Out.Write('done')`
-            : `printf started; while [ ! -f ${JSON.stringify(gate)} ]; do sleep 0.02; done; printf done`
-          const program = runtime().program(`return await tools.shell(${JSON.stringify({ command })})`, undefined, {
-            runId: "durable-shell",
-          })
-          const run = yield* Effect.forkScoped(program.run())
-          const shellID = ID.make(yield* Deferred.await(counters.started))
-
-          const suspended = yield* program.suspend()
-          if (suspended.ok !== "suspended") throw new Error("the run was not suspended")
-          expect(yield* Fiber.join(run)).toEqual(suspended)
-          // Suspending detached the call: the command keeps running and cancel was never called.
-          expect(counters).toMatchObject({ starts: 1, cancels: 0 })
-          const running = yield* Shell.Service.use((shell) => shell.get(shellID))
-          expect(running.status).toBe("running")
-
-          // A fresh runtime resumes from the saved bytes and reconnects by shell ID, without starting again.
-          yield* Effect.promise(() => Bun.write(gate, ""))
-          const outcome = yield* runtime().resume(CodeMode.toBytes(suspended.state)).run()
-          expect(outcome).toMatchObject({ ok: true, value: { exitCode: 0, output: "starteddone" } })
-          expect(counters).toMatchObject({ starts: 1, cancels: 0 })
-          const finished = yield* Shell.Service.use((shell) => shell.get(shellID))
-          expect(finished.status).toBe("exited")
-        }),
-      )
-    }),
-  )
-
-  // Fork: the handle shell tool is not durable and retains no shell yet (follow-up unit: port it onto Tool.durable).
-  codeModeIt.live.skip("reads a durable Code Mode shell's output when it finishes while suspended", () =>
-    withTempDir((tmp) => {
-      reset()
-      return withSession(tmp.path, (registry) =>
-        Effect.gen(function* () {
-          const info = (yield* registry.list()).find((tool) => tool.id === "shell")!
-          const context: Context = {
-            sessionID,
-            ...toolIdentity,
-            id: CallID.make("call-durable-shell-finished"),
-            progress: () => Effect.void,
-            tool: noToolCalls,
-          }
-          const counters = { starts: 0, cancels: 0, started: yield* Deferred.make<string>() }
-          const tool = durableShell(info, context, counters)
-          const runtime = () => CodeMode.make({ tools: { shell: tool } })
-          // The command waits for a gate the test creates only after the suspend succeeds.
-          const gate = path.join(tmp.path, "gate")
-          const command = isWindows
-            ? `while (!(Test-Path ${JSON.stringify(gate)})) { Start-Sleep -Milliseconds 20 }; [Console]::Out.Write('finished')`
-            : `while [ ! -f ${JSON.stringify(gate)} ]; do sleep 0.02; done; printf finished`
-          const program = runtime().program(`return await tools.shell(${JSON.stringify({ command })})`, undefined, {
-            runId: "durable-shell-finished",
-          })
-          const run = yield* Effect.forkScoped(program.run())
-          const shellID = ID.make(yield* Deferred.await(counters.started))
-          const suspended = yield* program.suspend()
-          if (suspended.ok !== "suspended") throw new Error("the run was not suspended")
-          expect(yield* Fiber.join(run)).toEqual(suspended)
-
-          // The command exits while the program is suspended; resume still reads its output and exit code.
-          yield* Effect.promise(() => Bun.write(gate, ""))
-          const exited = yield* Shell.Service.use((shell) => shell.wait(shellID))
-          expect(exited.status).toBe("exited")
-          const outcome = yield* runtime().resume(CodeMode.toBytes(suspended.state)).run()
-          expect(outcome).toMatchObject({ ok: true, value: { exitCode: 0, output: "finished" } })
-          expect(counters).toMatchObject({ starts: 1, cancels: 0 })
-        }),
-      )
-    }),
-  )
-
-  // Fork: the handle shell tool is not durable and retains no shell yet (follow-up unit: port it onto Tool.durable).
-  codeModeIt.live.skip("keeps a suspended Code Mode shell's result past the exited cap until the resume reads it", () =>
-    withTempDir((tmp) => {
-      reset()
-      return withSession(tmp.path, (registry) =>
-        Effect.gen(function* () {
-          const info = (yield* registry.list()).find((tool) => tool.id === "shell")!
-          const context: Context = {
-            sessionID,
-            ...toolIdentity,
-            id: CallID.make("call-durable-shell-retained"),
-            progress: () => Effect.void,
-            tool: noToolCalls,
-          }
-          const counters = { starts: 0, cancels: 0, started: yield* Deferred.make<string>() }
-          const tool = durableShell(info, context, counters)
-          const runtime = () => CodeMode.make({ tools: { shell: tool } })
-          const gate = path.join(tmp.path, "gate")
-          const command = isWindows
-            ? `while (!(Test-Path ${JSON.stringify(gate)})) { Start-Sleep -Milliseconds 20 }; [Console]::Out.Write('kept')`
-            : `while [ ! -f ${JSON.stringify(gate)} ]; do sleep 0.02; done; printf kept`
-          const program = runtime().program(`return await tools.shell(${JSON.stringify({ command })})`, undefined, {
-            runId: "durable-shell-retained",
-          })
-          const run = yield* Effect.forkScoped(program.run())
-          const shellID = ID.make(yield* Deferred.await(counters.started))
-          const suspended = yield* program.suspend()
-          if (suspended.ok !== "suspended") throw new Error("the run was not suspended")
-          expect(yield* Fiber.join(run)).toEqual(suspended)
-
-          const shell = yield* Shell.Service
-          const jobs = yield* Job.Service
-          yield* Effect.promise(() => Bun.write(gate, ""))
-          expect((yield* shell.wait(shellID)).status).toBe("exited")
-          // The job read the result while the call was suspended; that must not let newer completions evict it.
-          yield* jobs.wait({ id: shellID })
-          yield* runQuietShells(shell)
-          const outcome = yield* runtime().resume(CodeMode.toBytes(suspended.state)).run()
-          expect(outcome).toMatchObject({ ok: true, value: { exitCode: 0, output: "kept" } })
-          // The resumed call read it, so now it is evictable.
-          yield* runQuietShells(shell)
-          expect(yield* shell.get(shellID).pipe(Effect.flip)).toBeInstanceOf(Shell.NotFoundError)
-        }),
-      )
-    }),
-  )
-
-  // Fork: the handle shell tool is not durable and retains no shell yet (follow-up unit: port it onto Tool.durable).
-  codeModeIt.live.skip("cancels and kills a durable Code Mode shell on a real interrupt", () =>
-    withTempDir((tmp) => {
-      reset()
-      return withSession(tmp.path, (registry) =>
-        Effect.gen(function* () {
-          const info = (yield* registry.list()).find((tool) => tool.id === "shell")!
-          const context: Context = {
-            sessionID,
-            ...toolIdentity,
-            id: CallID.make("call-durable-shell-interrupt"),
-            progress: () => Effect.void,
-            tool: noToolCalls,
-          }
-          const counters = { starts: 0, cancels: 0, started: yield* Deferred.make<string>() }
-          const tool = durableShell(info, context, counters)
-          const runtime = CodeMode.make({ tools: { shell: tool } })
-          const program = runtime.program(
-            `return await tools.shell(${JSON.stringify({ command: idleCommand })})`,
-            undefined,
-            {
-              runId: "durable-shell-interrupt",
-            },
-          )
-          const run = yield* Effect.forkScoped(program.run())
-          const shellID = ID.make(yield* Deferred.await(counters.started))
-          yield* Fiber.interrupt(run)
-          // A real abort cancels the call once, and the cancel kills the command.
-          expect(counters.cancels).toBe(1)
-          const exited = yield* Shell.Service.use((shell) => shell.wait(shellID)).pipe(Effect.timeout("5 seconds"))
-          expect(exited.status).toBe("killed")
-        }),
-      )
-    }),
-  )
-
-  // Fork: the handle shell tool is not durable and retains no shell yet (follow-up unit: port it onto Tool.durable).
-  codeModeIt.live.skip("stops a durable Code Mode shell interrupted right after its spawn", () =>
-    withTempDir((tmp) => {
-      reset()
-      return withSession(tmp.path, (registry) =>
-        Effect.gen(function* () {
-          const info = (yield* registry.list()).find((tool) => tool.id === "shell")!
-          const durable = durablePhases(info.execute)
-          if (durable === undefined) throw new Error("shell is not registered as a durable tool")
-          const spawned = yield* Deferred.make<string>()
-          const release = yield* Deferred.make<void>()
-          const context: Context = {
-            sessionID,
-            ...toolIdentity,
-            id: CallID.make("call-durable-spawn-abort"),
-            // Holds start inside its uninterruptible region after the spawn, so the abort lands as that region ends.
-            progress: (update) =>
-              Deferred.succeed(spawned, String(update.shellID)).pipe(Effect.andThen(Deferred.await(release))),
-            tool: noToolCalls,
-          }
-          const start = yield* durable
-            .start({ command: idleCommand }, context)
-            .pipe(Effect.forkScoped({ startImmediately: true }))
-          const shellID = ID.make(yield* Deferred.await(spawned))
-          start.interruptUnsafe()
-          yield* Deferred.succeed(release, undefined)
-          expect(Exit.hasInterrupts(yield* Fiber.await(start))).toBe(true)
-          const exited = yield* Shell.Service.use((shell) => shell.wait(shellID)).pipe(Effect.timeout("5 seconds"))
-          expect(exited.status).toBe("killed")
-        }),
-      )
-    }),
-  )
-
-  // Fork: the handle shell tool is not durable and retains no shell yet (follow-up unit: port it onto Tool.durable).
-  codeModeIt.live.skip("stops and releases a durable Code Mode shell whose start fails after its spawn", () =>
-    withTempDir((tmp) => {
-      reset()
-      return withSession(tmp.path, (registry) =>
-        Effect.gen(function* () {
-          const info = (yield* registry.list()).find((tool) => tool.id === "shell")!
-          const durable = durablePhases(info.execute)
-          if (durable === undefined) throw new Error("shell is not registered as a durable tool")
-          let shellID: ID | undefined
-          const context: Context = {
-            sessionID,
-            ...toolIdentity,
-            id: CallID.make("call-durable-start-fails"),
-            progress: (update) =>
-              Effect.suspend(() => {
-                shellID = ID.make(String(update.shellID))
-                return Effect.die(new Error("progress failed"))
-              }),
-            tool: noToolCalls,
-          }
-          const exit = yield* durable.start({ command: idleCommand }, context).pipe(Effect.exit)
-          expect(Exit.isFailure(exit)).toBe(true)
-          const shell = yield* Shell.Service
-          const stopped = yield* shell.wait(shellID!).pipe(Effect.timeout("5 seconds"))
-          expect(stopped.status).toBe("killed")
-          // Released, so newer unretained completions take it past the cap.
-          const quiet = isWindows ? "[Console]::Out.Write('x')" : "printf x"
-          yield* Effect.forEach(
-            Array.from({ length: 26 }),
-            () =>
-              shell.create({ command: quiet, timeout: 0 }).pipe(Effect.flatMap((created) => shell.wait(created.id))),
-            { concurrency: 4, discard: true },
-          )
-          yield* evicted(shell, shellID!)
-        }),
-      )
-    }),
-  )
-
-  // Fork: the handle shell tool is not durable and retains no shell yet (follow-up unit: port it onto Tool.durable).
-  codeModeIt.live.skip("stops a durable Code Mode shell an unawaited call leaves behind", () =>
-    withTempDir((tmp) => {
-      reset()
-      return withSession(tmp.path, (registry) =>
-        Effect.gen(function* () {
-          const info = (yield* registry.list()).find((tool) => tool.id === "shell")!
-          const spawned = yield* Deferred.make<string>()
-          const release = yield* Deferred.make<void>()
-          const context: Context = {
-            sessionID,
-            ...toolIdentity,
-            id: CallID.make("call-durable-unawaited"),
-            progress: (update) =>
-              Deferred.succeed(spawned, String(update.shellID)).pipe(Effect.andThen(Deferred.await(release))),
-            tool: noToolCalls,
-          }
-          const counters = { starts: 0, cancels: 0, started: yield* Deferred.make<string>() }
-          const runtime = CodeMode.make({
-            tools: {
-              shell: durableShell(info, context, counters),
-              // Ends the program only once the unawaited shell call has spawned, so the abort lands after it.
-              hold: Tool.make({
-                description: "Waits for the shell to spawn",
-                input: Schema.Struct({}),
-                execute: () => Deferred.await(spawned),
-              }),
-            },
-          })
-          const program = runtime.program(
-            `tools.shell(${JSON.stringify({ command: idleCommand })}); await tools.hold(); return "done"`,
-            undefined,
-            { runId: "durable-shell-unawaited" },
-          )
-          const run = yield* Effect.forkScoped(program.run())
-          const shellID = ID.make(yield* Deferred.await(spawned))
-          yield* Deferred.succeed(release, undefined)
-          // The program never awaited the call, so ending it interrupts the start: the command must not outlive it.
-          expect(yield* Fiber.join(run)).toMatchObject({ ok: true })
-          const exited = yield* Shell.Service.use((shell) => shell.wait(shellID)).pipe(Effect.timeout("5 seconds"))
-          expect(exited.status).toBe("killed")
-        }),
-      )
     }),
   )
 
@@ -2412,74 +2058,6 @@ describe("ShellTool", () => {
           const id = ID.make(String(updates[0]?.shellID))
           yield* runQuietShells(shell)
           expect(yield* shell.get(id).pipe(Effect.flip)).toBeInstanceOf(Shell.NotFoundError)
-        }),
-      )
-    }),
-  )
-
-  // Fork: the handle shell tool is not durable and retains no shell yet (follow-up unit: port it onto Tool.durable).
-  it.live.skip("releases a background call's shell once its notice is sent", () =>
-    withTempDir((tmp) => {
-      reset()
-      return withSession(tmp.path, (registry) =>
-        Effect.gen(function* () {
-          const bus = yield* Bus.Service
-          const shell = yield* Shell.Service
-          const admitted = yield* bus.subscribe(SessionEvent.InboxEnqueued).pipe(
-            Stream.filter((event) => event.data.sessionID === sessionID && event.data.item.type === "synthetic"),
-            Stream.runHead,
-            Effect.forkScoped({ startImmediately: true }),
-          )
-          const result = yield* executeTool(
-            registry,
-            call(
-              { command: isWindows ? "[Console]::Out.Write('x')" : "printf x", background: true },
-              "call-background-release",
-            ),
-          )
-          const id = ID.make(String(result.metadata?.shellID))
-          expect((yield* Fiber.join(admitted))._tag).toBe("Some")
-          // The release follows the notice, so a later batch of completions may be the one that evicts it.
-          yield* runQuietShells(shell).pipe(
-            Effect.andThen(shell.get(id)),
-            Effect.flip,
-            Effect.retry({ times: 20 }),
-            Effect.flatMap((error) => (error instanceof Shell.NotFoundError ? Effect.void : Effect.fail(error))),
-          )
-        }),
-      )
-    }),
-  )
-
-  // Fork: the handle shell tool is not durable and retains no shell yet (follow-up unit: port it onto Tool.durable).
-  it.live.skip("releases a cancelled background job's shell, so eviction still bounds retained shells", () =>
-    withTempDir((tmp) => {
-      reset()
-      return withSession(tmp.path, (registry) =>
-        Effect.gen(function* () {
-          const jobs = yield* Job.Service
-          const shell = yield* Shell.Service
-          const quiet = isWindows ? "[Console]::Out.Write('x')" : "printf x"
-          const result = yield* executeTool(
-            registry,
-            call({ command: progressOverflowCommand(0, "release"), background: true }, "call-cancelled-retain"),
-          )
-          const cancelled = ID.make(String(result.metadata?.shellID))
-          yield* jobs.cancel(cancelled)
-          expect((yield* shell.wait(cancelled)).status).toBe("killed")
-          // The tool's shells are retained, but this job's shell was released when it was cancelled, so newer
-          // unretained completions take it past the cap.
-          yield* Effect.forEach(
-            Array.from({ length: 26 }),
-            () =>
-              Effect.gen(function* () {
-                const info = yield* shell.create({ command: quiet, timeout: 0 })
-                yield* shell.wait(info.id)
-              }),
-            { concurrency: 4 },
-          )
-          // Eviction runs after an exit's waiters resolve, so poll for it.
-          yield* evicted(shell, cancelled)
         }),
       )
     }),
@@ -4548,13 +4126,3 @@ describe("ShellTool stopped", () => {
     }),
   )
 })
-
-function evicted(shell: Shell.Interface, id: ID) {
-  return Effect.gen(function* () {
-    for (let attempt = 0; attempt < 1_000; attempt++) {
-      if (Exit.isFailure(yield* shell.get(id).pipe(Effect.exit))) return
-      yield* Effect.promise(() => Bun.sleep(5))
-    }
-    throw new Error(`shell ${id} was never evicted`)
-  })
-}

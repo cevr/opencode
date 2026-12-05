@@ -189,7 +189,8 @@ const layer = Layer.effect(
             options?.step
               ? models
                   .resolve(session, model.available, { kind: "primary", agent: agent.id, step: options.step })
-                  .pipe(Effect.exit)
+                  // A routed Step takes upstream's signature requirement as the unrouted resolve does.
+                  .pipe(Effect.map(signatures.apply), Effect.exit)
               : Effect.succeed(undefined),
             websearch.available(),
             flags.enabled("full_codemode"),
