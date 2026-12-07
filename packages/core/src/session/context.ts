@@ -8,6 +8,7 @@ import type { SessionRequestKind, SessionRouteStep } from "@opencode/plugin/effe
 import { CodeModeAgents } from "../codemode/agents.js"
 import { CodeModeApi } from "../codemode/api.js"
 import { CodeModeInstructions } from "../codemode/instructions.js"
+import { CodeModeRepl } from "../codemode/repl.js"
 import { CodeModeTool } from "../codemode/tool.js"
 import { Database } from "../database/database.js"
 import { Environment } from "../environment/index.js"
@@ -49,6 +50,7 @@ export interface Selection {
   readonly tools: Tool.Snapshot
   /** The primary model a runner Step was routed to, or why it could not be: a hold, an unavailable model. */
   readonly routed?: Exit.Exit<SessionRunnerModel.Resolved, SessionRunnerModel.Error>
+  readonly replModeKey?: string
 }
 
 export interface Loaded {
@@ -181,7 +183,7 @@ const layer = Layer.effect(
       if (!agent.info) return yield* new AgentNotFoundError({ sessionID: session.id, agent: session.agent ?? agent.id })
       // Session permissions narrow discovery the same way they narrow the tool snapshot.
       const policy = Permission.Policy.fromRules(agent.info.permissions, session.permissions ?? [])
-      const [selected, routed, hasWebSearch, fullCodeMode, opencodeApi, agentsFlag, agentsImplementation] =
+      const [selected, routed, hasWebSearch, fullCodeMode, replFlag, opencodeApi, agentsFlag, agentsImplementation] =
         yield* Effect.all(
           [
             models.select(session, model.available).pipe(Effect.orElseSucceed(() => undefined)),
@@ -194,6 +196,7 @@ const layer = Layer.effect(
               : Effect.succeed(undefined),
             websearch.available(),
             flags.enabled("full_codemode"),
+            flags.enabled("codemode_repl"),
             flags.enabled("opencode_api"),
             flags.enabled("codemode_agents"),
             agentRunner.current,
@@ -212,7 +215,12 @@ const layer = Layer.effect(
       const policyModel = crossed
         ? ((yield* model.get(crossed.providerID, crossed.id)) ?? Model.Info.default(crossed.providerID, crossed.id))
         : (selected?.info ?? (fallbackRef && Model.Info.default(fallbackRef.providerID, fallbackRef.id)))
-      const mode = { full: fullCodeMode && Tool.codeModeAvailable(policy), agents: codeModeAgents }
+      const full = fullCodeMode && Tool.codeModeAvailable(policy)
+      const mode = {
+        full,
+        agents: codeModeAgents,
+        ...(full && replFlag ? { repl: true, ...(session.parentID !== undefined ? { subagent: true } : {}) } : {}),
+      }
       const tools = yield* registry.snapshot(policy, {
         mode,
         services,
@@ -264,6 +272,7 @@ const layer = Layer.effect(
         ]),
         tools,
         ...(routed ? { routed } : {}),
+        ...(mode.repl === true ? { replModeKey: CodeModeRepl.modeKey(mode.agents) } : {}),
       }
     })
 

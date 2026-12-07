@@ -28,6 +28,7 @@ import { SessionExecution } from "./execution.js"
 import { SessionInbox } from "./inbox.js"
 import { SessionMessage } from "./message.js"
 import { SessionPrompt } from "./prompt.js"
+import { CodeModeRepl } from "../codemode/repl.js"
 import { SessionRevert } from "./revert.js"
 import { SessionShell } from "./shell.js"
 import { SessionSkill } from "./skill.js"
@@ -449,6 +450,7 @@ export const make = Effect.fn("Session.make")(function* () {
   ) {
     const session = yield* get(sessionID)
     if (yield* execution.isActive(sessionID)) return yield* new BusyError({ sessionID })
+    CodeModeRepl.forget(sessionID)
     return yield* SessionRevert.stage({ session, messageID: input.messageID, files: input.files }).pipe(
       Effect.provideService(Instance.Service, instances),
       Effect.provideService(Database.Service, database),
@@ -554,7 +556,7 @@ export const make = Effect.fn("Session.make")(function* () {
       select,
     }
   }
-  return { forSession }
+  return { forSession, operations }
 })
 
 export type Handle = ReturnType<Effect.Success<ReturnType<typeof make>>["forSession"]>

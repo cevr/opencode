@@ -209,8 +209,6 @@ export type ModelMediaInput = "assets" | "state" | "root"
 
 export type ToolFreeformFormat = "text" | "regex" | "lark"
 
-export type ModelSpeed = { base: string; id: string; faster: boolean }
-
 export type MoneyUSDPerMillionTokens = number
 
 export type GenerateTextResponse = { data: { text: string } }
@@ -1180,7 +1178,7 @@ export type MachineInvite = {
   name: string
   join: string
   expires: number
-  reach: Array<MachineReach | { type: "iroh" }>
+  reach: Array<MachineReach | { type: "iroh"; relays?: Array<string> }>
 }
 
 export type MachineUpdateResult = {
@@ -2660,7 +2658,6 @@ export type ModelInfo = {
   body?: { [x: string]: any }
   capabilities: ModelCapabilities
   variants: Array<ModelVariant>
-  experimental?: { speed?: ModelSpeed }
   time: { released: number }
   cost: Array<ModelCost>
   status: "alpha" | "beta" | "deprecated" | "active"
@@ -2917,8 +2914,8 @@ export type ConfigEntry =
           media_blob?: boolean
           artifacts?: boolean
           console_watches?: boolean
-          model_speeds?: boolean
           full_codemode?: boolean
+          codemode_repl?: boolean
           codemode_agents?: boolean
           machines?: boolean
           home_memory?: boolean
@@ -2929,6 +2926,7 @@ export type ConfigEntry =
           sqlite_fts?: boolean
           google_ai_plan?: boolean
           browser_stream_tunnel?: boolean
+          rich_media?: boolean
           video_generate?:
             | boolean
             | { model?: ConfigModelShort | { providerID: string; model: string; variant?: string } }
@@ -2939,6 +2937,7 @@ export type ConfigEntry =
           subagent_depth?: number
           shell_background_after?: number
           location_idle_timeout?: string | false
+          machine_relays?: Array<string> | false
           policies?: Array<{
             action:
               | "provider.use"

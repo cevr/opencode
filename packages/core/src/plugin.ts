@@ -77,7 +77,7 @@ const layer = Layer.effect(
       const code = yield* Effect.promise(() => readFile(fileURLToPath(gui.file), "utf8"))
       return { code, revision: gui.revision, options: gui.options } satisfies Plugin.GuiBundle
     })
-    const hostContext = yield* Effect.context<Effect.Services<ReturnType<typeof PluginHost.make>>>()
+    const makeHost = yield* PluginHost.makeFactory({ list })
     // The host's platform services, whichever implementation the graph provides (an embedder's replacement included):
     // the only host services a plugin's effect sees besides its scope. The rest of the host's context stays private.
     const platform = Context.pick(
@@ -102,7 +102,7 @@ const layer = Layer.effect(
           release: holdUnsafe(),
         })
       })
-      const host = yield* PluginHost.make({ list }, plugin.id).pipe(Effect.provideContext(hostContext))
+      const host = makeHost(plugin.id)
       const exit = yield* Effect.suspend(() => plugin.effect(host)).pipe(
         grouped,
         inherit,

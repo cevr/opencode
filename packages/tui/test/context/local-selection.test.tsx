@@ -251,24 +251,6 @@ test("a same-model agent switch keeps the session's pick explicit through its ac
   expect(setup.local.model.selection()).toEqual({ providerID: "provider", modelID: "first", variant: undefined })
 })
 
-test("a speed choice is a pick while an automatic choice stays the client's default", async () => {
-  const fast = {
-    ...model("first-fast"),
-    experimental: { speed: { base: "first", id: "fast", faster: true } },
-  }
-  await using setup = await renderLocal({
-    models: [model("first"), fast],
-    sessions: [{ ...session("ses_first", { providerID: "provider", id: "first" }), modelOrigin: "default" }],
-  })
-  // A new session's automatic choice is a default.
-  expect(setup.local.model.selection()?.origin).toBe("default")
-  await setup.data.session.sync("ses_first")
-  setup.route.navigate({ type: "session", sessionID: "ses_first" })
-  expect(setup.local.model.selection()?.origin).toBe("default")
-  setup.local.model.speed.set("fast")
-  expect(setup.local.model.selection()).toEqual({ providerID: "provider", modelID: "first-fast", variant: undefined })
-})
-
 async function publishModel(setup: Awaited<ReturnType<typeof renderLocal>>, modelID: string, origin?: "default") {
   setup.events.emit({
     id: `evt_${crypto.randomUUID()}_${modelID}`,

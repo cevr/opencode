@@ -62,6 +62,10 @@ export const OUTPUT_SEGMENT_BYTES = ShellCapture.OUTPUT_SEGMENT_BYTES
 export const KILL_GRACE = Duration.seconds(3)
 const SPAN_COMMAND_LIMIT = 200
 const STOP_GRACE = KILL_GRACE
+
+export const StopGrace = Context.Reference<Duration.Input>("@opencode/Shell/StopGrace", {
+  defaultValue: () => STOP_GRACE,
+})
 // Bounds the reads a result needs when the daemon did not report the line count, so stopping a call stays quick.
 const COUNT_NEWLINES_LIMIT = 16 * 1024 * 1024
 
@@ -319,6 +323,7 @@ const makeRunPool = <E, Extra = {}>(options: {
   readonly fork: (effect: Effect.Effect<void>) => Effect.Effect<Fiber.Fiber<void>>
   readonly persistent: boolean
   readonly lost: string
+  readonly stopGrace?: Duration.Input
   readonly start: (input: RunCreateInput & Extra & { readonly metadata: Stored }) => Effect.Effect<CommandProcess, E>
 }) => {
   const runs = new Map<Shell.ID, Run>()
@@ -432,7 +437,10 @@ const makeRunPool = <E, Extra = {}>(options: {
       yield* run.process.signal("SIGTERM").pipe(Effect.ignore)
       run.stopping = yield* options.fork(
         Effect.gen(function* () {
-          const ended = yield* Deferred.await(run.done).pipe(Effect.timeoutOption(STOP_GRACE), Effect.exit)
+          const ended = yield* Deferred.await(run.done).pipe(
+            Effect.timeoutOption(options.stopGrace ?? STOP_GRACE),
+            Effect.exit,
+          )
           if (Exit.isSuccess(ended) && Option.isNone(ended.value))
             yield* run.process.signal("SIGKILL").pipe(Effect.ignore)
           if (run.process.sweep) yield* run.process.sweep()
@@ -765,12 +773,14 @@ const layer = () =>
         runFork(ShellCapture.sweepRemoteOutputDir(target, dir, keep, RETENTION))
       }
 
+      const stopGrace = yield* StopGrace
       const spawned = makeRunPool<AppProcess.AppProcessError, { readonly target: Environment.Interface }>({
         location,
         bus,
         fork: (effect) => Effect.sync(() => runFork(effect)),
         persistent: false,
         lost: "Command was killed",
+        stopGrace,
         start: (input) => spawnProcess(runFork, input, scheduleRemoteSweep),
       })
       yield* Effect.addFinalizer(() => spawned.teardown)

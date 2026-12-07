@@ -23,6 +23,7 @@ import { Environments } from "../../environments.js"
 import { SessionCwd } from "../cwd.js"
 import { InstructionState } from "../instruction-state.js"
 import { SessionCompaction } from "../compaction.js"
+import { CodeModeRepl } from "../../codemode/repl.js"
 import { SessionContext } from "../context.js"
 import { SessionEvent } from "../event.js"
 import { SessionInbox } from "../inbox.js"
@@ -339,6 +340,22 @@ const layer = Layer.effect(
       // A blocked initial instruction baseline must leave admitted input pending.
       yield* InstructionState.prepare(db, bus, selected.instructions, sessionID)
       return selected
+    })
+
+    const loadContext = Effect.fn("SessionRunner.loadContext")(function* (selected: SessionContext.Selection) {
+      const loaded = yield* context.load(selected)
+      if (selected.replModeKey !== undefined && CodeModeRepl.needsEmptyNotice(loaded.messages)) {
+        if (yield* CodeModeRepl.isEmpty(db, selected.session.id, selected.replModeKey)) {
+          yield* bus.publish(SessionEvent.Synthetic, {
+            sessionID: selected.session.id,
+            text: CodeModeRepl.EMPTY_NOTICE,
+            description: "Code Mode REPL reset",
+            metadata: { notice: CodeModeRepl.NOTICE_KIND },
+          })
+          return yield* context.load(selected)
+        }
+      }
+      return loaded
     })
 
     /** Owns logical Step policy; each attempt owns its streaming, tools, and durable settlement. */
@@ -704,13 +721,12 @@ const layer = Layer.effect(
         // Reuse boundary preparation once; retries refresh context without delivering more input.
         const selection = initial ?? (yield* prepareContext(sessionID, route))
         initial = undefined
-        const routed = yield* context
-          .load(selection)
-          .pipe(
-            Effect.catchTag("SessionRunnerModel.RouteDeferred", (held) =>
-              Effect.succeed({ _tag: "Held" as const, held }),
-            ),
-          )
+        // A Step's first load may reset the Code Mode REPL; a retry refreshes context without that notice.
+        const routed = yield* (retryAttempt === undefined ? loadContext : context.load)(selection).pipe(
+          Effect.catchTag("SessionRunnerModel.RouteDeferred", (held) =>
+            Effect.succeed({ _tag: "Held" as const, held }),
+          ),
+        )
         if ("_tag" in routed) {
           // Nothing was attempted: the Step's send history (`previous`) carries over unchanged.
           reroute()

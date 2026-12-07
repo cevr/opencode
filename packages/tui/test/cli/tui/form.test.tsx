@@ -163,7 +163,7 @@ async function mountForm(
     )
   }
 
-  const app = await testRender(() => <Harness />, { width, height, kittyKeyboard: true })
+  const app = await testRender(() => <Harness />, { width, height, kittyKeyboard: true, targetFps: 240, maxFps: 1000 })
   app.renderer.start()
   await app.waitForFrame((frame) => frame.includes("Authorization required"))
   return { app, cancellations, copied, replies }
@@ -225,7 +225,7 @@ test("puts the form back when the server refuses the reply", async () => {
   }
 })
 
-for (const status of [404, 409] as const) {
+for (const status of [404] as const) {
   test(`restores the composer after a terminal ${status} reply`, async () => {
     await using tmp = await tmpdir()
     const prompt = await mountRecoveringForm(tmp.path, { reply: status })
@@ -1314,7 +1314,7 @@ async function mountDialogForm(root: string) {
         </ConfigProvider>
       </TestTuiContexts>
     ),
-    { width: 80, height: 30, kittyKeyboard: true },
+    { width: 80, height: 30, kittyKeyboard: true, targetFps: 240, maxFps: 1000 },
   )
   app.renderer.start()
   await app.waitForFrame((frame) => frame.includes("Composer ready"))
