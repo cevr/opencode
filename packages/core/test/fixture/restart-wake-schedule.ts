@@ -42,6 +42,7 @@ import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
+import { CodeModeRepl } from "@opencode/core/codemode/repl"
 import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionRunner } from "@opencode/core/session/runner/index"
@@ -484,6 +485,7 @@ function build(
           ),
         ),
         Layer.provide(Layer.succeed(SessionInbox.Service, inbox)),
+        Layer.provide(CodeModeRepl.layer),
         Layer.provide(
           AppNodeBuilder.build(Instance.node, [LocationServiceMap.node.replace(locations)]).pipe(Layer.fresh),
         ),
