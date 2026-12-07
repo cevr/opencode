@@ -123,6 +123,7 @@ const nodes = [
   Snapshot.node,
   SessionRunnerLLM.node,
   ServerHandoff.node,
+  CodeModeRepl.node,
   Vcs.node,
   // Start repository watches only after boot-critical filesystem and Git work.
   LocationWatcher.node,
@@ -205,7 +206,7 @@ export function layer(ref: Location.Ref, options: Options = {}): Layer.Layer<Ser
     Layer.tap((context) =>
       Effect.addFinalizer(() =>
         Context.get(context, LocationLifecycle.Service).shutdown.pipe(
-          Effect.ensuring(Effect.sync(() => CodeModeRepl.forgetLocation(ref))),
+          Effect.ensuring(Effect.sync(() => Context.get(context, CodeModeRepl.Service).forgetLocation(ref))),
         ),
       ),
     ),

@@ -39,6 +39,7 @@ import { App } from "./app.js"
 import { Bus } from "./bus.js"
 import { CodeModeCatalog } from "./codemode/catalog.js"
 import { ServerHandoff } from "./codemode/handoff-signal.js"
+import { CodeModeRepl } from "./codemode/repl.js"
 import { CodeModeJob } from "./codemode/job.js"
 import { CodeModeSnapshotFile } from "./codemode/snapshot-file.js"
 import { CodeModeSnapshots } from "./codemode/snapshots.js"
@@ -199,6 +200,7 @@ const layer = Layer.effect(
     const bus = yield* Bus.Service
     const snapshots = yield* CodeModeSnapshots.Service
     const handoff = yield* ServerHandoff.Service
+    const repl = yield* CodeModeRepl.Service
     const database = Option.getOrUndefined(yield* Effect.serviceOption(Database.Service))
 
     type NormalizedItem = Tool.Content | "decode" | "size"
@@ -783,6 +785,7 @@ const layer = Layer.effect(
                   durableRunner(inventory.tools, reachable),
                   handoff,
                   database?.db,
+                  repl,
                 )
                 const entry = cached ?? {
                   inventory,
@@ -961,6 +964,7 @@ const layer = Layer.effect(
           // when full_codemode is off or a policy hides it.
           tools: data.tools,
           durable: durableRunner(data.tools, data.tools),
+          repl,
         })
       }),
     })
@@ -1099,5 +1103,6 @@ export const node = makeLocationNode({
     Bus.node,
     CodeModeSnapshotFile.node,
     ServerHandoff.node,
+    CodeModeRepl.node,
   ],
 })
