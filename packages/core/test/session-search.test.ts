@@ -11,7 +11,9 @@ import { ProjectTable } from "@opencode/core/project/sql"
 import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
+import { SessionHistory } from "@opencode/core/session/history"
 import { SessionMessage } from "@opencode/core/session/message"
+import { toLLMMessages } from "@opencode/core/session/runner/to-llm-message"
 import { Shell } from "@opencode/schema/shell"
 import { SessionSearch } from "@opencode/core/session/search"
 import { SessionSearchIndex } from "@opencode/core/session/search-index"
@@ -558,6 +560,308 @@ describe("SessionSearch", () => {
       const scopedPast = yield* search.search({ query: "walrus", sessionID: ses("p00"), offset: 50 })
       expect(scopedPast.results).toEqual([])
       expect(scopedPast.next).toBeUndefined()
+    }),
+  )
+
+  it.effect("returns uncut tool and message metadata on full reads, including before compaction and across sessions", () =>
+    Effect.gen(function* () {
+      const { db, search, addSession, addMessages, addParts } = yield* setup
+      const body = "M".repeat(12_000)
+      const otherProject = Project.ID.make("prj_other")
+      yield* db
+        .insert(ProjectTable)
+        .values({ id: otherProject, worktree: AbsolutePath.make("/other"), sandboxes: [] })
+        .run()
+        .pipe(Effect.orDie)
+      yield* addSession({ id: "caller", title: "Caller" })
+      yield* addMessages("caller", [user("c0", "caller turn")])
+      yield* db
+        .insert(SessionTable)
+        .values({
+          id: ses("other"),
+          project_id: otherProject,
+          parent_id: null,
+          slug: "other",
+          directory: "/other",
+          title: "Other session",
+          version: "test",
+          time_created: NOW,
+          time_updated: NOW,
+        })
+        .run()
+        .pipe(Effect.orDie)
+      yield* addMessages("other", [
+        user("m1", "start"),
+        assistant("m2", []),
+        SessionMessage.Synthetic.make({
+          id: msg("m3"),
+          type: "synthetic",
+          text: "subagent finished",
+          metadata: { source: "subagent", childID: "ses_child", payload: body },
+          time: { created: DateTime.makeUnsafe(NOW) },
+        }),
+        SessionMessage.CompactionCompleted.make({
+          id: msg("m4"),
+          type: "compaction",
+          status: "completed",
+          reason: "manual",
+          summary: "compacted",
+          time: { created: DateTime.makeUnsafe(NOW) },
+        }),
+        SessionMessage.Synthetic.make({
+          id: msg("m5"),
+          type: "synthetic",
+          text: "dismissed",
+          metadata: { source: "questions", action: "dismiss", id: "q1" },
+          time: { created: DateTime.makeUnsafe(NOW) },
+        }),
+        SessionMessage.Synthetic.make({
+          id: msg("m6"),
+          type: "synthetic",
+          text: "empty synthetic meta",
+          metadata: {},
+          time: { created: DateTime.makeUnsafe(NOW) },
+        }),
+      ])
+      yield* addParts("other", "m2", [
+        SessionMessage.AssistantTool.make({
+          type: "tool",
+          id: "c1",
+          name: "kernel",
+          state: SessionMessage.ToolStateCompleted.make({
+            status: "completed",
+            input: { code: "tools.orchestrate({ action: 'lane' })" },
+            content: [{ type: "text", text: "ok" }],
+            metadata: { operations: [{ tool: "orchestrate", payload: body }] },
+          }),
+          time: { created: DateTime.makeUnsafe(NOW) },
+        }),
+        SessionMessage.AssistantTool.make({
+          type: "tool",
+          id: "c2",
+          name: "read",
+          state: SessionMessage.ToolStateCompleted.make({
+            status: "completed",
+            input: { path: "a.ts" },
+            content: [{ type: "text", text: "empty meta" }],
+            metadata: {},
+          }),
+          time: { created: DateTime.makeUnsafe(NOW) },
+        }),
+        SessionMessage.AssistantTool.make({
+          type: "tool",
+          id: "c3",
+          name: "shell",
+          state: SessionMessage.ToolStateError.make({
+            status: "error",
+            input: { command: "bun test" },
+            error: { type: "unknown", message: "boom" },
+            content: [{ type: "text", text: "stderr" }],
+            metadata: { exitCode: 2, payload: body },
+          }),
+          time: { created: DateTime.makeUnsafe(NOW) },
+        }),
+        SessionMessage.AssistantTool.make({
+          type: "tool",
+          id: "c4",
+          name: "monitor",
+          state: SessionMessage.ToolStateRunning.make({
+            status: "running",
+            input: { target: "job-1" },
+            metadata: { progress: "halfway", payload: body },
+          }),
+          time: { created: DateTime.makeUnsafe(NOW) },
+        }),
+        SessionMessage.AssistantTool.make({
+          type: "tool",
+          id: "c5",
+          name: "write",
+          state: SessionMessage.ToolStateStreaming.make({
+            status: "streaming",
+            input: '{"path":"b.ts"',
+          }),
+          time: { created: DateTime.makeUnsafe(NOW) },
+        }),
+      ])
+
+      const summary = yield* search.read({ sessionID: ses("other"), direction: "after", limit: 10 })
+      expect(summary.messages[1]?.calls?.[0]).toBeTypeOf("string")
+      expect(summary.messages[2]?.metadata).toBeUndefined()
+      expect(summary.messages[4]?.metadata).toBeUndefined()
+
+      const detailed = yield* search.read({ sessionID: ses("other"), direction: "after", limit: 10, full: true })
+      const calls = detailed.messages[1]?.calls ?? []
+      expect(calls[0]).toEqual({
+        name: "kernel",
+        status: "completed",
+        input: JSON.stringify({ code: "tools.orchestrate({ action: 'lane' })" }),
+        output: "ok",
+        metadata: { operations: [{ tool: "orchestrate", payload: body }] },
+      })
+      expect(calls[1]).toEqual({
+        name: "read",
+        status: "completed",
+        input: '{"path":"a.ts"}',
+        output: "empty meta",
+      })
+      expect("metadata" in (calls[1] as object)).toBe(false)
+      expect(calls[2]).toEqual({
+        name: "shell",
+        status: "error",
+        input: '{"command":"bun test"}',
+        error: "boom",
+        output: "stderr",
+        metadata: { exitCode: 2, payload: body },
+      })
+      expect(calls[3]).toEqual({
+        name: "monitor",
+        status: "running",
+        input: '{"target":"job-1"}',
+        metadata: { progress: "halfway", payload: body },
+      })
+      expect(calls[4]).toEqual({
+        name: "write",
+        status: "streaming",
+        input: '{"path":"b.ts"',
+      })
+      expect("metadata" in (calls[4] as object)).toBe(false)
+      expect(detailed.messages[2]?.metadata).toEqual({ source: "subagent", childID: "ses_child", payload: body })
+      expect(detailed.messages[4]?.metadata).toEqual({ source: "questions", action: "dismiss", id: "q1" })
+      expect("metadata" in (detailed.messages[5] as object)).toBe(false)
+
+      const encoded = Schema.encodeSync(SessionSearch.ReadOutput)(detailed)
+      expect(encoded.messages[1]?.calls?.[0]).toEqual(calls[0])
+      expect(encoded.messages[2]?.metadata).toEqual({ source: "subagent", childID: "ses_child", payload: body })
+    }),
+  )
+
+  it.effect("keeps non-full session reads and model-facing history reads byte-identical with or without metadata", () =>
+    Effect.gen(function* () {
+      const { db, search, addSession, addMessages, addParts } = yield* setup
+      const body = "META_PAYLOAD_" + "X".repeat(12_000)
+
+      const seedSession = (id: string, withMetadata: boolean) =>
+        Effect.gen(function* () {
+          yield* addSession({ id, title: "Shared title" })
+          yield* addMessages(id, [
+            user(`${id}_1`, "before compaction"),
+            assistant(`${id}_2`, []),
+            SessionMessage.Synthetic.make({
+              id: msg(`${id}_3`),
+              type: "synthetic",
+              text: "pre-compaction synthetic",
+              ...(withMetadata ? { metadata: { source: "subagent", payload: body } } : {}),
+              time: { created: DateTime.makeUnsafe(NOW) },
+            }),
+            SessionMessage.CompactionCompleted.make({
+              id: msg(`${id}_4`),
+              type: "compaction",
+              status: "completed",
+              reason: "manual",
+              summary: "compacted summary",
+              time: { created: DateTime.makeUnsafe(NOW) },
+            }),
+            assistant(`${id}_5`, []),
+            SessionMessage.Synthetic.make({
+              id: msg(`${id}_6`),
+              type: "synthetic",
+              text: "post-compaction synthetic",
+              ...(withMetadata ? { metadata: { source: "questions", action: "dismiss", payload: body } } : {}),
+              time: { created: DateTime.makeUnsafe(NOW) },
+            }),
+          ])
+          yield* addParts(id, `${id}_2`, [
+            SessionMessage.AssistantTool.make({
+              type: "tool",
+              id: "pre_call_1",
+              name: "kernel",
+              state: SessionMessage.ToolStateCompleted.make({
+                status: "completed",
+                input: { code: "return 1" },
+                content: [{ type: "text", text: "1" }],
+                ...(withMetadata ? { metadata: { operations: [{ tool: "orchestrate", payload: body }] } } : {}),
+              }),
+              time: { created: DateTime.makeUnsafe(NOW) },
+            }),
+          ])
+          yield* addParts(id, `${id}_5`, [
+            SessionMessage.AssistantTool.make({
+              type: "tool",
+              id: "post_call_1",
+              name: "kernel",
+              state: SessionMessage.ToolStateCompleted.make({
+                status: "completed",
+                input: { code: "return 2" },
+                content: [{ type: "text", text: "2" }],
+                ...(withMetadata ? { metadata: { operations: [{ tool: "orchestrate", payload: body }] } } : {}),
+              }),
+              time: { created: DateTime.makeUnsafe(NOW) },
+            }),
+            SessionMessage.AssistantTool.make({
+              type: "tool",
+              id: "post_call_2",
+              name: "shell",
+              state: SessionMessage.ToolStateError.make({
+                status: "error",
+                input: { command: "false" },
+                error: { type: "unknown", message: "failed" },
+                content: [{ type: "text", text: "err" }],
+                ...(withMetadata ? { metadata: { exitCode: 1, payload: body } } : {}),
+              }),
+              time: { created: DateTime.makeUnsafe(NOW) },
+            }),
+          ])
+        })
+
+      yield* seedSession("plain", false)
+      yield* seedSession("meta", true)
+
+      const normalize = (value: unknown) =>
+        JSON.stringify(value).replaceAll("ses_meta", "ses_plain").replaceAll("msg_meta_", "msg_plain_")
+
+      // 1. Non-full session read (default & explicit full: false) is byte-identical with or without metadata.
+      const plainSummary = yield* search.read({ sessionID: ses("plain"), direction: "after", limit: 20 })
+      const metaSummary = yield* search.read({ sessionID: ses("meta"), direction: "after", limit: 20 })
+      const metaSummaryFalse = yield* search.read({
+        sessionID: ses("meta"),
+        direction: "after",
+        limit: 20,
+        full: false,
+      })
+      const rawMetaSummary = JSON.stringify(metaSummary)
+      expect(rawMetaSummary).not.toContain("META_PAYLOAD_")
+      expect(JSON.stringify(metaSummaryFalse)).toBe(rawMetaSummary)
+      expect(normalize(metaSummary)).toBe(JSON.stringify(plainSummary))
+
+      // 2. Model-facing history read + LLM lowering is byte-identical with or without metadata,
+      //    and remains bounded by the latest compaction.
+      const plainHistory = yield* SessionHistory.load(db, ses("plain"), "latest")
+      const metaHistory = yield* SessionHistory.load(db, ses("meta"), "latest")
+      expect(metaHistory.map((m) => m.id)).toEqual([msg("meta_4"), msg("meta_5"), msg("meta_6")])
+      const plainLLM = toLLMMessages(plainHistory, model, "provider")
+      const metaLLM = toLLMMessages(metaHistory, model, "provider")
+      const rawMetaLLM = JSON.stringify(metaLLM)
+      expect(rawMetaLLM).not.toContain("META_PAYLOAD_")
+      expect(rawMetaLLM).not.toContain("operations")
+      expect(rawMetaLLM).not.toContain("dismiss")
+      expect(normalize(metaLLM)).toBe(JSON.stringify(plainLLM))
+
+      // 3. Meanwhile, full: true on ses_meta reads both pre- and post-compaction metadata intact.
+      const metaFull = yield* search.read({ sessionID: ses("meta"), direction: "after", limit: 20, full: true })
+      expect(metaFull.messages[1]?.calls?.[0]).toMatchObject({
+        name: "kernel",
+        metadata: { operations: [{ tool: "orchestrate", payload: body }] },
+      })
+      expect(metaFull.messages[2]?.metadata).toEqual({ source: "subagent", payload: body })
+      expect(metaFull.messages[4]?.calls?.[0]).toMatchObject({
+        name: "kernel",
+        metadata: { operations: [{ tool: "orchestrate", payload: body }] },
+      })
+      expect(metaFull.messages[4]?.calls?.[1]).toMatchObject({
+        name: "shell",
+        metadata: { exitCode: 1, payload: body },
+      })
+      expect(metaFull.messages[5]?.metadata).toEqual({ source: "questions", action: "dismiss", payload: body })
     }),
   )
 })

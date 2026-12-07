@@ -119,6 +119,7 @@ export const CallDetail = Schema.Struct({
   error: Schema.String.pipe(optional),
   input: Schema.String.pipe(optional),
   output: Schema.String.pipe(optional),
+  metadata: Schema.Record(Schema.String, Schema.Json).pipe(optional),
 })
 export type CallDetail = typeof CallDetail.Type
 
@@ -128,6 +129,7 @@ export const ReadMessage = Schema.Struct({
   time: Schema.String,
   text: Schema.String.pipe(optional),
   calls: Schema.Array(Schema.Union([Schema.String, CallDetail])).pipe(optional),
+  metadata: Schema.Record(Schema.String, Schema.Unknown).pipe(optional),
 })
 export type ReadMessage = typeof ReadMessage.Type
 
@@ -510,11 +512,13 @@ function formatMessage(
     time: string
     text?: string
     calls?: Array<string | CallDetail>
+    metadata?: ReadMessage["metadata"]
   } = {
     messageID: row.id,
     type: row.type,
     time: formatTime(row.time_created),
   }
+  if (full && message.metadata && Object.keys(message.metadata).length > 0) base.metadata = message.metadata
 
   if (message.type === "user" || message.type === "synthetic" || message.type === "system" || message.type === "skill") {
     const text = nonEmpty(message.text)
@@ -567,6 +571,7 @@ function formatCall(part: SessionMessage.AssistantTool, full: boolean): string |
     input?: string
     output?: string
     error?: string
+    metadata?: CallDetail["metadata"]
   } = { name: part.name, status: part.state.status }
   const input = nonEmpty(inputText)
   if (input !== undefined) detail.input = input
@@ -581,6 +586,9 @@ function formatCall(part: SessionMessage.AssistantTool, full: boolean): string |
       const output = nonEmpty(toolContentText(part.state.content))
       if (output !== undefined) detail.output = output
     }
+  }
+  if (part.state.status !== "streaming" && part.state.metadata && Object.keys(part.state.metadata).length > 0) {
+    detail.metadata = part.state.metadata
   }
   return detail
 }
