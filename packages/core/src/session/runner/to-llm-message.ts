@@ -231,6 +231,10 @@ const assistant = (message: SessionMessage.Assistant, model: Model.Ref, metadata
     // Call-side metadata is model-scoped proof of generation (Gemini thought
     // signatures, OpenAI encrypted reasoning): only the producing model may
     // replay it.
+    // A hosted call is its provider's own: another provider never made it and cannot replay it (OpenAI Chat and
+    // Anthropic refuse the result; Responses would send a call the model did not make). An external agent's turn
+    // (agy) records its calls this way, so a session switched from it keeps their text and drops the calls.
+    if (item.executed === true && !sameProvider) return []
     const call = toolCall(item, sameModel ? nativeMetadata(metadataKey, item.native) : undefined)
     if (item.executed !== true) return [call]
     // Hosted tools (e.g. google_search) run inside the provider, so their

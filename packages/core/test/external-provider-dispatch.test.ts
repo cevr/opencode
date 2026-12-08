@@ -1,6 +1,6 @@
 import { describe, expect } from "bun:test"
 import { AI, LanguageModel } from "@opencode/ai/effect"
-import { OpenAIChat } from "@opencode/ai/internal/protocols"
+import { AnthropicMessages, OpenAIChat, OpenAIResponses } from "@opencode/ai/internal/protocols"
 import { TestLLM } from "@opencode/ai/testing"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
@@ -38,7 +38,7 @@ import type { ExternalAgent, ExternalAgentTurn } from "@opencode/plugin/effect/a
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
-import { Context, Effect, Layer, Schedule, Schema } from "effect"
+import { Context, Effect, Exit, Layer, Schedule, Schema } from "effect"
 import { tempGlobalLayer } from "./fixture/global"
 import { offlineModels } from "./fixture/models"
 import { tmpdirScoped } from "./fixture/tmpdir"
@@ -55,6 +55,13 @@ const e2e = testEffect(Layer.empty)
 
 const EXTERNAL = Provider.ID.make("antigravity")
 const ORDINARY = Provider.ID.make("test")
+/** The host's request builders a model of the ordinary provider speaks, by model id; any other id speaks OpenAI Chat. */
+const PROTOCOLS = {
+  chat: OpenAIChat.api.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }),
+  messages: AnthropicMessages.api.with({ baseURL: "https://api.anthropic.com/v1", metadataKey: "anthropic" }),
+  responses: OpenAIResponses.api.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }),
+} as const
+type Protocol = keyof typeof PROTOCOLS
 
 const pluginSupervisor = makeLocationNode({
   name: "test/external-provider-dispatch-plugins",
@@ -122,7 +129,7 @@ const models = (resolved: Array<string>) =>
             LanguageModel.make({
               id: ref.id,
               provider: ref.providerID,
-              api: OpenAIChat.api.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }),
+              api: Object.hasOwn(PROTOCOLS, ref.id) ? PROTOCOLS[ref.id as Protocol] : PROTOCOLS.chat,
             }),
             {
               capabilities: { tools: true, input: ["text"], output: ["text"] },
@@ -185,6 +192,7 @@ const harness = Effect.fnUntraced(function* () {
         models: [
           Model.Info.default(ORDINARY, Model.ID.make("parent")),
           Model.Info.default(ORDINARY, Model.ID.make("worker")),
+          ...Object.keys(PROTOCOLS).map((id) => Model.Info.default(ORDINARY, Model.ID.make(id))),
         ],
       })
       editor.add({
@@ -393,5 +401,176 @@ describe("dispatch by model: a provider's models run by the external agent that 
         expect([first.provider, second.provider, none.provider]).toEqual(["antigravity", undefined, undefined])
       }),
     30_000,
+  )
+})
+
+/** One agy-run turn: reasoning or not, its tool calls in order (each completed or failed), then the text the user saw. */
+type AgyTurn = {
+  readonly reasoning: boolean
+  readonly tools: ReadonlyArray<"completed" | "failed">
+  readonly text: string
+}
+type Turn = { readonly by: "host"; readonly text: string } | ({ readonly by: "agy" } & AgyTurn)
+
+/** A small seeded generator, so each history is the same on every run and its seed names it. */
+const generator = (seed: number) => {
+  let state = seed >>> 0
+  return (below: number) => {
+    state = (state + 0x6d2b79f5) >>> 0
+    let t = state
+    t = Math.imul(t ^ (t >>> 15), t | 1)
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+    return (((t ^ (t >>> 14)) >>> 0) % below) as number
+  }
+}
+
+/** Histories mixing host-run and agy-run turns in any order: fixed ones for the edges, then seeded ones. */
+const histories = (): ReadonlyArray<{ readonly name: string; readonly turns: ReadonlyArray<Turn> }> => {
+  const fixed: ReadonlyArray<ReadonlyArray<Turn>> = [
+    [{ by: "agy", reasoning: true, tools: ["completed"], text: "agy said one" }],
+    [{ by: "agy", reasoning: false, tools: [], text: "agy said plain" }],
+    [
+      { by: "host", text: "host first" },
+      { by: "agy", reasoning: true, tools: ["completed", "failed"], text: "agy said two" },
+    ],
+  ]
+  const seeded = [7, 11, 23].map((seed) => {
+    const next = generator(seed)
+    const turns = Array.from({ length: 1 + next(4) }, (_, index): Turn => {
+      if (next(2) === 0) return { by: "host", text: `host ${seed}-${index}` }
+      return {
+        by: "agy",
+        reasoning: next(2) === 0,
+        tools: Array.from({ length: next(3) }, () => (next(2) === 0 ? "completed" : "failed")),
+        text: `agy said ${seed}-${index}`,
+      }
+    })
+    // Each seeded history holds at least one agy turn.
+    return turns.some((turn) => turn.by === "agy")
+      ? turns
+      : [...turns, { by: "agy" as const, reasoning: true, tools: ["failed" as const], text: `agy said ${seed}-last` }]
+  })
+  return [...fixed, ...seeded].map((turns, index) => ({
+    name: `history ${index}: ${turns.map((turn) => (turn.by === "host" ? "host" : `agy(${turn.reasoning ? "r," : ""}${turn.tools.join(",") || "no tools"})`)).join(" > ")}`,
+    turns,
+  }))
+}
+
+/** A request message's parts: a plain string is one text part. */
+const partsOf = (message: {
+  readonly content: unknown
+}): ReadonlyArray<{ readonly type: string; readonly text?: string; readonly id?: string }> =>
+  typeof message.content === "string"
+    ? [{ type: "text", text: message.content }]
+    : (message.content as ReadonlyArray<{ readonly type: string; readonly text?: string; readonly id?: string }>)
+
+describe("a session that had agy-run turns switches back to a host model", () => {
+  e2e.live(
+    "on each protocol the next host turn's request builds, carries what agy said, and replays no call the host model did not make",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* harness()
+        const plans = new Map<string, Array<AgyTurn>>()
+        const prompts: Array<{ readonly sessionID: string; readonly prompt: string }> = []
+        let calls = 0
+        yield* h.register({
+          run: (turn) =>
+            Effect.gen(function* () {
+              prompts.push({ sessionID: turn.sessionID, prompt: turn.prompt })
+              const plan = plans.get(turn.sessionID)!.shift()!
+              if (plan.reasoning) yield* turn.reasoning!("agy thinks it over")
+              for (const outcome of plan.tools) {
+                const call = yield* turn.tool!({
+                  callID: `agy-call-${++calls}`,
+                  tool: "run_command",
+                  input: { command: "ls" },
+                  title: "ls",
+                })
+                yield* outcome === "completed" ? call.complete({ output: "README.md" }) : call.fail("exit status 1")
+              }
+              yield* turn.text(plan.text)
+            }),
+        })
+        yield* h.llm.serve((request) => TestLLM.text(`host answer on ${request.model.id}`, `host-${request.model.id}`))
+        const agy = Model.Ref.make({ providerID: EXTERNAL, id: Model.ID.make("gemini-4-carbon") })
+        const verdicts: Array<unknown> = []
+        for (const protocol of Object.keys(PROTOCOLS) as ReadonlyArray<Protocol>) {
+          const host = Model.Ref.make({ providerID: ORDINARY, id: Model.ID.make(protocol) })
+          for (const history of histories()) {
+            const session = yield* h.sessions.create({ location: h.location, model: host })
+            plans.set(
+              session.id,
+              history.turns.flatMap((turn) => (turn.by === "agy" ? [turn] : [])),
+            )
+            let on: "host" | "agy" = "host"
+            for (const [index, turn] of history.turns.entries()) {
+              if (turn.by !== on)
+                yield* h.sessions.switchModel({ sessionID: session.id, model: turn.by === "agy" ? agy : host })
+              on = turn.by
+              const text = `prompt ${index} for ${turn.by}`
+              yield* h.sessions.prompt({ sessionID: session.id, text })
+              yield* h.sessions.wait(session.id)
+              // The reverse switch: agy is handed the text the user sent for its turn.
+              if (turn.by === "agy") expect(prompts.at(-1)).toEqual({ sessionID: session.id, prompt: text })
+            }
+            if (on !== "host") yield* h.sessions.switchModel({ sessionID: session.id, model: host })
+            const next = `next for host after ${history.name}`
+            yield* h.sessions.prompt({ sessionID: session.id, text: next })
+            yield* h.sessions.wait(session.id)
+            const request = (yield* h.llm.requests()).findLast((sent) =>
+              partsOf(sent.messages.at(-1) ?? { content: [] }).some((part) => part.text === next),
+            )
+            const parts = (request?.messages ?? []).flatMap((message) =>
+              partsOf(message).map((part) => ({ role: message.role, ...part })),
+            )
+            const built = request === undefined ? undefined : yield* TestLLM.compileRequest(request).pipe(Effect.exit)
+            const shown = yield* replies(h, session.id)
+            // The transcript keeps every agy tool row, completed or failed.
+            const rows = (yield* h.sessions.context(session.id)).flatMap((message) =>
+              message.type === "assistant"
+                ? message.content.flatMap((part) => (part.type === "tool" ? [part.state.status] : []))
+                : [],
+            )
+            const ran = history.turns.flatMap((turn) =>
+              turn.by === "agy" ? turn.tools.map((outcome) => (outcome === "completed" ? "completed" : "error")) : [],
+            )
+            verdicts.push({
+              rows: rows.join(",") === ran.join(","),
+              protocol,
+              history: history.name,
+              sent: request !== undefined,
+              built:
+                built === undefined
+                  ? "not sent"
+                  : Exit.isSuccess(built)
+                    ? "built"
+                    : String(Exit.isFailure(built) ? built.cause : ""),
+              // What the user saw of each agy turn reaches the host model.
+              saw: history.turns
+                .flatMap((turn) => (turn.by === "agy" ? [turn.text] : []))
+                .every((said) => parts.some((part) => part.type === "text" && part.text?.includes(said))),
+              // The host model made no tool call in these histories: none is replayed, and no result either.
+              calls: parts
+                .filter((part) => part.type === "tool-call" || part.type === "tool-result" || part.role === "tool")
+                .map((part) => part.type),
+              errors: shown.filter((said) => said.startsWith("error:")),
+              answered: shown.at(-1),
+            })
+          }
+        }
+        expect(verdicts).toEqual(
+          verdicts.map((verdict) => ({
+            ...(verdict as object),
+            rows: true,
+            sent: true,
+            built: "built",
+            saw: true,
+            calls: [],
+            errors: [],
+            answered: `host answer on ${(verdict as { protocol: string }).protocol}`,
+          })),
+        )
+      }),
+    120_000,
   )
 })
