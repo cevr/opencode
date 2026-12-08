@@ -2,7 +2,7 @@ export * as SubagentReport from "./subagent-report.js"
 
 import { Automation } from "@opencode/schema/automation"
 import { CodeModeAgents } from "../../codemode/agents.js"
-import { Deferred, Effect, Result } from "effect"
+import { Clock, Deferred, Effect, Result } from "effect"
 import type { Bus } from "../../bus.js"
 import type { Database } from "../../database/database.js"
 import type { Job } from "../../job.js"
@@ -213,6 +213,62 @@ export const make = (deps: Deps) => {
       yield* deps.wake(parentID)
   })
 
+  /**
+   * Fork (report withheld): tells the parent once, without a report and without waking it, that its child ended its
+   * turn with its own background work still running: who, since when, and on what, so it can end that work or the child.
+   */
+  const tellWaiting = Effect.fnUntraced(function* (
+    sessionID: SessionSchema.ID,
+    child: SessionSchema.Info | undefined,
+    period: Period | undefined,
+    outstanding: ReadonlyArray<SessionBackground.OutstandingItem>,
+  ) {
+    if (!child?.parentID || Automation.isRunSession(sessionID)) return
+    if (CodeModeAgents.sessionMarker(sessionID, child.metadata) !== undefined) return
+    if (yield* deps.stopped(sessionID)) return
+    // Only a period that ended with an answer of its own has a turn end to tell: a notice-only one would say nothing.
+    const answer = yield* deps.store.lastAssistantAfter({ sessionID, afterSeq: period?.startedSeq }).pipe(Effect.result)
+    if (Result.isFailure(answer) || answer.success === undefined) return
+    const id = SessionMessage.ID.create()
+    const now = yield* Clock.currentTimeMillis
+    yield* deps.inbox
+      .admit({
+        id,
+        sessionID: child.parentID,
+        item: {
+          type: "synthetic",
+          payload: SessionInbox.SyntheticPayload.make({
+            text: SubagentCompletion.waiting(sessionID, child.title ?? "Subagent", now, outstanding),
+            description: child.title ?? "Subagent",
+            metadata: {
+              source: "subagent-waiting",
+              childID: sessionID,
+              agent: child.agent ?? "subagent",
+              state: "waiting",
+            },
+          }),
+          delivery: "steer",
+        },
+        commit: deps.db
+          ? SessionAdmission.commit({
+              db: deps.db,
+              store: deps.store,
+              sessionID: child.parentID,
+              inputID: id,
+              rule: SessionAdmission.rule("subagent"),
+            })
+          : undefined,
+      })
+      .pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Failed to tell a parent its child ends its turn waiting", {
+            childSessionID: sessionID,
+            cause,
+          }),
+        ),
+      )
+  })
+
   const prepare = Effect.fnUntraced(function* (
     sessionID: SessionSchema.ID,
     outcome: Exclude<Outcome, { readonly type: "interrupted"; readonly reason: "shutdown" }>,
@@ -229,7 +285,14 @@ export const make = (deps: Deps) => {
     if (outcome.type === "succeeded" && running.length > 0) {
       if ((yield* deps.jobs.currentGeneration(sessionID))?.running && !waiting.has(sessionID))
         waiting.set(sessionID, yield* Deferred.make<void>())
-      return { commit: () => deps.store.release(sessionID), deliver: Effect.void }
+      return {
+        commit: () => deps.store.release(sessionID),
+        // Fork (report withheld): the parent hears once that the child waits, so a command nothing ends cannot leave it
+        // silent for as long as that command lives. Not a report, and no wake: the notice waits for the parent's next
+        // turn (a working child stays quiet to its parent), and the report still comes from the period that ends after
+        // the work does.
+        deliver: tellWaiting(sessionID, initial, period, running),
+      }
     }
     const jobState = yield* deps.jobs.prepareSubagentReport(sessionID, period?.boundGeneration)
     // Claimed (or not the Job's to report): the open Job may settle now.

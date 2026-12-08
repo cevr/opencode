@@ -63,6 +63,25 @@ export function line(item: RunningBackgroundItem, owner: SessionSchema.ID) {
   return `- subagent (${item.agent}, sessionID: ${item.childSessionID}): ${clean(item.description)}`
 }
 
+/**
+ * What a parent is told once when its child ends its turn with its own background work still running: the report is
+ * withheld until that work ends (subagent-report.ts `prepare`), and a command that never ends would leave the parent
+ * hearing nothing, so it learns who waits, since when, and on what, and can end it. Not a report: the child's answer
+ * follows in the report that work's end releases.
+ */
+export function waiting(
+  childSessionID: SessionSchema.ID,
+  description: string,
+  endedAt: number,
+  background: ReadonlyArray<RunningBackgroundItem>,
+) {
+  return [
+    `Subagent ${childSessionID} ("${description}") ended its turn at ${new Date(endedAt).toISOString()} and is still waiting on its own background work:`,
+    ...background.map((item) => line(item, childSessionID)),
+    'Its report follows when that work ends. To end it now, stop the work (shell { action: "kill", id: "…" }) or the child (interrupt { sessionID: "…" }).',
+  ].join("\n")
+}
+
 export const deliver = Effect.fnUntraced(function* <E>(
   sessions: SyntheticSession<E>,
   jobs: Pick<Job.Interface, "completeBackground">,

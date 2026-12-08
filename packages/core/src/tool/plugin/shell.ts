@@ -411,7 +411,9 @@ const notify = Effect.fnUntraced(function* (
     ? [
         header(final.handle, final.notes),
         final.handle.output || "(no new output)",
-        ...(final.handle.timedOut ? [`It ran past its timeout of ${input.timeout} ms and was killed.`] : []),
+        ...(final.handle.timedOut && input.timeout > 0
+          ? [`It ran past its timeout of ${input.timeout} ms and was killed.`]
+          : []),
       ].join("\n")
     : info.status === "error"
       ? (info.error ?? "Command failed")
@@ -687,6 +689,56 @@ export const Plugin = {
         }),
       )
 
+    // The end of a background command whose notice gave way to the agent's own call answering it, when that answer is
+    // not coming after all (the call was interrupted, or the turn let go of it): told once now, as the notice would
+    // have told it. Without this the end would be told to no one, and a child whose turn ended waiting on it would
+    // never be woken out of the report subagent-report.ts withholds for it.
+    const tellEnd = Effect.fnUntraced(function* (sessionID: SessionSchema.ID, info: ShellSchema.Info) {
+      const ended = yield* finished(shell, info)
+      const seen = yield* look(info.id, { cap: yield* outputLimits() }).pipe(
+        Effect.catchTag("Shell.NotFoundError", () => Effect.succeed({ handle: settledHandle(ended), notes: [], info })),
+      )
+      const handle = seen.handle
+      const body = [
+        header(handle, ended.killed ? [ended.killed, ...seen.notes] : seen.notes),
+        handle.output || "(no new output)",
+      ].join("\n")
+      yield* sessions
+        .synthetic({
+          sessionID,
+          source: "shell",
+          description: info.command,
+          // A worker's notice waits for its next turn, as its command's own end notice does.
+          ...(CodeModeAgents.isOpenWorker(sessionID) ? { resume: false } : {}),
+          ...ShellResult.notification({
+            jobID: info.id,
+            shellID: info.id,
+            command: info.command,
+            state: ended.info.status === "killed" ? "cancelled" : "completed",
+            text: body,
+            output: {
+              output: handle.output,
+              truncated: handle.truncated,
+              ...(handle.exitCode !== undefined ? { exit: handle.exitCode } : {}),
+              ...(handle.signal !== undefined ? { signal: handle.signal } : {}),
+              ...(handle.timedOut ? { timeout: true } : {}),
+              ...(ended.killed !== undefined ? { killed: ended.killed } : {}),
+            },
+            handle: handleMetadata(handle),
+          }),
+        })
+        .pipe(Effect.catchTag("Session.NotFoundError", () => Effect.void))
+    })
+
+    // The end a call had taken on itself to answer and cannot: the claim is dropped, so the end's own notice tells it,
+    // or, when that notice already gave way to this call's answer (notify took the claim), the end is told now.
+    const release = Effect.fnUntraced(function* (sessionID: SessionSchema.ID, info: ShellSchema.Info) {
+      if (answered.delete(info.id)) return
+      yield* tellEnd(sessionID, info).pipe(
+        Effect.catchCause((cause) => Effect.logWarning("failed to tell a shell command's end", { id: info.id, cause })),
+      )
+    })
+
     // Stops the command of a call the user asked to stop, and fails the call with the output so far. The command
     // stays observable, output file included.
     const cancelled = Effect.fnUntraced(function* (info: ShellSchema.Info, jobID: string) {
@@ -925,30 +977,43 @@ export const Plugin = {
         cap: { lines: READ_LINES, bytes: READ_LIMIT },
       }
       const notes: string[] = []
-      if (action === "kill") {
-        if (found.status === "running") answered.add(found.id)
-        else notes.push("it had already ended")
-        yield* shell.kill(found.id)
-      } else if (action === "wait" && found.status === "running") {
-        const ms = input.ms ?? DEFAULT_WAIT_MS
-        // Claimed while it waits, so an end it sees sends no notice too.
-        answered.add(found.id)
-        const ended = yield* shell.wait(found.id).pipe(
-          Effect.timeoutOption(Duration.millis(ms)),
-          Effect.catchTag("Shell.NotFoundError", () => Effect.succeed(Option.none())),
-        )
-        if (Option.isNone(ended)) {
-          answered.delete(found.id)
-          notes.push(`still running after waiting ${seconds(ms)}`)
+      // The end this call takes on itself to answer (a wait on, or the kill of, a running command): its claim keeps
+      // that end's notice away, and only an answer that carries the end may keep it.
+      const claimed = found.status === "running" && (action === "wait" || action === "kill")
+      let answeredByCall = false
+      if (claimed) answered.add(found.id)
+      if (action === "kill" && !claimed) notes.push("it had already ended")
+      const answer = Effect.gen(function* () {
+        if (action === "kill") {
+          yield* shell.kill(found.id)
+          answeredByCall = claimed
+        } else if (action === "wait" && claimed) {
+          const ms = input.ms ?? DEFAULT_WAIT_MS
+          const ended = yield* shell.wait(found.id).pipe(
+            Effect.timeoutOption(Duration.millis(ms)),
+            Effect.catchTag("Shell.NotFoundError", () => Effect.succeed(Option.none())),
+          )
+          answeredByCall = Option.isSome(ended)
+          if (Option.isNone(ended)) notes.push(`still running after waiting ${seconds(ms)}`)
         }
-      }
-      const seen = yield* look(found.id, how)
-      const handle = seen.handle
-      const empty = input.offset !== undefined || input.lines !== undefined ? "(no output)" : "(no new output)"
-      return {
-        handle,
-        content: [text(header(handle, [...notes, ...seen.notes, `next ${handle.next}`])), text(handle.output || empty)],
-      }
+        const seen = yield* look(found.id, how)
+        const handle = seen.handle
+        const empty = input.offset !== undefined || input.lines !== undefined ? "(no output)" : "(no new output)"
+        return {
+          handle,
+          content: [
+            text(header(handle, [...notes, ...seen.notes, `next ${handle.next}`])),
+            text(handle.output || empty),
+          ],
+        }
+      })
+      // The call ends without the end in its answer (its wait or kill interrupted, its look failed): hand the claim
+      // back, so the end's own notice tells it, or tell it now when that notice already gave way to this answer.
+      return yield* claimed
+        ? answer.pipe(
+            Effect.ensuring(Effect.suspend(() => (answeredByCall ? Effect.void : release(context.sessionID, found)))),
+          )
+        : answer
     })
 
     const list = Effect.fnUntraced(function* (context: Tool.Context) {

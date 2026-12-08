@@ -289,14 +289,79 @@ describe("SubagentReport settlement", () => {
       yield* execution.wake(child)
       yield* execution.awaitIdle(child)
 
-      // Fork (quiet reports): its own work is still running, so the period reports nothing.
+      // Fork (quiet reports): its own work is still running, so the period reports nothing — only the one notice that
+      // the child ended its turn waiting on it (fork report withheld).
       expect(yield* execution.isActive(active)).toBe(true)
-      expect(yield* SessionInbox.list(database.db, parent)).toEqual([])
+      const told = yield* SessionInbox.list(database.db, parent)
+      expect(told).toHaveLength(1)
+      expect(told[0]).toMatchObject({ payload: { metadata: { source: "subagent-waiting", childID: child } } })
+      expect(text(told[0])).toContain("- shell (sh_1): bun test --watch")
+      expect(text(told[0])).toContain("- image (test/painter): /tmp/chart.png")
 
       if (!shell.notificationID || !image.notificationID) return yield* Effect.die("background marker missing")
       yield* jobs.completeBackground(shell.notificationID)
       yield* jobs.completeBackground(image.notificationID)
       yield* Deferred.succeed(cleanup, undefined)
+    }),
+  )
+
+  it.effect("tells the parent once that a child ended its turn waiting on its own work, without a report", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const jobs = yield* Job.Service
+      const parent = sessionID("ses_waiting_parent")
+      const child = sessionID("ses_waiting_child")
+      yield* seedSessions(database, [parent])
+      yield* seedSessions(database, [child], { parent_id: parent, agent: "explore", title: "Waiting audit" })
+
+      const shellDone = yield* Deferred.make<void>()
+      yield* jobs.start({
+        id: "sh_waiting_shell",
+        type: "shell",
+        recovery: { kind: "shell", sessionID: child, shellID: "sh_waiting", command: "bun test --watch" },
+        background: true,
+        run: Deferred.await(shellDone).pipe(Effect.as("done")),
+      })
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const context = yield* buildExecution(scope, () => Effect.void)
+      const execution = Context.get(context, SessionExecution.Service)
+
+      yield* seedAssistant(database, child, 100, "Started the suite")
+      yield* execution.wake(child)
+      yield* execution.awaitIdle(child)
+
+      // Fork (report withheld): its work still runs, so the report is withheld — and the parent is told once, in the
+      // inbox (no wake, its next turn reads it), not as a report.
+      const told = yield* SessionInbox.list(database.db, parent)
+      expect(told).toHaveLength(1)
+      expect(told[0]).toMatchObject({
+        type: "synthetic",
+        delivery: "steer",
+        payload: { metadata: { source: "subagent-waiting", childID: child, state: "waiting" } },
+      })
+      expect(text(told[0])).toContain(child)
+      expect(text(told[0])).toContain('"Waiting audit"')
+      expect(text(told[0])).toContain("ended its turn")
+      expect(text(told[0])).toContain("- shell (sh_waiting): bun test --watch")
+      expect(text(told[0])).not.toContain("<background-result")
+      // The parent took no turn: the notice waited for it (a working child stays quiet to its parent).
+      const store = yield* SessionStore.Service
+      expect(yield* store.lastAssistantAfter({ sessionID: parent, afterSeq: 0 })).toBeUndefined()
+
+      // The shell ending wakes the child, and its answer then reports: one report, after the one notice.
+      yield* Deferred.succeed(shellDone, undefined)
+      yield* jobs.wait({ id: "sh_waiting_shell" })
+      const marker = (yield* jobs.pendingBackground)[0]
+      if (!marker) return yield* Effect.die("shell marker missing")
+      yield* jobs.completeBackground(marker.notificationID)
+      yield* seedAssistant(database, child, 200, "Suite green")
+      yield* execution.wake(child)
+      yield* execution.awaitIdle(child)
+      const after = yield* SessionInbox.list(database.db, parent)
+      expect(after).toHaveLength(2)
+      expect(text(after[0])).toContain("ended its turn")
+      expect(text(after[1])).toContain("Suite green")
     }),
   )
 
@@ -325,8 +390,11 @@ describe("SubagentReport settlement", () => {
       yield* seedAssistant(database, child, 100, "Started tests")
       yield* execution.wake(child)
       yield* execution.awaitIdle(child)
-      // Fork (quiet reports): the shell still runs, so the first period reports nothing.
-      expect(yield* SessionInbox.list(database.db, parent)).toEqual([])
+      // Fork (quiet reports): the shell still runs, so the first period reports nothing: one notice that the child waits.
+      const first = yield* SessionInbox.list(database.db, parent)
+      expect(first).toHaveLength(1)
+      expect(text(first[0])).toContain("ended its turn")
+      expect(text(first[0])).not.toContain("<background-result")
 
       // The shell finishing wakes the child: that is a new busy period with its own boundary.
       yield* Deferred.succeed(shellDone, undefined)
@@ -339,10 +407,10 @@ describe("SubagentReport settlement", () => {
       yield* execution.awaitIdle(child)
 
       const second = yield* SessionInbox.list(database.db, parent)
-      expect(second).toHaveLength(1)
-      expect(text(second[0])).toContain("Tests green")
-      expect(text(second[0])).not.toContain("Started tests")
-      expect(text(second[0])).not.toContain("Background work still running:")
+      expect(second).toHaveLength(2)
+      expect(text(second[1])).toContain("Tests green")
+      expect(text(second[1])).not.toContain("Started tests")
+      expect(text(second[1])).not.toContain("Background work still running:")
 
       // A human or parent follow-up prompt is another period with its own answer.
       yield* seedUser(database, child, 299, "Follow up")
@@ -356,9 +424,9 @@ describe("SubagentReport settlement", () => {
       yield* execution.wake(child)
       yield* execution.awaitIdle(child)
       const third = yield* SessionInbox.list(database.db, parent)
-      expect(third).toHaveLength(2)
-      expect(text(third[1])).toContain("Follow-up answer")
-      expect(text(third[1])).not.toContain("Tests green")
+      expect(third).toHaveLength(3)
+      expect(text(third[2])).toContain("Follow-up answer")
+      expect(text(third[2])).not.toContain("Tests green")
     }),
   )
 

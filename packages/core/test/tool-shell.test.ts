@@ -3161,6 +3161,50 @@ describe("ShellTool", () => {
       { timeout: 20_000 },
     )
 
+    // Fork (report withheld): the end a background command's notice carries is told once even when the wait that was
+    // to answer it lets go — an interrupted wait leaves a child whose report is withheld with nothing else to wake it.
+    it.live(
+      "tells the end once when the wait that was to answer it is abandoned",
+      () =>
+        Effect.acquireUseRelease(
+          Effect.promise(() => tmpdir()),
+          (tmp) => {
+            reset()
+            return withSession(tmp.path, (registry) =>
+              Effect.gen(function* () {
+                const shell = yield* Shell.Service
+                const notices = yield* collectNotices
+                const release = path.join(tmp.path, "release")
+                const command = `while [ ! -e ${release} ]; do sleep 0.01; done; printf ended`
+                const started = yield* executeTool(
+                  registry,
+                  call({ command, background: true }, "call-abandoned-start"),
+                )
+                const id = shellIDOf(started)
+                // The wait is interrupted while the command still runs: its answer is not the end, and the turn that
+                // made the call is gone.
+                const abandoned = yield* Effect.forkChild(
+                  executeTool(registry, call({ action: "wait", id }, "call-abandoned-wait")),
+                  { startImmediately: true },
+                )
+                yield* Effect.promise(() => Bun.sleep(100))
+                yield* Fiber.interrupt(abandoned)
+                yield* Effect.promise(() => fs.writeFile(release, ""))
+                // The command's end is told once, by its own notice.
+                expect(yield* until(() => Effect.succeed(notices.length > 0), 1_000)).toBe(true)
+                yield* Effect.promise(() => Bun.sleep(200))
+                expect(notices).toHaveLength(1)
+                expect(notices[0]?.text).toContain(`${id} · exited 0`)
+                expect(notices[0]?.text).toContain("ended")
+                yield* shell.remove(id)
+              }),
+            )
+          },
+          (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]().then(() => undefined)),
+        ),
+      { timeout: 20_000 },
+    )
+
     it.live(
       "lists and acts on only the session's own shells",
       () =>
