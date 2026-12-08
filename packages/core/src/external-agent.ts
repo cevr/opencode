@@ -1,7 +1,11 @@
 export * as ExternalAgent from "./external-agent.js"
 
-import type { ExternalAgent as Definition, ExternalAgentAdmission } from "@opencode/plugin/effect/agent"
-import type { Registration } from "@opencode/plugin/effect/registration"
+import type {
+  ExternalAgent as Definition,
+  ExternalAgentAdmission,
+  ExternalAgentRegistration,
+} from "@opencode/plugin/effect/agent"
+import type { Model } from "@opencode/schema/model"
 import { SessionEvent } from "@opencode/schema/session-event"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { Context, Effect, Layer, type Scope, Stream } from "effect"
@@ -11,15 +15,36 @@ import { Bus } from "./bus.js"
 export type { Definition }
 export type Run = Definition["run"]
 
-/** Agent kinds plugins run themselves: each is a subagent in the agent list, and its runner by agent id. */
+/** The external agent a session's step runs on, and the model it was dispatched by, if by its model. */
+export interface Dispatch {
+  readonly id: Agent.ID
+  readonly run: Run
+  /** The step's model, when its provider is the one this agent runs (`Definition.provider`). */
+  readonly selected?: Model.Ref
+}
+
+/**
+ * Agent kinds plugins run themselves: each is a subagent in the agent list, and its runner by agent id, or by the
+ * provider of the step's model when the agent declares one.
+ */
 export interface Interface {
-  readonly register: (definition: Definition) => Effect.Effect<Registration, never, Scope.Scope>
-  /** The runner of an external agent, or undefined for an agent the host runs. */
-  readonly runner: (id: Agent.ID) => Run | undefined
+  readonly register: (definition: Definition) => Effect.Effect<ExternalAgentRegistration, never, Scope.Scope>
+  /**
+   * The external agent that runs a step of a session on `agent` with `model`: the one that runs the model's provider,
+   * else the one `agent` is; undefined for a step the host runs.
+   */
+  readonly dispatch: (agent: Agent.ID | undefined, model: Model.Ref | undefined) => Dispatch | undefined
   /** Notes that `sessionID` runs external agent `id`, so a later stop, removal or archive releases it. */
   readonly ran: (id: Agent.ID, sessionID: string) => void
-  /** The plugin's verdict on starting `sessionID` (`admit`); undefined for an agent the host runs. */
-  readonly admit: (id: Agent.ID, sessionID: string) => Effect.Effect<ExternalAgentAdmission | undefined>
+  /**
+   * The plugin's verdict on starting `sessionID` on `agent` with `model` (`admit`, of the agent `dispatch` picks);
+   * undefined for a session the host runs.
+   */
+  readonly admit: (
+    agent: Agent.ID,
+    sessionID: string,
+    model?: Model.Ref,
+  ) => Effect.Effect<ExternalAgentAdmission | undefined>
   /** Tells the plugin of a session it ran that the session stopped; once until it runs again. */
   readonly release: (sessionID: string) => Effect.Effect<void>
 }
@@ -32,6 +57,22 @@ const layer = Layer.effect(
     const agents = yield* Agent.Service
     const bus = yield* Bus.Service
     const definitions = new Map<Agent.ID, Definition>()
+    // The agent that runs each provider's models, by provider id: the first to claim it.
+    const providers = new Map<string, Definition>()
+    const pick = (agent: Agent.ID | undefined, model: Model.Ref | undefined) => {
+      const byModel = model === undefined ? undefined : providers.get(model.providerID)
+      if (byModel) return { definition: byModel, selected: model }
+      const byName = agent === undefined ? undefined : definitions.get(agent)
+      return byName ? { definition: byName } : undefined
+    }
+    const dispatch = (agent: Agent.ID | undefined, model: Model.Ref | undefined): Dispatch | undefined => {
+      const picked = pick(agent, model)
+      if (!picked) return undefined
+      const id = Agent.ID.make(picked.definition.id)
+      return picked.selected
+        ? { id, run: picked.definition.run, selected: picked.selected }
+        : { id, run: picked.definition.run }
+    }
     // Sessions an external agent ran or admitted, by its definition then, until released.
     const sessions = new Map<string, Definition>()
     const ran = (id: Agent.ID, sessionID: string) => {
@@ -59,20 +100,24 @@ const layer = Layer.effect(
             agent.description = definition.description
           }),
         )
+        const provider = definition.provider
+        const granted = provider !== undefined && !providers.has(provider)
+        if (granted) providers.set(provider, definition)
         const dispose = Effect.suspend(() => {
           if (definitions.get(id) === definition) definitions.delete(id)
+          if (granted && providers.get(provider) === definition) providers.delete(provider)
           return listed.dispose
         })
         yield* Effect.addFinalizer(() => dispose)
-        return { dispose }
+        return granted ? { dispose, provider } : { dispose }
       }),
-      runner: (id) => definitions.get(id)?.run,
+      dispatch,
       ran,
-      admit: (id, sessionID) =>
+      admit: (agent, sessionID, model) =>
         Effect.suspend(() => {
-          const definition = definitions.get(id)
+          const definition = pick(agent, model)?.definition
           if (!definition) return Effect.succeed(undefined)
-          ran(id, sessionID)
+          sessions.set(sessionID, definition)
           return definition.admit ? definition.admit(sessionID) : Effect.succeed({})
         }),
       release,

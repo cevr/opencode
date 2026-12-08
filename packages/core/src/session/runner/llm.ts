@@ -25,6 +25,7 @@ import { InstructionState } from "../instruction-state.js"
 import { SessionCompaction } from "../compaction.js"
 import { CodeModeRepl } from "../../codemode/repl.js"
 import { SessionContext } from "../context.js"
+import { SessionRunnerModel } from "./model.js"
 import { SessionEvent } from "../event.js"
 import { SessionInbox } from "../inbox.js"
 import { SessionBackground } from "../background.js"
@@ -94,6 +95,7 @@ const layer = Layer.effect(
     const cwd = yield* SessionCwd.make
     const pty = yield* PersistentPty.Service
     const externals = yield* ExternalAgent.Service
+    const sessionModels = yield* SessionRunnerModel.Service
     const catalogue = yield* ModelCatalog.Service
     const providerCatalogue = yield* ProviderCatalog.Service
     const handoff = yield* ServerHandoff.Service
@@ -316,7 +318,7 @@ const layer = Layer.effect(
         })
         const next = yield* advanceToStep(begin)
         if (next._tag !== "Ready") return next
-        const external = externals.runner(next.selection.agent.id)
+        const external = yield* externalOf(next.selection.session, next.selection.agent.id)
         const continuing = external
           ? yield* runExternal(next.selection, external, next.state)
           : yield* runStep(next.selection, step, next.state, input.interruption, input.stopReason)
@@ -328,6 +330,14 @@ const layer = Layer.effect(
       }
     })
 
+    // The external agent a session's Step runs on: the one its selected model's provider names (dispatch by model,
+    // whatever the agent), else the one its agent is; undefined for a Step the host runs. Selecting reads no package.
+    const externalOf = (session: SessionSchema.Info, agent: Agent.ID | undefined) =>
+      sessionModels.select(session, catalogue.available).pipe(
+        Effect.map((selected) => externals.dispatch(agent, selected.ref)),
+        Effect.orElseSucceed(() => externals.dispatch(agent, undefined)),
+      )
+
     const prepareContext = Effect.fn("SessionRunner.prepareContext")(function* (
       sessionID: SessionSchema.ID,
       route: SessionRouteStep,
@@ -335,8 +345,8 @@ const layer = Layer.effect(
       // Plugins can reload mid-turn; each step and retry must read the settled agents, models and skills.
       yield* plugins.awaitActivation
       // An external agent's Step never reaches a model, so it is not routed.
-      const agent = (yield* store.get(sessionID))?.agent
-      const external = agent !== undefined && externals.runner(agent) !== undefined
+      const session = yield* store.get(sessionID)
+      const external = session !== undefined && (yield* externalOf(session, session.agent)) !== undefined
       const selected = yield* context.select(sessionID, external ? undefined : { step: route })
       // A blocked initial instruction baseline must leave admitted input pending.
       yield* InstructionState.prepare(db, bus, selected.instructions, sessionID)
@@ -394,13 +404,14 @@ const layer = Layer.effect(
      */
     const runExternal = Effect.fn("SessionRunner.runExternal")(function* (
       selection: SessionContext.Selection,
-      run: ExternalAgent.Run,
+      external: ExternalAgent.Dispatch,
       state: StepState,
     ) {
       const session = selection.session
       const sessionID = session.id
       const agent = selection.agent.id
-      externals.ran(agent, sessionID)
+      const run = external.run
+      externals.ran(external.id, sessionID)
       const prompt = turnInput(yield* store.context(sessionID))
       // The step's model and its display facts. The publisher reads them when the step starts (its first write), so
       // a model the runner names before then is the one the step shows while it runs.
@@ -411,7 +422,11 @@ const layer = Layer.effect(
         /** A runner that names no model prices nothing, as before: its step's model is only a stand-in. */
         named?: boolean
       } = {
-        model: session.model ?? Model.Ref.make({ providerID: Provider.ID.make("external"), id: Model.ID.make(agent) }),
+        // A Step dispatched by its model runs on that model from its first turn.
+        model:
+          external.selected ??
+          session.model ??
+          Model.Ref.make({ providerID: Provider.ID.make("external"), id: Model.ID.make(agent) }),
       }
       let sessionModel = session.model
       const publisher = createStreamEventPublisher(bus, {
@@ -611,6 +626,18 @@ const layer = Layer.effect(
         parentID: session.parentID,
         agent,
         prompt,
+        ...(external.selected
+          ? {
+              selected: {
+                providerID: external.selected.providerID,
+                id: external.selected.id,
+                // A session stores "no variant named" as "default": the runner is told of a variant only when one is named.
+                ...(external.selected.variant === undefined || external.selected.variant === "default"
+                  ? {}
+                  : { variant: external.selected.variant }),
+              },
+            }
+          : {}),
         text: (delta: string) => write("text", delta),
         reasoning: (delta: string) => write("reasoning", delta),
         tool,
@@ -1027,6 +1054,7 @@ export const node = makeLocationNode({
     Environments.node,
     aiClient,
     SessionContext.node,
+    SessionRunnerModel.node,
     SessionModelTransport.node,
     SessionStore.node,
     SessionInbox.node,

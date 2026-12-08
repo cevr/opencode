@@ -43,8 +43,21 @@ export interface ExternalAgentTurn {
    * and cost move. The usage `run` returns is the step's final usage. Optional, as `reasoning` is.
    */
   readonly usage?: (usage: ExternalAgentUsage) => Effect.Effect<void>
+  /**
+   * The model the session's step selected, when it is a model of the provider this agent runs (`ExternalAgent.provider`):
+   * the turn was dispatched by that model, and its variant is the one the caller named (absent when none was). Absent on a turn dispatched by
+   * the agent's own name, and on a host older than dispatch by model.
+   */
+  readonly selected?: ExternalAgentModelRef
   /** Holds the turn until `until` (epoch ms), shown as the step's retry state as a routing hold is; interruptible. */
   readonly hold: (input: { readonly reason: string; readonly until: number }) => Effect.Effect<void>
+}
+
+/** A model as a session selects it: its provider, its id and the variant named, if any. */
+export interface ExternalAgentModelRef {
+  readonly providerID: string
+  readonly id: string
+  readonly variant?: string
 }
 
 /** A tool call an external agent's runner made. */
@@ -118,6 +131,14 @@ export interface ExternalAgent {
   readonly id: string
   /** Shown in the subagent tool's list of available subagents. */
   readonly description: string
+  /**
+   * The provider whose models this agent runs. A step whose model is one of them is handed to `run` from its first
+   * turn, whatever agent its session runs (a subagent start naming the model, a session's picked model, `opencode run
+   * -m`), with `turn.selected` naming it; the host never builds a model for it, and `admit` and `release` gate those
+   * sessions as they gate this agent's own. Inside such a turn only the turn's input applies: the session agent's
+   * prompt, its tools and its permissions do not. One agent runs a provider: a later claim on it is not granted.
+   */
+  readonly provider?: string
   readonly run: (turn: ExternalAgentTurn) => Effect.Effect<ExternalAgentUsage | void, { readonly message: string }>
   /**
    * Asked when the subagent tool starts or continues a child, before it answers its caller: a `held` verdict answers
@@ -128,6 +149,15 @@ export interface ExternalAgent {
   readonly release?: (sessionID: string) => Effect.Effect<void>
 }
 
+/** An external agent's registration, as the host granted it. */
+export interface ExternalAgentRegistration extends Registration {
+  /**
+   * The provider the host runs through this agent, as `ExternalAgent.provider` asked: absent when it asked none, when
+   * another agent already runs that provider, and on a host older than dispatch by model (so a plugin can tell).
+   */
+  readonly provider?: string
+}
+
 export interface ExternalAgentAdmission {
   readonly held?: { readonly reason: string; readonly until: number }
 }
@@ -136,5 +166,5 @@ export interface AgentDomain extends AgentApi<unknown> {
   readonly transform: Transform<AgentEditor>
   readonly reload: () => Effect.Effect<void>
   /** Registers an external agent kind until the plugin's scope closes. */
-  readonly external: (agent: ExternalAgent) => Effect.Effect<Registration, never, Scope.Scope>
+  readonly external: (agent: ExternalAgent) => Effect.Effect<ExternalAgentRegistration, never, Scope.Scope>
 }

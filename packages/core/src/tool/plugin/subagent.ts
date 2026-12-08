@@ -147,9 +147,12 @@ export const Plugin = {
               const override = input.model === undefined ? undefined : yield* resolveModel(input.model)
               // Continuing with a different agent switches the child, mirroring create semantics
               // where an explicit model wins over the agent's configured model, which wins over the inherited one.
+              // The model a continued child moves to, if any.
+              let moved: Model.Ref | undefined
               if (existing !== undefined) {
                 const switched = existing.agent !== agent.id
                 const model = override ?? (switched ? agent.model : undefined)
+                moved = model
                 // A reused child takes the new description as its title, so lists show its current task.
                 const retitled = input.description.trim() !== "" && existing.title !== input.description
                 yield* Effect.all([
@@ -216,7 +219,8 @@ export const Plugin = {
               }
               yield* subagents.start(recovery)
               // Fork (agent kinds): the plugin's verdict, so a held start is not answered as running.
-              const admission = yield* externals.admit(agent.id, child.id)
+              // By its model too: a model of a provider an external agent runs is that agent's to admit, on any agent.
+              const admission = yield* externals.admit(agent.id, child.id, moved ?? child.model)
               return backgroundResult(child.id, admission?.held)
             }).pipe(
               Effect.map((output) => ({
