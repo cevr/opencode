@@ -106,7 +106,7 @@ const isRelayHost = (host: string) => {
   if (domain.length === 0 || domain.length > 253) return false
   const labels = domain.split(".")
   if (!labels.every((label) => RELAY_LABEL.test(label))) return false
-  return !RELAY_NUMERIC_TLD.test(labels[labels.length - 1])
+  return !RELAY_NUMERIC_TLD.test(labels.at(-1) ?? "")
 }
 
 const isRelayPort = (port: string) => {
