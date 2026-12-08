@@ -6,7 +6,7 @@ import type { Context } from "@opencode/plugin/effect/plugin"
 import type { ShellCreateBefore } from "@opencode/plugin/effect/shell"
 import type { Shell as ShellSchema } from "@opencode/schema/shell"
 import type { Tool } from "@opencode/schema/tool"
-import { Deferred, Duration, Effect, Fiber, Option, Schema, Stream } from "effect"
+import { Cause, Deferred, Duration, Effect, Exit, Fiber, Option, Schema, Stream } from "effect"
 import { Agent } from "../../agent.js"
 import { Bus } from "../../bus.js"
 import { CodeModeAgents } from "../../codemode/agents.js"
@@ -15,6 +15,7 @@ import { Config } from "../../config.js"
 import { Environment } from "../../environment/index.js"
 import { Flag } from "../../flag.js"
 import { Job } from "../../job.js"
+import { KV } from "../../kv.js"
 import { FileAccess } from "../../file-access.js"
 import { Permission } from "../../permission.js"
 import { RipgrepBinary } from "../../ripgrep/binary.js"
@@ -25,6 +26,7 @@ import { SessionSchema } from "../../session/schema.js"
 import { Shell } from "../../shell.js"
 import { ShellPermissions } from "../../shell/permissions.js"
 import { ShellSelect } from "../../shell/select.js"
+import { ShellInflight } from "../../shell/inflight.js"
 import { ShellResult } from "../../shell/result.js"
 import { ToolOutput } from "../../tool-output.js"
 import { toolFailure } from "../runtime.js"
@@ -505,6 +507,8 @@ export const Plugin = {
     const sessions = yield* Session.Service
     const agents = yield* Agent.Service
     const jobs = yield* Job.Service
+    // Fork (shell-lost-at-restart): optional, as a host built without the KV store marks nothing.
+    const kv = yield* Effect.serviceOption(KV.Service)
     const access = yield* FileAccess.Service
     const currentWorkingDirectory = yield* Environment.workingDirectoryResolver
     const shell = yield* Shell.Service
@@ -796,6 +800,8 @@ export const Plugin = {
               Effect.fail(new ToolFailure({ message: "Command interrupted by the user before it started." })),
             ),
           )
+          // Fork (shell-lost-at-restart): the command of a foreground call marked in flight (ShellInflight), if any.
+          let inflight: ShellSchema.ID | undefined
           return yield* Effect.gen(function* () {
             const workingDirectory = yield* currentWorkingDirectory
             // The same default `Shell.create` gives the hooks, so `prepare` can tell whether one moved it.
@@ -867,6 +873,18 @@ export const Plugin = {
             }
 
             const { job, settled } = yield* startJob(jobs, shell, { sessionID: context.sessionID, info })
+            // Fork (shell-lost-at-restart): a foreground call's command has no record but its call until it settles or
+            // moves to the background. A Code Mode script's commands are its own job's to recover.
+            if (!background && !context.codemode && Option.isSome(kv)) {
+              inflight = info.id
+              yield* ShellInflight.mark(kv.value, info.id, {
+                sessionID: context.sessionID,
+                messageID: context.messageID,
+                command: info.command,
+                file: info.file,
+                startedAt: info.time.started,
+              })
+            }
             // Stopped while the command was starting: stop it now.
             if (yield* Deferred.isDone(stopped)) return yield* cancelled(info, job.id)
 
@@ -958,7 +976,15 @@ export const Plugin = {
               handle,
               content: [text(header(handle, ended.killed ? [ended.killed] : [])), text(ended.output)],
             }
-          }).pipe(Effect.ensuring(listener ? Fiber.interrupt(listener) : Effect.void))
+          }).pipe(
+            // An interrupt is the turn's or the server's: the mark stays for the next boot, which tells the two apart.
+            Effect.onExit((exit) =>
+              inflight !== undefined && Option.isSome(kv) && !(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause))
+                ? ShellInflight.clear(kv.value, inflight)
+                : Effect.void,
+            ),
+            Effect.ensuring(listener ? Fiber.interrupt(listener) : Effect.void),
+          )
         }),
       )
     })

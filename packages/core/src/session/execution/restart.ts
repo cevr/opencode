@@ -2,7 +2,7 @@ export * as SessionRestart from "./restart.js"
 
 import { Cause, Context, Effect, Exit, Layer, Option, Schema } from "effect"
 import { isReadonlyArrayNonEmpty } from "effect/Array"
-import { and, asc, eq, inArray, sql } from "drizzle-orm"
+import { and, asc, desc, eq, inArray, sql } from "drizzle-orm"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { ID } from "@opencode/schema/shell"
 import { Agent } from "../../agent.js"
@@ -38,7 +38,7 @@ import { SessionSchema } from "../schema.js"
 import { StepFailedError } from "../error.js"
 import { SessionStepRoute } from "../step-route.js"
 import { SessionStore } from "../store.js"
-import { SessionInboxTable, SessionPartTable } from "../sql.js"
+import { SessionInboxTable, SessionMessageTable, SessionPartTable } from "../sql.js"
 import { ShellResult } from "../../shell/result.js"
 import { Tool } from "../../tool.js"
 import { ToolOutput } from "../../tool-output.js"
@@ -46,6 +46,7 @@ import { SubagentCompletion } from "../subagent-completion.js"
 import { SubagentJob } from "../subagent-job.js"
 import { SessionAdmission } from "../admission.js"
 import { RestartWake } from "./restart-wake.js"
+import { ShellInflight } from "../../shell/inflight.js"
 
 const CONTINUE_AFTER_SERVER_RESTART =
   "The server restarted while you were working. Continue from where you left off without repeating completed work."
@@ -941,6 +942,71 @@ export const layer = (options?: Options) =>
         )
       })
 
+      // Fork (shell-lost-at-restart): the foreground calls the restart cut, each by the mark its command left
+      // (ShellInflight). A mark is the cut call's only while its session was mid-turn at the restart (claimed) and its
+      // call's message is still the session's newest; any other mark is an earlier turn's, cut by its own interrupt. A
+      // command the sweep already watches or whose job row it recovered is left to that. One still in the process
+      // daemon (a handoff kept it) is watched as a background job of its session, which its end then tells; one the
+      // restart ended is told as such, once: either way its session is never left waiting on it.
+      const recoverInflightShells = Effect.fnUntraced(function* (input: {
+        readonly notices: Notices
+        readonly reattached: Set<string>
+        readonly claimed: ReadonlySet<SessionSchema.ID>
+        readonly rows: ReadonlySet<string>
+      }) {
+        for (const { shellID, mark } of yield* ShellInflight.left(kv)) {
+          yield* recoverInflightShell(input, shellID, mark).pipe(
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.failCause(cause)
+                : Effect.logWarning("failed to recover a cut shell call", { shellID, cause }),
+            ),
+          )
+          yield* ShellInflight.clear(kv, shellID)
+        }
+      })
+      const recoverInflightShell = Effect.fnUntraced(function* (
+        input: {
+          readonly notices: Notices
+          readonly reattached: Set<string>
+          readonly claimed: ReadonlySet<SessionSchema.ID>
+          readonly rows: ReadonlySet<string>
+        },
+        shellID: string,
+        found: Option.Option<ShellInflight.Mark>,
+      ) {
+        if (Option.isNone(found) || !Schema.is(ID)(shellID)) return
+        if (input.reattached.has(shellID) || input.rows.has(shellID)) return
+        const mark = found.value
+        const sessionID = SessionSchema.ID.make(mark.sessionID)
+        if (!input.claimed.has(sessionID)) return
+        const newest = yield* db
+          .select({ id: SessionMessageTable.id })
+          .from(SessionMessageTable)
+          .where(and(eq(SessionMessageTable.session_id, sessionID), eq(SessionMessageTable.type, "assistant")))
+          .orderBy(desc(SessionMessageTable.seq))
+          .limit(1)
+          .get()
+          .pipe(Effect.orDie)
+        if (newest?.id !== mark.messageID) return
+        const shell = yield* shellOf(sessionID)
+        const info = shell ? yield* shell.get(shellID).pipe(Effect.option) : Option.none()
+        if (shell && Option.isSome(info)) {
+          input.reattached.add(shellID)
+          return yield* ShellTool.reattach({ shell, jobs, sessions: input.notices, sessionID, info: info.value })
+        }
+        const message = yield* RestartWake.lost(kv, { ...mark, sessionID, shellID })
+        yield* input.notices
+          .synthetic({ ...message, sessionID, resume: false, source: "restart" })
+          .pipe(
+            // A session deleted since owes nobody the notice; a conflict means its ID was already admitted.
+            Effect.catchTag("Session.NotFoundError", () => Effect.void),
+            Effect.catchTag("Session.SyntheticConflictError", (error) =>
+              Effect.logWarning("Failed to admit a cut shell call's notice due to ID conflict", { shellID, error }),
+            ),
+          )
+      })
+
       // Ends the work a dead worker left: its saved execute runs and Code Mode shells. Runs after recovery, so a script
       // this boot took over has already protected the work it still owns.
       const cleanupDeadWorker = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
@@ -1391,6 +1457,15 @@ export const layer = (options?: Options) =>
               ),
             { discard: true },
           )
+          // Fork (shell-lost-at-restart): after every job row and shell part is recovered, the calls cut mid-command.
+          yield* recoverInflightShells({
+            notices,
+            reattached,
+            claimed,
+            rows: new Set(
+              pending.flatMap((background) => (background.recovery.kind === "shell" ? [background.recovery.shellID] : [])),
+            ),
+          })
           // Every script and child is classified and every shell is settled: a resumed script may now wait on its
           // agent() children. Start the deepest children first (recovery appends them after the parent that kept them),
           // so a kept child's call is settled before its parent's wait resumes that child.

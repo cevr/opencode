@@ -4,7 +4,7 @@
 // its session at its real end; one the agent killed before the restart wakes nobody.
 import { describe, expect } from "bun:test"
 import path from "path"
-import { Context, Effect, Exit, Layer, Scope, Stream } from "effect"
+import { Context, Effect, Exit, Layer, Schedule, Schema, Scope, Stream } from "effect"
 import type { ChildProcess } from "effect/process"
 import { LanguageModel, AI } from "@opencode/ai/effect"
 import { OpenAIChat } from "@opencode/ai/internal/protocols"
@@ -25,6 +25,7 @@ import { Session } from "@opencode/core/session"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { Shell } from "@opencode/core/shell"
+import { Tool } from "@opencode/core/tool"
 import { Environment } from "@opencode/core/environment/index"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
@@ -286,4 +287,146 @@ describe("RestartWake through the whole app", () => {
       expect(state.notices).toHaveLength(1)
     }),
   )
+})
+
+// Fork feature (shell-lost-at-restart), laws over generated histories: a child starts one shell (in the background, or
+// in the foreground from a kernel-like cell whose call is not a shell part of its own), its turn ends or is still
+// running at the restart, and the shell ends before the restart, is killed by it (no handoff) or survives it (handoff).
+// Law 1: a shell the restart killed is told to its owner exactly once as ended with the restart, and a surviving or
+// already-ended one never is; a surviving one is told by its own end. Law 2: the child's one report reaches its parent
+// only once the child has been told how every shell it had at the restart ended: it is never sent past a shell that
+// can no longer tell the child, nor held on one that no longer exists.
+describe("shell-lost-at-restart laws over generated histories", () => {
+  type Kind = "background" | "cell"
+  type Order = "idle" | "mid-turn"
+  type Fate = "ended" | "killed" | "survived"
+  const COMMAND = "sleep 600 # job-0"
+  // A cell's call runs the shell tool inside it, with the cell call's own context, as the kernel's `tools.shell` does.
+  const cell = (located: ReturnType<LocationServiceMap.Interface["get"]>, scope: Scope.Scope) =>
+    Tool.Service.use((registry) =>
+      registry.transform((editor) =>
+        editor.add({
+          name: "cell",
+          description: "Runs a shell command from a cell.",
+          input: Schema.Struct({ command: Schema.String }),
+          options: { codemode: false },
+          execute: (input, context) =>
+            registry.list().pipe(
+              Effect.flatMap((all) => {
+                const shell = all.find((tool) => tool.id === "shell")
+                if (!shell) return Effect.die(new Error("no shell tool"))
+                return shell.execute({ command: input.command }, context)
+              }),
+              Effect.as({ content: "cell done" }),
+            ),
+        }),
+      ),
+    ).pipe(Effect.provide(located), Scope.provide(scope))
+  const histories = (["background", "cell"] as const).flatMap((kind) =>
+    (kind === "cell" ? (["mid-turn"] as const) : (["idle", "mid-turn"] as const)).flatMap((order) =>
+      (["ended", "killed", "survived"] as const).map((fate) => ({ kind, order, fate })),
+    ),
+  ) satisfies ReadonlyArray<{ kind: Kind; order: Order; fate: Fate }>
+
+  const synthetic = (sessions: Session.Interface, sessionID: Session.ID) =>
+    sessions
+      .context(sessionID)
+      .pipe(Effect.map((messages) => messages.flatMap((message) => (message.type === "synthetic" ? [message] : []))))
+  const shellNotices = (sessions: Session.Interface, childID: Session.ID) =>
+    synthetic(sessions, childID).pipe(
+      Effect.map((messages) => messages.filter((message) => message.text.includes(`command="${COMMAND}"`))),
+    )
+
+  for (const history of histories)
+    it.live(`a ${history.kind} shell, the child ${history.order} at the restart, the shell ${history.fate}`, () =>
+      Effect.gen(function* () {
+        const { daemon, llm, server, open } = yield* world
+        let release = () => {}
+        const hold =
+          history.kind === "background" && history.order === "mid-turn"
+            ? new Promise<void>((resolve) => (release = resolve))
+            : undefined
+        const seen = { child: [] as string[], held: false }
+        yield* llm.serve((request) => {
+          const all = JSON.stringify(request.messages)
+          const text = last(request)
+          if (!all.includes("You are a subagent")) {
+            if (text.includes("spawn the child"))
+              return TestLLM.toolCall("call-spawn", "subagent", { agent: "general", description: "restart child", prompt: "run job-0" })
+            return TestLLM.text("parent ack", "parent-ack")
+          }
+          seen.child.push(text)
+          if (text.includes("run job-0"))
+            return history.kind === "cell"
+              ? TestLLM.toolCall("call-cell", "cell", { command: COMMAND })
+              : TestLLM.toolCall("call-job-0", "shell", { command: COMMAND, background: true })
+          if (text.includes("background-result")) return TestLLM.text("rechecked job-0", "rechecked")
+          if (hold && !seen.held) {
+            seen.held = true
+            return Stream.unwrap(Effect.promise(() => hold).pipe(Effect.as(Stream.fromIterable(TestLLM.text("waiting on job-0", "waiting")))))
+          }
+          return TestLLM.text("waiting on job-0", "waiting")
+        })
+
+        const first = yield* Scope.make()
+        const one = yield* server(first)
+        const sessions = Context.get(one, Session.Service)
+        const parent = yield* open(one)
+        yield* cell(Context.get(one, LocationServiceMap.Service).get(parent.location), first)
+        yield* sessions.prompt({ sessionID: parent.id, text: "spawn the child" })
+        yield* until(() => daemon.processes.length === 1)
+        const command = daemon.processes[0]!
+        const childID = (yield* sessions.descendants(parent.id))[0]!.id
+        if (history.order === "idle") {
+          yield* until(() => seen.child.length >= 2)
+          yield* sessions.wait(childID)
+        } else if (hold) yield* until(() => seen.held)
+        if (history.fate === "ended") {
+          daemon.exit(command.id, 0)
+          release()
+          yield* until(() => seen.child.some((text) => text.includes("background-result")) || (history.kind === "cell" && seen.child.length >= 2))
+          yield* sessions.wait(childID)
+        }
+        yield* sessions.wait(parent.id).pipe(Effect.timeout(50), Effect.ignore)
+        if (history.fate === "survived") expect(yield* Context.get(one, PersistentPty.Service).handoff()).not.toBeNull()
+        yield* Scope.close(first, Exit.void)
+        release()
+        if (history.fate === "killed") {
+          expect(command.lifecycle.status).toBe("exited")
+          daemon.processes.splice(0)
+        }
+        if (history.fate === "survived") expect(command.lifecycle.status).toBe("running")
+
+        const second = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(second, Exit.void))
+        const two = yield* server(second)
+        const restarted = Context.get(two, Session.Service)
+        yield* cell(Context.get(two, LocationServiceMap.Service).get(parent.location), second)
+        yield* Context.get(two, SessionRestart.Service).resumeSuspendedSessions
+        if (history.fate === "survived") {
+          yield* Effect.sleep(300)
+          daemon.exit(command.id, 0)
+        }
+        const told = history.fate !== "ended" || history.kind === "background"
+        if (told) yield* until(() => seen.child.some((text) => text.includes("background-result")))
+        yield* restarted.wait(childID)
+        const reports = yield* synthetic(restarted, parent.id).pipe(
+          Effect.map((messages) => messages.filter((message) => message.metadata?.source === "subagent")),
+          Effect.repeat({ until: (found) => found.length >= 1, times: 400, schedule: Schedule.spaced(25) }),
+        )
+        yield* restarted.wait(parent.id)
+        const notices = yield* shellNotices(restarted, childID)
+        const lost = notices.filter((message) => message.text.includes('state="cancelled"')).length
+        const ended = notices.length - lost
+        // Law 1.
+        expect({ lost, ended }).toEqual({
+          lost: history.fate === "killed" ? 1 : 0,
+          ended: history.fate === "survived" || (history.fate === "ended" && history.kind === "background") ? 1 : 0,
+        })
+        // Law 2.
+        expect(reports).toHaveLength(1)
+        expect((yield* synthetic(restarted, parent.id)).filter((message) => message.metadata?.source === "subagent")).toHaveLength(1)
+        if (told) expect(reports[0]!.text).toContain("rechecked")
+      }),
+    )
 })

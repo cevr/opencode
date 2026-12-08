@@ -16,7 +16,7 @@ import { ShellResult } from "../../shell/result.js"
 import type { SessionExecution } from "../execution.js"
 import { SessionAdmission } from "../admission.js"
 import { SessionInbox } from "../inbox.js"
-import type { SessionMessage } from "../message.js"
+import { SessionMessage } from "../message.js"
 import type { SessionSchema } from "../schema.js"
 import type { SessionStore } from "../store.js"
 
@@ -61,6 +61,39 @@ export const recover = Effect.fnUntraced(function* (
       command: recovery.command,
       state: "cancelled",
       text: cancelled({ shellID: recovery.shellID, startedAt: row?.started, now }),
+    }),
+  }
+})
+
+/**
+ * Fork (shell-lost-at-restart): the notice of a foreground call's command the restart ended (ShellInflight), which no
+ * job row recorded, marked as owed a wake like a recovered job's. Its own notification ID, as no row gave it one.
+ */
+export const lost = Effect.fnUntraced(function* (
+  kv: KV.Interface,
+  input: {
+    readonly sessionID: SessionSchema.ID
+    readonly shellID: string
+    readonly command: string
+    readonly file: string
+    readonly startedAt: number
+  },
+) {
+  const id = SessionMessage.ID.create()
+  const now = yield* Clock.currentTimeMillis
+  yield* kv.set(MARK + id, input.sessionID)
+  return {
+    id,
+    description: input.command,
+    ...ShellResult.notification({
+      jobID: input.shellID,
+      shellID: input.shellID,
+      command: input.command,
+      state: "cancelled",
+      text: [
+        cancelled({ shellID: input.shellID, startedAt: input.startedAt, now }),
+        `Its output up to the restart is in ${input.file}.`,
+      ].join("\n"),
     }),
   }
 })
