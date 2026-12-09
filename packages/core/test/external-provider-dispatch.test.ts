@@ -1,6 +1,8 @@
 import { describe, expect } from "bun:test"
 import { AI, LanguageModel } from "@opencode/ai/effect"
-import { AnthropicMessages, OpenAIChat, OpenAIResponses } from "@opencode/ai/internal/protocols"
+import { ChatCompletions, Messages } from "@opencode/ai/apis"
+// The bare Responses API, without the stateless options the openai provider adds; @opencode/ai exposes it to no package.
+import { OpenAIResponses } from "../../ai/src/protocols/openai-responses.js"
 import { TestLLM } from "@opencode/ai/testing"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
@@ -57,8 +59,8 @@ const EXTERNAL = Provider.ID.make("antigravity")
 const ORDINARY = Provider.ID.make("test")
 /** The host's request builders a model of the ordinary provider speaks, by model id; any other id speaks OpenAI Chat. */
 const PROTOCOLS = {
-  chat: OpenAIChat.api.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }),
-  messages: AnthropicMessages.api.with({ baseURL: "https://api.anthropic.com/v1", metadataKey: "anthropic" }),
+  chat: ChatCompletions.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }),
+  messages: Messages.with({ baseURL: "https://api.anthropic.com/v1", metadataKey: "anthropic" }),
   responses: OpenAIResponses.api.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }),
 } as const
 type Protocol = keyof typeof PROTOCOLS

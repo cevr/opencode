@@ -4,7 +4,7 @@
 import { mkdir, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { Effect, Layer } from "effect"
-import { OpenAIChat } from "@opencode/ai/internal/protocols"
+import { ChatCompletions } from "@opencode/ai/apis"
 import { LanguageModel } from "@opencode/ai/effect"
 import { TestLLM } from "@opencode/ai/testing"
 import { Agent } from "@opencode/core/agent"
@@ -50,7 +50,7 @@ export const commandLayer = (replacements: LayerNode.Replacements = [], file?: s
                   LanguageModel.make({
                     id: "m",
                     provider: "test",
-                    api: OpenAIChat.api.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }),
+                    api: ChatCompletions.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }),
                   }),
                   {
                     capabilities: { tools: true, input: ["text"], output: ["text"] },

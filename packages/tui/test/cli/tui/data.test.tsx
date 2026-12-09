@@ -2913,7 +2913,7 @@ describe("a form list write keeps a sent form out and a refused one listed", () 
           if (path === "reconnect") {
             const before = reads
             events.disconnect()
-            await wait(() => reads > before && client.connection.status() === "connected", 4000)
+            await wait(() => reads > before && client.connection.status() === "connected")
             await Bun.sleep(20)
           }
           expect(listed()).toBe(state !== "sent")

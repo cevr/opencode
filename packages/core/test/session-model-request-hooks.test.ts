@@ -529,7 +529,7 @@ describe("SessionModelRequest send refusal", () => {
         LanguageModel.make({
           id: "gpt-5.5",
           provider: "test",
-          api: OpenAIChat.api.with({ baseURL: "https://api.openai.com/v1" }),
+          api: ChatCompletions.with({ baseURL: "https://api.openai.com/v1" }),
         }),
         {
           capabilities: { tools: true, input: ["text"], output: ["text"] },

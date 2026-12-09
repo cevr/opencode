@@ -722,15 +722,15 @@ test("window scope keeps each TUI's tabs to the sessions opened in it", async ()
     clients.push(first)
     const second = await renderSessionTabs("beta", { state: temporary.path, scope: "window" })
     clients.push(second)
-    await wait(() => ids(first).includes("alpha"), 2_000, "first tab to open")
-    await wait(() => ids(second).includes("beta"), 2_000, "second tab to open")
+    await wait(() => ids(first).includes("alpha"))
+    await wait(() => ids(second).includes("beta"))
 
     first.route.navigate({ type: "session", sessionID: "gamma" })
-    await wait(() => ids(first).includes("gamma"), 2_000, "first client to open gamma")
+    await wait(() => ids(first).includes("gamma"))
     first.tabs.open("delta")
-    await wait(() => ids(first).includes("delta"), 2_000, "first client to open delta")
+    await wait(() => ids(first).includes("delta"))
     first.route.navigate({ type: "session", sessionID: "alpha-child" })
-    await wait(() => first.tabs.current() === "alpha", 2_000, "subagent view to select its root tab")
+    await wait(() => first.tabs.current() === "alpha")
     await Promise.all([first.flush(), second.flush()])
     await Bun.sleep(200)
 
@@ -749,23 +749,23 @@ test("window scope shows the strip only once the window has a second session to 
 
   try {
     // The session the window started on is in its list, and the strip stays hidden: nothing to switch to.
-    await wait(() => ids().includes("alpha"), 2_000, "the started session's tab")
+    await wait(() => ids().includes("alpha"))
     expect(setup.tabs.shown()).toBe(false)
     // A subagent's view is its root's tab.
     setup.route.navigate({ type: "session", sessionID: "alpha-child" })
-    await wait(() => setup.tabs.current() === "alpha", 2_000, "the subagent's root")
+    await wait(() => setup.tabs.current() === "alpha")
     expect(setup.tabs.shown()).toBe(false)
     // A second session opened in the window shows the strip.
     setup.route.navigate({ type: "session", sessionID: "beta" })
-    await wait(() => ids().includes("beta"), 2_000, "the second session's tab")
+    await wait(() => ids().includes("beta"))
     expect(setup.tabs.shown()).toBe(true)
     // Closing it leaves one again.
     setup.tabs.close("beta")
-    await wait(() => setup.tabs.current() === "alpha" && !ids().includes("beta"), 2_000, "back on the first")
+    await wait(() => setup.tabs.current() === "alpha" && !ids().includes("beta"))
     expect(setup.tabs.shown()).toBe(false)
     // The new-session slot beside the one tab is a second place to switch to.
     setup.tabs.add()
-    await wait(() => setup.route.data.type === "home", 2_000, "the new-session slot")
+    await wait(() => setup.route.data.type === "home")
     expect(setup.tabs.shown()).toBe(true)
   } finally {
     await setup.destroy()
@@ -776,7 +776,7 @@ test("a shared scope shows the strip with its one tab", async () => {
   const setup = await renderSessionTabs("alpha", { scope: "cwd" })
 
   try {
-    await wait(() => setup.tabs.tabs().some((tab) => tab.sessionID === "alpha"), 2_000, "the session's tab")
+    await wait(() => setup.tabs.tabs().some((tab) => tab.sessionID === "alpha"))
     expect(setup.tabs.shown()).toBe(true)
   } finally {
     await setup.destroy()

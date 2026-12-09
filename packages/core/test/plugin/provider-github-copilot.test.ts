@@ -912,6 +912,8 @@ describe("GithubCopilotPlugin", () => {
           sessionID,
           agent: Agent.ID.make("build"),
           kind: "primary",
+          origin: "explicit",
+          available: true,
           model: Model.Ref.make({
             providerID: Provider.ID.githubCopilot,
             id: Model.ID.make("auto"),

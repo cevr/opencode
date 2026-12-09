@@ -37,7 +37,6 @@ import {
   batch,
   on,
   Show,
-  on,
 } from "solid-js"
 import {
   TuiLifecycleProvider,
