@@ -1,4 +1,5 @@
 import { describe, expect } from "bun:test"
+import fc from "fast-check"
 import path from "path"
 import { sql } from "drizzle-orm"
 import { AI, AIError, InvalidRequestError, LanguageModel } from "@opencode/ai/effect"
@@ -29,6 +30,7 @@ import { SessionMessage } from "@opencode/core/session/message"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { SessionTable } from "@opencode/core/session/sql"
 import { SessionStore } from "@opencode/core/session/store"
+import { SubagentCompletion } from "@opencode/core/session/subagent-completion"
 import { SubagentJob } from "@opencode/core/session/subagent-job"
 import { RipgrepBinary } from "@opencode/core/ripgrep/binary"
 import { Shell } from "@opencode/core/shell"
@@ -1068,6 +1070,290 @@ describe("subagent idle reports end to end", () => {
     },
     30_000,
   )
+})
+
+// Fork (report after cancel): a child's reports to its parent over generated histories of tasks (the parent's, through
+// a Job), direct prompts, answers, interrupts, background shells, their ends and a restart. Each task is answered once
+// by the period that ends it (withheld while the child's own shell runs), a cancel the parent was not yet given is
+// reported once, nothing else reports (a period woken only by a notice or a restart, after the report, is quiet, also
+// after a cancelled report and across a restart), no report is empty or doubled, and every shell's end reaches the
+// child once.
+type PeriodStep =
+  | "task-answer"
+  | "task-answer-shell"
+  | "task-cancel-shell"
+  | "followup-answer"
+  | "prompt-answer"
+  | "prompt-answer-shell"
+  | "prompt-cancel"
+  | "prompt-cancel-shell"
+  | "prompt-end-inside"
+  | "end"
+  | "restart"
+
+/** What the law expects of a history: the parent's report states in order, and the shells started and ended. */
+const expectedOf = (history: ReadonlyArray<PeriodStep>) => {
+  const model = { owed: false, running: 0, started: 0, ended: 0, reports: [] as string[] }
+  const period = (end: "answer" | "cancel") => {
+    if (end === "answer" && model.running > 0) return
+    if (model.owed) model.reports.push(end === "cancel" ? "cancelled" : "completed")
+    model.owed = false
+  }
+  for (const step of history) {
+    if (step === "end" || step === "restart") {
+      if (model.running === 0) continue
+      model.ended += model.running
+      model.running = 0
+      period("answer")
+      continue
+    }
+    model.owed = true
+    if (step.endsWith("-shell")) {
+      model.running++
+      model.started++
+    }
+    if (step === "prompt-end-inside") {
+      model.ended += model.running
+      model.running = 0
+    }
+    period(step.includes("cancel") ? "cancel" : "answer")
+  }
+  return model
+}
+
+const periodSteps: ReadonlyArray<PeriodStep> = [
+  "followup-answer",
+  "prompt-answer",
+  "prompt-answer-shell",
+  "prompt-cancel",
+  "prompt-cancel-shell",
+  "prompt-end-inside",
+  "end",
+  "restart",
+]
+
+/** A history the harness can drive: one shell at a time, an end only of a running one, at most one restart. */
+const drivable = (history: ReadonlyArray<PeriodStep>) => {
+  let running = 0
+  let restarts = 0
+  for (const step of history) {
+    if (step.endsWith("-shell") && running > 0) return false
+    if ((step === "end" || step === "prompt-end-inside") && running === 0) return false
+    if (step === "restart" && ++restarts > 1) return false
+    if (step.endsWith("-shell")) running++
+    if (step === "end" || step === "prompt-end-inside" || step === "restart") running = 0
+  }
+  return true
+}
+
+/** The verifier's orders: A3 (a new prompt answered while the cancelled period's shell runs), A4 (that shell ends
+ * inside the new prompt's turn) and B (a cancel, then a restart before the shell ends). */
+const namedHistories: ReadonlyArray<readonly [string, ReadonlyArray<PeriodStep>]> = [
+  ["A3", ["task-cancel-shell", "prompt-answer", "end"]],
+  ["A4", ["task-cancel-shell", "prompt-end-inside"]],
+  ["B", ["task-answer", "followup-answer", "prompt-cancel-shell", "restart"]],
+  ["B, a withheld task across the restart", ["task-cancel-shell", "prompt-answer", "restart"]],
+]
+
+const generatedHistories = (): ReadonlyArray<ReadonlyArray<PeriodStep>> => {
+  const arbitrary = fc
+    .tuple(
+      fc.constantFrom<PeriodStep>("task-answer", "task-answer-shell", "task-cancel-shell"),
+      fc.array(fc.constantFrom(...periodSteps), { minLength: 2, maxLength: 3 }),
+    )
+    .map(([first, rest]) => [first, ...rest])
+    .filter(drivable)
+  const seen = new Set(namedHistories.map(([, history]) => history.join(" ")))
+  return fc
+    .sample(arbitrary, { seed: 20261208, numRuns: 200 })
+    .filter((history) => {
+      const key = history.join(" ")
+      if (seen.has(key)) return false
+      seen.add(key)
+      return true
+    })
+    .slice(0, 14)
+}
+
+const simText = (content: unknown) =>
+  Array.isArray(content)
+    ? content.map((part: { readonly type?: string; readonly text?: string }) => (part.type === "text" ? (part.text ?? "") : "")).join("\n")
+    : String(content ?? "")
+
+/**
+ * The child's sim model: a task or prompt carries its steps as `do[shell:<file>;hang]`; each step answers one request
+ * of the period (a background shell that waits for `<file>`, a reply that never ends, or an answer), and any other
+ * input (a notice) is answered. The parent always acknowledges.
+ */
+const periodSim = (dir: string) => {
+  let count = 0
+  return (request: {
+    readonly model: { readonly id: string }
+    readonly messages: ReadonlyArray<{ readonly role: string; readonly content: unknown }>
+  }): Response => {
+    count++
+    if (request.model.id !== "reviewer") return TestLLM.text("parent ack", `parent-${count}`)
+    const messages = request.messages
+    const last = messages.findLastIndex((message) => message.role === "user")
+    const said = last >= 0 ? simText(messages[last]!.content) : ""
+    const done = messages.slice(last + 1).filter((message) => message.role === "tool").length
+    const step = /do\[([^\]]*)\]/.exec(said)?.[1]?.split(";")[done] ?? "say"
+    if (step.startsWith("shell:")) {
+      const file = path.join(dir, step.slice("shell:".length))
+      return TestLLM.toolCall(`call-shell-${count}`, "shell", {
+        command: `while [ ! -e '${file}' ]; do sleep 0.025; done; printf ended`,
+        background: true,
+      })
+    }
+    if (step === "hang") return TestLLM.hangAfter()
+    return TestLLM.text(`answer ${count}`, `answer-${count}`)
+  }
+}
+
+const until = <A>(read: Effect.Effect<A>, ok: (value: A) => boolean, what: string) =>
+  read.pipe(
+    Effect.repeat({ until: ok, times: 400, schedule: Schedule.spaced(25) }),
+    Effect.flatMap((value) => (ok(value) ? Effect.succeed(value) : Effect.die(new Error(`timed out: ${what}`)))),
+  )
+
+const shellNotices = (app: { readonly sessions: Session.Interface }, sessionID: Session.ID) =>
+  app.sessions
+    .context(sessionID)
+    .pipe(
+      Effect.map(
+        (messages) =>
+          messages.filter((message) => message.type === "synthetic" && message.metadata?.source === "shell").length,
+      ),
+    )
+
+const drivePeriods = Effect.fnUntraced(function* (history: ReadonlyArray<PeriodStep>) {
+  const base = yield* setup()
+  const database = path.join(base.dir.path, "periods.sqlite")
+  const scopes: Scope.Closeable[] = []
+  yield* Effect.addFinalizer(() => Effect.forEach(scopes.toReversed(), (scope) => Scope.close(scope, Exit.void)))
+  const start = Effect.fnUntraced(function* () {
+    const scope = yield* Scope.make()
+    scopes.push(scope)
+    const app = yield* boot(scope, { database, global: base.global, llm: base.llmContext })
+    yield* prepareLocation(app, base.location)
+    const registry = yield* Tool.Service.pipe(Effect.provide(app.locations.get(base.location)))
+    return { app, registry }
+  })
+  let { app, registry } = yield* start()
+  const parent = yield* app.sessions.create({
+    location: base.location,
+    model: Model.Ref.make({ id: Model.ID.make("parent"), providerID: Provider.ID.make("test") }),
+  })
+  yield* base.llm.serve(periodSim(base.dir.path))
+  const expected = { reports: 0, notices: 0 }
+  let child: Session.ID | undefined
+  let shells = 0
+  const files: string[] = []
+  const reviewer = base.llm
+    .requests()
+    .pipe(Effect.map((requests) => requests.filter((request) => request.model.id === "reviewer").length))
+  const settle = Effect.fnUntraced(function* () {
+    if (!child) return
+    const id = child
+    yield* until(shellNotices(app, id), (count) => count >= expected.notices, "the child's shell notices")
+    yield* app.sessions.wait(id)
+    yield* until(deliveredReports(app, parent.id), (reports) => reports.length >= expected.reports, "the reports")
+    yield* app.sessions.wait(parent.id)
+    yield* app.sessions.wait(id)
+  })
+  const ask = Effect.fnUntraced(function* (step: PeriodStep, text: string) {
+    if (step.startsWith("task") || step.startsWith("followup")) {
+      const launched = yield* executeTool(registry, {
+        sessionID: parent.id,
+        ...toolIdentity,
+        call: {
+          type: "tool-call" as const,
+          id: `call-${step}-${shells}-${expected.reports}`,
+          name: SubagentTool.name,
+          input: { agent: "reviewer", description: "review", prompt: text, ...(child ? { sessionID: child } : {}) },
+        },
+      })
+      child = outputSessionID(launched.metadata)
+      return
+    }
+    if (!child) return yield* Effect.die(new Error("a prompt before the task"))
+    yield* app.sessions.prompt({ sessionID: child, text })
+  })
+  for (const [index, step] of history.entries()) {
+    if (step === "end" || step === "restart") {
+      if (step === "end") yield* Effect.promise(() => Bun.write(files.at(-1)!, "go"))
+      else {
+        yield* Scope.close(scopes.at(-1)!, Exit.void)
+        ;({ app, registry } = yield* start())
+        yield* app.restart.resumeSuspendedSessions
+      }
+    } else if (step === "prompt-end-inside") {
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const gate = yield* base.llm.gate()
+          yield* ask(step, "do[say]")
+          yield* gate.started
+          yield* Effect.promise(() => Bun.write(files.at(-1)!, "go"))
+          // The shell's end is admitted while the turn still runs.
+          yield* until(
+            Effect.zip(
+              SessionInbox.list(app.database.db, child!),
+              shellNotices(app, child!),
+            ),
+            ([inbox, told]) =>
+              told > expected.notices ||
+              inbox.some((item) => item.type === "synthetic" && item.payload.metadata?.source === "shell"),
+            "the shell's end inside the turn",
+          )
+          yield* gate.release
+        }),
+      )
+    } else {
+      const shell = step.endsWith("-shell")
+      if (shell) {
+        shells++
+        files.push(path.join(base.dir.path, `shell-${shells}`))
+      }
+      const steps = [...(shell ? [`shell:shell-${shells}`] : []), ...(step.includes("cancel") ? ["hang"] : [])]
+      const asked = yield* reviewer
+      yield* ask(step, `do[${steps.join(";")}]`)
+      if (step.includes("cancel")) {
+        yield* until(reviewer, (count) => count >= asked + steps.length, "the hanging request")
+        yield* app.sessions.interrupt(child!)
+      }
+    }
+    const now = expectedOf(history.slice(0, index + 1))
+    expected.reports = now.reports.length
+    expected.notices = now.ended
+    yield* settle()
+  }
+  // Anything late would show here: the parent and the child are idle and nothing else is running.
+  yield* Effect.sleep("150 millis")
+  yield* settle()
+  const reports = yield* deliveredReports(app, parent.id)
+  return { reports, notices: child ? yield* shellNotices(app, child) : 0 }
+})
+
+describe("subagent reports over generated histories (report after cancel)", () => {
+  const histories: ReadonlyArray<readonly [string, ReadonlyArray<PeriodStep>]> = [
+    ...namedHistories,
+    ...generatedHistories().map((history) => [history.join(", "), history] as const),
+  ]
+  for (const [name, history] of histories) {
+    e2e.live(
+      `${name}: ${history.join(" → ")}`,
+      () =>
+        Effect.gen(function* () {
+          const want = expectedOf(history)
+          const got = yield* drivePeriods(history)
+          expect(got.reports.map((report) => report.metadata?.state)).toEqual(want.reports)
+          expect(new Set(got.reports.map((report) => report.id)).size).toBe(got.reports.length)
+          for (const report of got.reports) expect(report.text).not.toContain(SubagentCompletion.NO_TEXT)
+          expect(got.notices).toBe(want.ended)
+        }),
+      30_000,
+    )
+  }
 })
 
 describe("external agent kinds", () => {
