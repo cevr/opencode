@@ -117,8 +117,12 @@ export const Exempt: Record<string, { readonly sites: number; readonly why: stri
     why: "the parent's turn prompting its own child (a deliberate act of a live, prompted parent; upstream kept), and the external agent kind's admit check (`externals.admit`): no session admission",
   },
   "packages/core/src/tool/plugin/codemode-agents.ts": {
-    sites: 5,
+    sites: 4,
     why: "Code Mode's agent() prompting the child it created: its task, a retry of it, a schema reminder, and a worker handle's turn (a deliberate act of a live, prompted parent); upstream kept",
+  },
+  "packages/core/src/plugin/home-memory.ts": {
+    sites: 1,
+    why: "the home-memory plugin's prompt to its own archived maintenance session (MaintenanceSession): the user's standing instruction (the home_memory flag), marked the user's (UserCommand) so it is admitted and woken as upstream does",
   },
   "packages/core/src/external-agent.ts": {
     sites: 1,

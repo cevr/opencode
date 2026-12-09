@@ -871,7 +871,7 @@ const layer = () =>
             output: bytes.toString("utf8", first, end),
             cursor: nextCursor,
             size,
-            truncated: false,
+            truncated: cursor < earliest,
           }
         }
         const redactor = yield* envSecrets.redactor(location.project.id)
@@ -880,7 +880,7 @@ const layer = () =>
             output: bytes.toString("utf8", first, end),
             cursor: nextCursor,
             size,
-            truncated: false,
+            truncated: cursor < earliest,
           }
         }
         // Hold back trailing bytes up to the longest secret needle while the process is still writing so a
@@ -895,12 +895,13 @@ const layer = () =>
             output: "",
             cursor: start,
             size,
-            truncated: false,
+            truncated: cursor < earliest,
           }
         }
         const absStart = offset + first
         const absEnd = offset + safeEnd
-        const prefixStart = Math.max(0, absStart - overlap)
+        // Bytes before `earliest` were dropped with a rotated segment.
+        const prefixStart = Math.max(earliest, absStart - overlap)
         const suffixEnd = Math.min(size, absEnd + overlap)
         const [prefixBytes, suffixBytes] = yield* Effect.all([
           run.process.output.read(prefixStart, absStart - prefixStart),

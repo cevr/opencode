@@ -6,6 +6,7 @@ import { SessionID } from "@opencode/schema/session-id"
 import type { SessionMessage } from "@opencode/schema/session-message"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Global } from "@opencode/util/global"
+import { UserCommand } from "@opencode/util/effect/user-command"
 import { Cause, Clock, DateTime, Effect, Option, Schema, Semaphore } from "effect"
 import path from "path"
 import { Environment } from "../environment/index.js"
@@ -105,7 +106,16 @@ export const Plugin = define({
     // Locations unload when idle, so this runs at most daily while any local location is active.
     const tick = runMaintenance({
       storage: ctx.storage,
-      session: ctx.session,
+      session: {
+        ...ctx.session,
+        // Fork (synthetic-archived): a plugin's prompt to an archived session is refused, and this one archives its
+        // maintenance session on purpose. The prompt carries the user's standing instruction (the home_memory flag),
+        // so it is admitted and woken as the user's own, as upstream does; the mark covers this one call only.
+        prompt: (input) =>
+          ctx.session
+            .prompt(input)
+            .pipe(Effect.provideService(UserCommand.Current, { sessionID: input.sessionID, user: true, open: true })),
+      },
       directory,
       skills,
       home: AbsolutePath.make(global.home),

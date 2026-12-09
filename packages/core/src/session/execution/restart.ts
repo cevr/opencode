@@ -688,6 +688,7 @@ export const layer = (options?: Options) =>
             sessionID: input.sessionID,
             ...CodeModeJob.notice({ id: input.call.runID, status: "running" }),
             resume: input.resume,
+            source: "restart",
           })
           .pipe(
             Effect.as(true),
