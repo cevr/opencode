@@ -3274,8 +3274,9 @@ describe("RestartWake: recovered shell notices wake their owner", () => {
       expect(drained).toEqual([])
       expect(yield* restarted.jobs.pendingBackground).toEqual([])
       expect(yield* marks).toEqual([])
-      // The archived and stopped owners still hold their notice for their next turn.
-      expect(yield* SessionInbox.list(database.db, archived)).toHaveLength(1)
+      // The stopped owner still holds its notice for its next turn. Fork (shell-lost-at-restart): the boot found the
+      // archived owner archived, so it wrote nothing to it and its row is acknowledged untold.
+      expect(yield* SessionInbox.list(database.db, archived)).toHaveLength(0)
       expect(yield* SessionInbox.list(database.db, stopped)).toHaveLength(1)
       yield* Scope.close(restarted.scope, Exit.void)
     }),
