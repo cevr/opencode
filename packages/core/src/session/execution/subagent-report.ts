@@ -42,12 +42,21 @@ export type Deps = {
    */
   readonly db?: Database.Interface["db"]
   /**
-   * Fork (quiet reports): whether the period after `afterSeq` delivered a new task (a user message) to the Session.
-   * A child that already reported, with no Job to report, reports a later period with no new task (woken only by its
-   * own work's notices) to no one.
+   * Fork (quiet reports): whether the Session was given a new task (a user message) after `afterSeq`.
+   * A child that already reported, with no Job to report, reports a later period with no new task since that report
+   * (woken only by its own work's notices, or resumed by a restart) to no one.
    * Absent, every period counts as a task.
    */
   readonly tasked?: (sessionID: SessionSchema.ID, afterSeq: number) => Effect.Effect<boolean>
+  /**
+   * Fork (report after cancel): the child's durable report mark, the seq of the terminal event whose report its parent
+   * was last given. `set` runs inside that terminal's commit (pure SQL), so the mark and the report's outbox row commit
+   * together and a restart reads what the parent was given. Absent, a mark kept in memory.
+   */
+  readonly told?: {
+    readonly get: (sessionID: SessionSchema.ID) => Effect.Effect<number | undefined>
+    readonly set: (sessionID: SessionSchema.ID, seq: number) => Effect.Effect<void>
+  }
 }
 
 /** Narrow inbox admission so delivery does not depend on the full lifecycle service shape. */
@@ -76,8 +85,22 @@ export const make = (deps: Deps) => {
     periods.delete(sessionID)
   }
 
-  // Fork (quiet reports): children that reported since their last task.
-  const told = new Set<SessionSchema.ID>()
+  // Fork (report after cancel): where the parent was last given a report, durable when the execution gives a store.
+  const toldInMemory = new Map<SessionSchema.ID, number>()
+  const told = deps.told ?? {
+    get: (sessionID: SessionSchema.ID) => Effect.sync(() => toldInMemory.get(sessionID)),
+    set: (sessionID: SessionSchema.ID, seq: number) => Effect.sync(() => void toldInMemory.set(sessionID, seq)),
+  }
+  /**
+   * Fork (report after cancel): whether the child owes its parent a report: it was never reported, or was given a task
+   * after its last report. Every task is answered once, whichever period ends it: a period that ends with its own work
+   * still running (withheld) leaves the task owed for the period that ends after that work, a cancelled report does not
+   * cover a task given after it, and a period woken only by notices or a restart, after the report, owes nothing.
+   */
+  const owed = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
+    const mark = yield* told.get(sessionID)
+    return mark === undefined || deps.tasked === undefined || (yield* deps.tasked(sessionID, mark))
+  })
   // Fork (quiet reports): children whose Job a quiet period kept open, until a later period reports.
   const waiting = new Map<SessionSchema.ID, Deferred.Deferred<void>>()
   const wait = (sessionID: SessionSchema.ID) =>
@@ -299,17 +322,15 @@ export const make = (deps: Deps) => {
     yield* release(sessionID)
     // An automation run's child or a Code Mode agent() child finishes quietly; only a follow-up the parent sent through a Job reports back.
     // A stopped child's later periods, woken by its owner or a stray notice, are not its parent's to hear.
-    // Fork (quiet reports): nor are a child's periods after its report that carry no new task, only its own notices.
-    const tasked =
-      period === undefined || deps.tasked === undefined || (yield* deps.tasked(sessionID, period.startedSeq))
-    if (tasked) told.delete(sessionID)
+    // Fork (quiet reports): nor are a child's periods after its report that carry no new task since it, only its own
+    // notices or a restart's resume (report after cancel: also after a cancelled report, and across a restart).
     if (
       jobState.mode === "none" &&
       (!initial?.parentID ||
         Automation.isRunSession(sessionID) ||
         CodeModeAgents.sessionMarker(sessionID, initial.metadata) !== undefined ||
         (yield* deps.stopped(sessionID)) ||
-        (told.has(sessionID) && !tasked))
+        !(yield* owed(sessionID)))
     ) {
       return {
         commit: () => deps.store.release(sessionID, period?.startedSeq),
@@ -320,7 +341,7 @@ export const make = (deps: Deps) => {
 
     // Runs inside Bus.publish's BEGIN IMMEDIATE transaction: pure flat db.* + Clock only.
     // Never touch Job's SynchronizedRef or open a nested transaction here.
-    const commit = () =>
+    const commit = (seq: number) =>
       Effect.gen(function* () {
         box.postCommit = { type: "none" }
         yield* deps.store.release(sessionID, period?.startedSeq)
@@ -358,6 +379,8 @@ export const make = (deps: Deps) => {
           ...(jobState.mode === "background" ? { startedAt: jobState.startedAt } : {}),
         }
         yield* deps.jobs.recordSubagentReport(report)
+        // Fork (report after cancel): the parent is given this period's report: a task after it is owed a new one.
+        yield* told.set(sessionID, seq)
         box.postCommit = { type: "deliver", report }
       })
 
@@ -366,7 +389,6 @@ export const make = (deps: Deps) => {
         const current = box.postCommit
         if (current.type === "none") return Effect.void
         if (current.type === "cleanup") return deps.jobs.completeBackground(current.notificationID)
-        told.add(sessionID)
         return deliverReport(current.report)
       }),
     )

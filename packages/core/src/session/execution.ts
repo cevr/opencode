@@ -96,6 +96,8 @@ export interface Recovery {
 
 /** The KV key prefix of a stopped Session's mark. */
 const STOPPED = "session.stopped:"
+/** Fork (report after cancel): the KV key prefix of a child's report mark (SubagentReport `told`). */
+const TOLD = "subagent.told:"
 
 /** Routes execution from a Session ID to its selected instance's runner. */
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionExecution") {}
@@ -188,6 +190,11 @@ export const layer = Layer.effect(
             Effect.orDie,
             Effect.map((rows) => rows.length > 0),
           ),
+      told: {
+        get: (sessionID) =>
+          kv.get(TOLD + sessionID).pipe(Effect.map((mark) => (typeof mark === "number" ? mark : undefined))),
+        set: (sessionID, seq) => kv.set(TOLD + sessionID, seq),
+      },
     })
     // One terminal observation of a busy period: the parent's report, committed with the terminal event.
     const settle = Effect.fnUntraced(function* (
