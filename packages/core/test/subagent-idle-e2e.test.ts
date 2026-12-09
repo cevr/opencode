@@ -632,8 +632,8 @@ describe("subagent idle reports end to end", () => {
         expect(reports[0]?.text).toContain(
           `<background-result kind="subagent" sessionID="${childID}" state="completed"`,
         )
-        expect(reports[0]!.text).toContain("Tests green")
-        expect(reports[0]!.text).not.toContain("Started tests")
+        // Fork (report after cancel r2): the answer withheld while the shell ran comes first, then the one its end drew.
+        expect(reports[0]!.text).toContain("Started tests\n\nTests green\n</background-result>")
         expect(reports[0]!.text).not.toContain("Background work still running:")
         expect(yield* h.jobs.pendingBackground).toEqual([])
       }),
@@ -1091,15 +1091,33 @@ type PeriodStep =
   | "end"
   | "restart"
 
-/** What the law expects of a history: the parent's report states in order, and the shells started and ended. */
+/** The answer the child gives to step `index` of a history (its sim says it). */
+const answerOf = (index: number) => `ANSWER_${index}`
+
+/**
+ * What the law expects of a history: the parent's report states in order, the answers each report carries (every
+ * answer the child gave to its unreported task, in order; a cancelled report none), and the shells started and ended.
+ */
 const expectedOf = (history: ReadonlyArray<PeriodStep>) => {
-  const model = { owed: false, running: 0, started: 0, ended: 0, reports: [] as string[] }
+  const model = {
+    owed: false,
+    running: 0,
+    started: 0,
+    ended: 0,
+    reports: [] as string[],
+    answers: [] as string[][],
+    pending: [] as string[],
+  }
   const period = (end: "answer" | "cancel") => {
     if (end === "answer" && model.running > 0) return
-    if (model.owed) model.reports.push(end === "cancel" ? "cancelled" : "completed")
+    if (model.owed) {
+      model.reports.push(end === "cancel" ? "cancelled" : "completed")
+      model.answers.push(end === "cancel" ? [] : model.pending)
+    }
     model.owed = false
+    model.pending = []
   }
-  for (const step of history) {
+  for (const [index, step] of history.entries()) {
     if (step === "end" || step === "restart") {
       if (model.running === 0) continue
       model.ended += model.running
@@ -1107,7 +1125,10 @@ const expectedOf = (history: ReadonlyArray<PeriodStep>) => {
       period("answer")
       continue
     }
+    // A task after the last report starts what the next report carries.
+    if (!model.owed) model.pending = []
     model.owed = true
+    if (!step.includes("cancel")) model.pending = [...model.pending, answerOf(index)]
     if (step.endsWith("-shell")) {
       model.running++
       model.started++
@@ -1181,9 +1202,9 @@ const simText = (content: unknown) =>
     : String(content ?? "")
 
 /**
- * The child's sim model: a task or prompt carries its steps as `do[shell:<file>;hang]`; each step answers one request
- * of the period (a background shell that waits for `<file>`, a reply that never ends, or an answer), and any other
- * input (a notice) is answered. The parent always acknowledges.
+ * The child's sim model: a task or prompt carries its steps as `do[shell:<file>;say:<word>]`; each step answers one
+ * request of the period (a background shell that waits for `<file>`, a reply that never ends, or the answer <word>),
+ * and any other input (a notice, a restart) is acknowledged "noted". The parent always acknowledges.
  */
 const periodSim = (dir: string) => {
   let count = 0
@@ -1206,9 +1227,18 @@ const periodSim = (dir: string) => {
       })
     }
     if (step === "hang") return TestLLM.hangAfter()
-    return TestLLM.text(`answer ${count}`, `answer-${count}`)
+    // An answer the step names, else (a notice, a restart) a plain acknowledgement.
+    if (step.startsWith("say:")) return TestLLM.text(step.slice("say:".length), `answer-${count}`)
+    return TestLLM.text("noted", `answer-${count}`)
   }
 }
+
+/** The answers a report's body carries, one per paragraph, before any list of work still running. */
+const answersIn = (text: string) =>
+  (/^<background-result[^>]*>\n([\s\S]*)\n<\/background-result>$/.exec(text)?.[1] ?? "")
+    .split("\n\nBackground work still running:")[0]!
+    .split("\n\n")
+    .filter((answer) => answer.length > 0)
 
 const until = <A, E, R>(read: Effect.Effect<A, E, R>, ok: (value: A) => boolean, what: string) =>
   read.pipe(
@@ -1291,7 +1321,7 @@ const drivePeriods = Effect.fnUntraced(function* (history: ReadonlyArray<PeriodS
       yield* Effect.scoped(
         Effect.gen(function* () {
           const gate = yield* base.llm.gate()
-          yield* ask(step, "do[say]")
+          yield* ask(step, `do[say:${answerOf(index)}]`)
           yield* gate.started
           yield* Effect.promise(() => Bun.write(files.at(-1)!, "go"))
           // The shell's end is admitted while the turn still runs.
@@ -1314,7 +1344,10 @@ const drivePeriods = Effect.fnUntraced(function* (history: ReadonlyArray<PeriodS
         shells++
         files.push(path.join(base.dir.path, `shell-${shells}`))
       }
-      const steps = [...(shell ? [`shell:shell-${shells}`] : []), ...(step.includes("cancel") ? ["hang"] : [])]
+      const steps = [
+        ...(shell ? [`shell:shell-${shells}`] : []),
+        step.includes("cancel") ? "hang" : `say:${answerOf(index)}`,
+      ]
       const asked = yield* reviewer
       yield* ask(step, `do[${steps.join(";")}]`)
       if (step.includes("cancel")) {
@@ -1335,6 +1368,60 @@ const drivePeriods = Effect.fnUntraced(function* (history: ReadonlyArray<PeriodS
 })
 
 describe("subagent reports over generated histories (report after cancel)", () => {
+  e2e.live(
+    "a period its parent is not to hear never reaches a later report",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* harness()
+        yield* h.llm.serve(periodSim(h.dir.path))
+        const childID = outputSessionID((yield* h.call("call-launch", { prompt: "do[say:FIRST]" })).metadata)
+        yield* waitForReports(h, h.parent.id, 1)
+        yield* h.sessions.wait(childID)
+        // Stopped, the child's owner prompts it: its answer is not its parent's to hear.
+        yield* h.execution.stop(childID)
+        yield* h.sessions.prompt({ sessionID: childID, text: "do[say:QUIET]" })
+        yield* waitForText(h, childID, "QUIET")
+        yield* h.sessions.wait(childID)
+        yield* h.sessions.wait(h.parent.id)
+        expect(yield* deliveredReports(h, h.parent.id)).toHaveLength(1)
+        yield* h.call("call-follow-up", { prompt: "do[say:AFTER]", sessionID: childID })
+        yield* waitForReports(h, h.parent.id, 2)
+        yield* h.sessions.wait(childID)
+        const reports = yield* deliveredReports(h, h.parent.id)
+        expect(reports.map((report) => answersIn(report.text))).toEqual([["FIRST"], ["AFTER"]])
+      }),
+    30_000,
+  )
+
+  e2e.live(
+    "an empty turn after a withheld answer adds nothing: the report reads as that one answer",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* harness()
+        const sim = periodSim(h.dir.path)
+        // The turn the shell's end draws says nothing.
+        yield* h.llm.serve((request) => {
+          const said = request.messages.findLast((message) => message.role === "user")
+          return request.model.id === "reviewer" && !simText(said?.content).includes("do[")
+            ? TestLLM.text("", "empty")
+            : sim(request)
+        })
+        const childID = outputSessionID((yield* h.call("call-launch", { prompt: "do[shell:empty-end;say:ONLY_ANSWER]" })).metadata)
+        yield* waitForText(h, childID, "ONLY_ANSWER")
+        yield* h.sessions.wait(childID)
+        expect(yield* deliveredReports(h, h.parent.id)).toEqual([])
+        yield* Effect.promise(() => Bun.write(path.join(h.dir.path, "empty-end"), "go"))
+        yield* waitForReports(h, h.parent.id, 1)
+        yield* h.sessions.wait(childID)
+        yield* h.sessions.wait(h.parent.id)
+        const reports = yield* deliveredReports(h, h.parent.id)
+        expect(reports.map((report) => report.text)).toEqual([
+          `<background-result kind="subagent" sessionID="${childID}" state="completed" description="review">\nONLY_ANSWER\n</background-result>`,
+        ])
+      }),
+    30_000,
+  )
+
   const histories: ReadonlyArray<readonly [string, ReadonlyArray<PeriodStep>]> = [
     ...namedHistories,
     ...generatedHistories().map((history) => [history.join(", "), history] as const),
@@ -1347,6 +1434,15 @@ describe("subagent reports over generated histories (report after cancel)", () =
           const want = expectedOf(history)
           const got = yield* drivePeriods(history)
           expect(got.reports.map((report) => report.metadata?.state)).toEqual(want.reports)
+          // Each report carries every answer to its task, in order, once: the notice turns' acknowledgements aside.
+          expect(
+            got.reports.map((report) =>
+              report.metadata?.state === "cancelled" ? [] : answersIn(report.text).filter((answer) => answer !== "noted"),
+            ),
+          ).toEqual(want.answers)
+          for (const report of got.reports)
+            if (report.metadata?.state !== "cancelled")
+              for (const answer of answersIn(report.text)) expect(answer).toMatch(/^(ANSWER_\d+|noted)$/)
           expect(new Set(got.reports.map((report) => report.id)).size).toBe(got.reports.length)
           for (const report of got.reports) expect(report.text).not.toContain(SubagentCompletion.NO_TEXT)
           expect(got.notices).toBe(want.ended)
