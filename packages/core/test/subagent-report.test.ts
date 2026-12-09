@@ -786,7 +786,7 @@ describe("SubagentReport outbox", () => {
 
       // Simulated crash right after the terminal publish: the release and outbox row are
       // already durable, and nothing has been admitted for the parent yet.
-      yield* settlement.commit()
+      yield* settlement.commit(1)
       expect(yield* claimValue(database, child)).toBeNull()
       expect(yield* SessionInbox.list(database.db, parent)).toEqual([])
       expect(yield* database.db.select().from(JobTable).all().pipe(Effect.orDie)).toMatchObject([
@@ -831,7 +831,7 @@ describe("SubagentReport outbox", () => {
         run: Effect.never,
       })
       const revertSettlement = yield* report.prepare(revertChild, { type: "succeeded" })
-      yield* revertSettlement.commit()
+      yield* revertSettlement.commit(1)
       yield* revertSettlement.deliver
       expect(yield* SessionInbox.list(database.db, parent)).toHaveLength(2)
       expect(wakes).toEqual([parent])
@@ -879,7 +879,7 @@ describe("SubagentReport outbox", () => {
         if (!afterCommit) {
           yield* database.db.delete(SessionTable).where(eq(SessionTable.id, parent)).run().pipe(Effect.orDie)
         }
-        yield* settlement.commit()
+        yield* settlement.commit(1)
         if (afterCommit) {
           yield* database.db.delete(SessionTable).where(eq(SessionTable.id, parent)).run().pipe(Effect.orDie)
         }

@@ -1210,7 +1210,7 @@ const periodSim = (dir: string) => {
   }
 }
 
-const until = <A>(read: Effect.Effect<A>, ok: (value: A) => boolean, what: string) =>
+const until = <A, E, R>(read: Effect.Effect<A, E, R>, ok: (value: A) => boolean, what: string) =>
   read.pipe(
     Effect.repeat({ until: ok, times: 400, schedule: Schedule.spaced(25) }),
     Effect.flatMap((value) => (ok(value) ? Effect.succeed(value) : Effect.die(new Error(`timed out: ${what}`)))),
