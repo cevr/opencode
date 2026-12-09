@@ -1091,6 +1091,7 @@ export const layer = (options?: Options) =>
         background: Job.Background,
         recovery: Extract<Job.Recovery, { kind: "subagent" }>,
         notices: Notices,
+        archived: ReadonlySet<SessionSchema.ID>,
       ): Effect.fn.Return<Resume | undefined> {
         const child = yield* store.get(recovery.childSessionID)
         if (!child || child.parentID !== recovery.parentSessionID || !(yield* store.get(recovery.parentSessionID))) {
@@ -1105,6 +1106,9 @@ export const layer = (options?: Options) =>
         }
 
         if (yield* execution.isActive(recovery.childSessionID)) return undefined
+        // Fork (shell-lost-at-restart): an archived child takes no restart notice and no turn; its turn settles as a
+        // stop's would, so its parent still gets its one report.
+        if (archived.has(recovery.childSessionID)) return { archived: true }
         if (yield* execution.stopped(recovery.childSessionID)) {
           // A stop the server died inside: no restart notice and no attempt. SubagentJob.restart's recover settles
           // it as the stop would have, through the execution, so its one cancelled report comes from the settlement.
@@ -1178,8 +1182,24 @@ export const layer = (options?: Options) =>
           })
           // Classify before recovering and clean up only afterwards: recovery takes over the Code Mode scripts it can,
           // and what it could not resume is what the dead-worker sweep settles.
+          // Fork (shell-lost-at-restart): the sessions archived at boot, chosen here once for the whole sweep. An
+          // archived session gets nothing from a restart: no restart notice, no resumed turn (its claimed turn settles
+          // as a stop's would, so a parent still gets a child's one report), no notice of a job, a cut call or a
+          // command, and no watch on a command a handoff kept, which is left running in the process daemon unwatched.
+          // Its job rows are acknowledged and its marks cleared, so nothing of this restart is told later, an unarchive
+          // included.
+          const archived = new Set<SessionSchema.ID>()
+          const isArchived = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
+            if (archived.has(sessionID)) return true
+            const session = yield* store.get(sessionID)
+            if (session?.time.archived === undefined) return false
+            archived.add(sessionID)
+            return true
+          })
+          for (const sessionID of yield* store.listSuspended()) yield* isArchived(sessionID)
           const pending: Job.Background[] = []
           const deadPending: Job.Background[] = []
+          const archivedPending: Job.Background[] = []
           for (const background of allPending) {
             const recovery = background.recovery
             const owner = recovery.kind === "subagent" ? recovery.parentSessionID : recovery.sessionID
@@ -1187,7 +1207,16 @@ export const layer = (options?: Options) =>
               (yield* isDeadWorkerTree(owner)) ||
               (recovery.kind === "subagent" && (yield* isDeadWorkerTree(recovery.childSessionID)))
             if (dead) deadPending.push(background)
+            else if (recovery.kind === "subagent") {
+              yield* isArchived(recovery.childSessionID)
+              pending.push(background)
+            } else if (yield* isArchived(owner)) archivedPending.push(background)
             else pending.push(background)
+          }
+          // An archived owner's job rows are acknowledged untold; a Code Mode run's saved state goes with its row.
+          for (const background of archivedPending) {
+            if (background.recovery.kind === "codemode") yield* snapshots.remove(background.id).pipe(Effect.ignore)
+            yield* jobs.completeBackground(background.notificationID)
           }
           // Suspended sessions a dead worker owns: none of their calls can resume, so Code Mode recovery skips them
           // and the sweep below cleans them.
@@ -1218,7 +1247,7 @@ export const layer = (options?: Options) =>
           // are left out: their calls are cleaned below, never resumed.
           const suspended = new Set(
             [...(yield* store.listSuspended()), ...children].filter(
-              (sessionID) => !active.has(sessionID) && !deadSessions.has(sessionID),
+              (sessionID) => !active.has(sessionID) && !deadSessions.has(sessionID) && !archived.has(sessionID),
             ),
           )
           // Fork (RestartWake): a claimed turn takes its notices as steer items when resumed, and one not resumed is owed none.
@@ -1493,7 +1522,7 @@ export const layer = (options?: Options) =>
             Effect.fnUntraced(function* (background) {
               const recovery = background.recovery
               if (recovery.kind !== "subagent" || !(yield* recoverable(background))) return
-              const resume = yield* recoverSubagent(background, recovery, notices)
+              const resume = yield* recoverSubagent(background, recovery, notices, archived)
               if (resume) resumable.push({ background, recovery, resume })
             }),
             { discard: true },
@@ -1522,7 +1551,11 @@ export const layer = (options?: Options) =>
               // A stop the server died inside gets no restart notice and no attempt: recover settles it as the stop
               // would have. The mark is read again at the turn's first drain, so a stop landing after this read holds
               // too, and a new task landing after it (a resume, which removes the mark) runs.
-              const resume = (yield* execution.stopped(sessionID)) ? {} : yield* prepareResume(sessionID)
+              const resume = archived.has(sessionID)
+                ? ({ archived: true } as const)
+                : (yield* execution.stopped(sessionID))
+                  ? {}
+                  : yield* prepareResume(sessionID)
               if (resume) direct.push([sessionID, resume])
             }),
             { discard: true },

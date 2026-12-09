@@ -86,6 +86,12 @@ export interface Recovery {
    * the turn once the budget is spent. Idempotent.
    */
   readonly onRunnable?: Effect.Effect<void, StepFailedError>
+  /**
+   * Fork (shell-lost-at-restart): the Session was archived when the boot found its turn. The turn settles at its first
+   * drain as a stop's would (the user's interruption, claim released, a child's one report to its parent), never
+   * drained: an archived Session takes no turn and receives nothing from a restart.
+   */
+  readonly archived?: true
 }
 
 /** The KV key prefix of a stopped Session's mark. */
@@ -200,6 +206,8 @@ export const layer = Layer.effect(
     const recovering = new Set<SessionSchema.ID>()
     // A recovered waiting turn's deferred budget charge, carried to each drain of its run until the run settles.
     const onRunnable = new Map<SessionSchema.ID, Effect.Effect<void, StepFailedError>>()
+    // Fork (shell-lost-at-restart): recovered turns of Sessions archived at boot, settled as a stop at their first drain.
+    const archivedAtBoot = new Set<SessionSchema.ID>()
     // Why a Session's execution is being interrupted, read from the coordinator once it exists.
     let interruption: (sessionID: SessionSchema.ID) => InterruptReason | undefined = () => undefined
     // Stops a running execution as a user's stop, retiring its doorbells without resuming steering.
@@ -271,7 +279,11 @@ export const layer = Layer.effect(
               // A recovered turn reads the stop mark here, at its first drain, and not before its run starts:
               // a stop that lands before this read is seen, and one after it finds the turn active and
               // interrupts it. Either way the turn settles as the stop's user interruption, never drained.
-              if (force && recovering.delete(sessionID) && (yield* stopped(sessionID))) {
+              if (
+                force &&
+                recovering.delete(sessionID) &&
+                (archivedAtBoot.delete(sessionID) || (yield* stopped(sessionID)))
+              ) {
                 yield* Effect.suspend(() => holder.coordinator?.interrupt(sessionID, "user") ?? Effect.void)
                 return yield* Effect.never
               }
@@ -343,13 +355,16 @@ export const layer = Layer.effect(
         Effect.sync(() => {
           recovering.add(sessionID)
           if (recovery?.onRunnable) onRunnable.set(sessionID, recovery.onRunnable)
+          if (recovery?.archived) archivedAtBoot.add(sessionID)
         }).pipe(
           // A recovered turn continues: queued prompts stay parked until it ends (upstream's `continued`).
           Effect.andThen(coordinator.run(sessionID, { continued: true })),
           // A stop that settled the recovered turn is its outcome, not an interruption of the caller.
           Effect.catchCause((cause) =>
             Cause.hasInterruptsOnly(cause)
-              ? Effect.flatMap(stopped(sessionID), (mark) => (mark ? Effect.void : Effect.failCause(cause)))
+              ? recovery?.archived
+                ? Effect.void
+                : Effect.flatMap(stopped(sessionID), (mark) => (mark ? Effect.void : Effect.failCause(cause)))
               : Effect.failCause(cause),
           ),
         ),

@@ -21,7 +21,9 @@
 //   user's (the one it ran, or that turn resumed after a crash);
 // - the extra boot takes nothing and leaves no mark of these sessions;
 // - after `X` or `P`: unarchived (or left stopped) and booted again, it is still not woken; the next prompt's turn
-//   takes the notice still queued, once.
+//   takes the notice still queued, once;
+// - Fork (shell-lost-at-restart): a sweep that finds the session archived writes nothing to it: a notice it had not
+//   admitted yet is never admitted, by it or a later boot, and the next prompt after an unarchive takes nothing of it.
 import type { FileSystem } from "@opencode/core/filesystem"
 import { Context, Deferred, Effect, Exit, Fiber, Layer, Scope } from "effect"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
@@ -183,6 +185,18 @@ const run = Effect.fnUntraced(function* (id: string, scenario: Scenario) {
         }
     })
 
+  // Notices admitted to their owner's inbox, by any server.
+  const admitted = new Set<string>()
+  const admit = (input: { readonly id?: string; readonly metadata?: Record<string, unknown> }) =>
+    Effect.sync(() => {
+      if (input.id !== undefined && input.metadata?.source === "shell") admitted.add(input.id)
+    })
+  // Fork (shell-lost-at-restart): a sweep that finds the first session archived (the archive before its first step)
+  // takes none of its shells' steps but the acknowledgement of their rows: no mark, no notice.
+  const firstSweep = events.findIndex((event) => /^([MAR]\d+|W)$/.test(event))
+  const archivedAtSweep = events.includes("X") && firstSweep !== -1 && events.indexOf("X") < firstSweep
+  const skipped = (event: Event) =>
+    archivedAtSweep && /^[MA]\d+$/.test(event) && scenario.owners[Number(event.slice(1)) - 1] === 0
   // The first server: every step stops at a gate, and the first session's first drain (the turn) at its check.
   const g = gates()
   const firstScope = yield* Scope.make()
@@ -209,7 +223,8 @@ const run = Effect.fnUntraced(function* (id: string, scenario: Scenario) {
       remove: (key) => g.frozen(kv.remove(key)),
       scan: (options) => (options.prefix === MARK ? g.at("S") : Effect.void).pipe(Effect.andThen(kv.scan(options))),
     },
-    admitted: (input) => (input.metadata?.source === "shell" ? g.at(`A${++counts.A}`) : Effect.void),
+    admitted: (input) =>
+      admit(input).pipe(Effect.andThen(input.metadata?.source === "shell" ? g.at(`A${++counts.A}`) : Effect.void)),
     frozen: g.frozen,
   })
   const execution = Context.get(server, SessionExecution.Service)
@@ -220,7 +235,7 @@ const run = Effect.fnUntraced(function* (id: string, scenario: Scenario) {
       Effect.forkIn(firstScope),
     )
   // Each sweep event lets the sweep on from where it stopped to its next stop; its wake pass stops first at its scan.
-  const stops = ["start", ...events.filter((event) => /^[MAR]\d+$/.test(event)), "S"]
+  const stops = ["start", ...events.filter((event) => /^[MAR]\d+$/.test(event) && !skipped(event)), "S"]
   let at = 0
   const advance = Effect.gen(function* () {
     yield* g.reach(stops[at]!)
@@ -277,6 +292,8 @@ const run = Effect.fnUntraced(function* (id: string, scenario: Scenario) {
       yield* sessions.archive(first)
       marks.quiet = "archive"
       yield* quiet
+    } else if (skipped(event)) {
+      continue
     } else if (event === "W") {
       yield* advance
       yield* g.release("S")
@@ -293,7 +310,12 @@ const run = Effect.fnUntraced(function* (id: string, scenario: Scenario) {
     const jobs = yield* Job.make.pipe(Effect.provideService(Scope.Scope, scope))
     // A turn the dead server held is resumed (upstream's recovery): its drains are that turn's, not a wake.
     const resumed = new Set(yield* store.listSuspended())
-    const context = yield* build(scope, { drain: (sessionID) => take(sessionID, resumed.has(sessionID)), jobs, kv })
+    const context = yield* build(scope, {
+      drain: (sessionID) => take(sessionID, resumed.has(sessionID)),
+      jobs,
+      kv,
+      admitted: admit,
+    })
     const restarted = Context.get(context, SessionExecution.Service)
     yield* Context.get(context, SessionRestart.Service).resumeSuspendedSessions
     for (let round = 0; round < 3; round++) {
@@ -323,7 +345,10 @@ const run = Effect.fnUntraced(function* (id: string, scenario: Scenario) {
       if ((taken.get(notice.id) ?? 0) > 1 || seen.length > 1)
         broken.push(`${notice.id} doubled: taken ${taken.get(notice.id)}, delivered ${seen.length}`)
       if (pending && !quiet) broken.push(`${notice.id} lost: still in the inbox`)
-      if (!pending && seen.length === 0) broken.push(`${notice.id} gone from the inbox and never delivered`)
+      // Fork (shell-lost-at-restart): a sweep that found its owner archived before admitting it owes it nobody.
+      const untold = quiet && marks.quiet === "archive" && !admitted.has(notice.id)
+      if (untold && (pending || seen.length > 0)) broken.push(`${notice.id} reached its owner archived at the sweep`)
+      if (!pending && seen.length === 0 && !untold) broken.push(`${notice.id} gone from the inbox and never delivered`)
     }
   })
   yield* check
@@ -352,7 +377,8 @@ const run = Effect.fnUntraced(function* (id: string, scenario: Scenario) {
     for (const notice of notices) {
       if ((yield* SessionInbox.list(database.db, notice.owner)).some((item) => item.id === notice.id))
         broken.push(`${notice.id} not taken by the next prompt's turn`)
-      if ((taken.get(notice.id) ?? 0) !== 1) broken.push(`${notice.id} taken ${taken.get(notice.id) ?? 0} times`)
+      const owed = !(marks.quiet === "archive" && notice.owner === first && !admitted.has(notice.id))
+      if ((taken.get(notice.id) ?? 0) !== Number(owed)) broken.push(`${notice.id} taken ${taken.get(notice.id) ?? 0} times`)
     }
   }
 
@@ -409,7 +435,7 @@ function build(
     readonly drain: (sessionID: Session.ID) => Effect.Effect<void>
     readonly jobs: Job.Interface
     readonly kv: KV.Interface
-    readonly admitted?: (input: { readonly metadata?: Record<string, unknown> }) => Effect.Effect<void>
+    readonly admitted?: (input: { readonly id?: string; readonly metadata?: Record<string, unknown> }) => Effect.Effect<void>
     // The dead server's wakes, recovers and resumes go nowhere after its crash.
     readonly frozen?: <A, E>(effect: Effect.Effect<A, E>) => Effect.Effect<A, E>
   },

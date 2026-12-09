@@ -429,4 +429,98 @@ describe("shell-lost-at-restart laws over generated histories", () => {
         if (told) expect(reports[0]!.text).toContain("rechecked")
       }),
     )
+  // Law 3 ({archive before the restart, unarchive after}): a session archived before the restart receives no message
+  // and takes no turn across any number of restarts, whatever its shell did; its parent is still told once that it
+  // ended; and once unarchived, its own next prompt finds no stale notice of those restarts.
+  // What reached the session: every message but the end records of its own busy periods (a turn the restart cut
+  // settles as a stop's would, and records that end as any stopped turn does).
+  const received = (sessions: Session.Interface, sessionID: Session.ID) =>
+    sessions.context(sessionID).pipe(Effect.map((messages) => messages.filter((message) => message.type !== "idle").length))
+  const archived = histories
+    .filter((history) => history.fate !== "ended")
+    .flatMap((history) => ([1, 2] as const).map((restarts) => ({ ...history, restarts })))
+  for (const history of archived)
+    it.live(`archived: a ${history.kind} shell, the child ${history.order}, the shell ${history.fate}, ${history.restarts} restart(s)`, () =>
+      Effect.gen(function* () {
+        const { daemon, llm, server, open } = yield* world
+        let release = () => {}
+        const hold =
+          history.kind === "background" && history.order === "mid-turn"
+            ? new Promise<void>((resolve) => (release = resolve))
+            : undefined
+        const seen = { child: [] as string[], held: false }
+        yield* llm.serve((request) => {
+          const all = JSON.stringify(request.messages)
+          const text = last(request)
+          if (!all.includes("You are a subagent")) {
+            if (text.includes("spawn the child"))
+              return TestLLM.toolCall("call-spawn", "subagent", { agent: "general", description: "restart child", prompt: "run job-0" })
+            return TestLLM.text("parent ack", "parent-ack")
+          }
+          seen.child.push(all)
+          if (text.includes("run job-0"))
+            return history.kind === "cell"
+              ? TestLLM.toolCall("call-cell", "cell", { command: COMMAND })
+              : TestLLM.toolCall("call-job-0", "shell", { command: COMMAND, background: true })
+          if (hold && !seen.held) {
+            seen.held = true
+            return Stream.unwrap(Effect.promise(() => hold).pipe(Effect.as(Stream.fromIterable(TestLLM.text("waiting on job-0", "waiting")))))
+          }
+          return TestLLM.text("waiting on job-0", "waiting")
+        })
+
+        const first = yield* Scope.make()
+        const one = yield* server(first)
+        const sessions = Context.get(one, Session.Service)
+        const parent = yield* open(one)
+        yield* cell(Context.get(one, LocationServiceMap.Service).get(parent.location), first)
+        yield* sessions.prompt({ sessionID: parent.id, text: "spawn the child" })
+        yield* until(() => daemon.processes.length === 1)
+        const command = daemon.processes[0]!
+        const childID = (yield* sessions.descendants(parent.id))[0]!.id
+        if (history.order === "idle") {
+          yield* until(() => seen.child.length >= 2)
+          yield* sessions.wait(childID)
+        } else if (hold) yield* until(() => seen.held)
+        yield* sessions.archive(childID)
+        if (history.fate === "survived") expect(yield* Context.get(one, PersistentPty.Service).handoff()).not.toBeNull()
+        yield* Scope.close(first, Exit.void)
+        release()
+        if (history.fate === "killed") daemon.processes.splice(0)
+
+        let restarted = sessions
+        // Read once the first server has written all it will (its cut step), before any restart sweep runs.
+        let before = { messages: 0, turns: 0 }
+        for (const round of Array.from({ length: history.restarts }, (_, index) => index)) {
+          const scope = yield* Scope.make()
+          const two = yield* server(scope)
+          restarted = Context.get(two, Session.Service)
+          yield* cell(Context.get(two, LocationServiceMap.Service).get(parent.location), scope)
+          if (round === 0) before = { messages: yield* received(restarted, childID), turns: seen.child.length }
+          yield* Context.get(two, SessionRestart.Service).resumeSuspendedSessions
+          if (history.fate === "survived" && round === 0) daemon.exit(command.id, 0)
+          // The parent is told once that the child ended, and nothing else runs.
+          yield* synthetic(restarted, parent.id).pipe(
+            Effect.map((messages) => messages.filter((message) => message.metadata?.source === "subagent")),
+            Effect.repeat({ until: (found) => found.length >= 1, times: 400, schedule: Schedule.spaced(25) }),
+          )
+          yield* Effect.sleep(300)
+          yield* restarted.wait(childID)
+          yield* restarted.wait(parent.id)
+          // Law 3: nothing reached the archived child and it ran no turn.
+          expect({ messages: yield* received(restarted, childID), turns: seen.child.length }).toEqual(before)
+          expect((yield* synthetic(restarted, parent.id)).filter((message) => message.metadata?.source === "subagent")).toHaveLength(1)
+          if (round < history.restarts - 1) yield* Scope.close(scope, Exit.void)
+          else yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+        }
+        // Unarchived, its own next prompt carries no notice of those restarts.
+        yield* restarted.unarchive(childID)
+        yield* restarted.prompt({ sessionID: childID, text: "hello again" })
+        yield* restarted.wait(childID)
+        const asked = seen.child.slice(before.turns)
+        expect(asked).toHaveLength(1)
+        expect(asked[0]).not.toContain("server restarted")
+        expect(asked[0]).not.toContain("background-result")
+      }),
+    )
 })
