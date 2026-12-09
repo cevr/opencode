@@ -6,7 +6,7 @@ import type { Context } from "@opencode/plugin/effect/plugin"
 import type { ShellCreateBefore } from "@opencode/plugin/effect/shell"
 import type { Shell as ShellSchema } from "@opencode/schema/shell"
 import type { Tool } from "@opencode/schema/tool"
-import { Cause, Deferred, Duration, Effect, Exit, Fiber, Option, Schema, Stream } from "effect"
+import { Cause, Deferred, Duration, Effect, Exit, Fiber, Option, PlatformError, Schema, Stream } from "effect"
 import { Agent } from "../../agent.js"
 import { Bus } from "../../bus.js"
 import { CodeModeAgents } from "../../codemode/agents.js"
@@ -17,6 +17,7 @@ import { Flag } from "../../flag.js"
 import { Job } from "../../job.js"
 import { KV } from "../../kv.js"
 import { FileAccess } from "../../file-access.js"
+import { Machine } from "../../machine/index.js"
 import { Permission } from "../../permission.js"
 import { RipgrepBinary } from "../../ripgrep/binary.js"
 import { NonNegativeInt } from "../../schema.js"
@@ -29,6 +30,7 @@ import { ShellSelect } from "../../shell/select.js"
 import { ShellInflight } from "../../shell/inflight.js"
 import { ShellResult } from "../../shell/result.js"
 import { ToolOutput } from "../../tool-output.js"
+import { Workspace } from "../../workspace.js"
 import { toolFailure } from "../runtime.js"
 
 export const name = "shell"
@@ -602,6 +604,27 @@ export const Plugin = {
     const flags = yield* Flag.Service
     const ripgrep = yield* RipgrepBinary.Service
 
+    const isPairedMachine = (target: FileAccess.Target) =>
+      target.machine !== undefined && !Workspace.isID(target.machine)
+
+    const validateWorkdir = (target: FileAccess.Target) =>
+      Environment.typeFollowing(target.environment.files, target.absolute).pipe(
+        Effect.catchTag("Environment.NotFound", () =>
+          Effect.fail(
+            new Error(
+              target.machine === undefined
+                ? `Working directory does not exist: ${target.absolute}`
+                : `Working directory does not exist on ${target.machine}: ${target.absolute}`,
+            ),
+          ),
+        ),
+        Effect.flatMap((workdir) =>
+          workdir === "directory"
+            ? Effect.void
+            : Effect.fail(new Error(`Working directory is not a directory: ${target.absolute}`)),
+        ),
+      )
+
     const prepare = Effect.fn("ShellTool.prepare")(function* (
       invocation: ShellCreateBefore,
       context: Tool.Context,
@@ -638,21 +661,11 @@ export const Plugin = {
         (request) => permission.assert({ ...request, ...Permission.invocation(context) }),
         { discard: true },
       )
-      // Approval can outlive the directory, so validate immediately before spawning.
-      const workdir = yield* Environment.typeFollowing(target.environment.files, target.absolute).pipe(
-        Effect.catchTag("Environment.NotFound", () =>
-          Effect.fail(
-            new Error(
-              target.machine === undefined
-                ? `Working directory does not exist: ${target.absolute}`
-                : `Working directory does not exist on ${target.machine}: ${target.absolute}`,
-            ),
-          ),
-        ),
-      )
-      if (workdir !== "directory")
-        return yield* Effect.fail(new Error(`Working directory is not a directory: ${target.absolute}`))
-      return timeout
+      // Local and workspace targets validate the directory upfront so a missing cwd fails before spawning.
+      // Paired machines skip the upfront stat RPC (saving 1 full wire RTT per shell call) because the worker
+      // validates cwd on spawn; we stat only on spawn failure to report the exact directory error.
+      if (!isPairedMachine(target)) yield* validateWorkdir(target)
+      return { timeout, target }
     })
 
     // A background command's end notice carries its final handle: its state and the output since the agent last
@@ -818,6 +831,7 @@ export const Plugin = {
             )
             // The rg the grep and glob tools use, if already there; the shell never downloads it.
             const rg = target.environment.local ? yield* ripgrep.installed : undefined
+            const preparedTarget: { value: FileAccess.Target | undefined } = { value: undefined }
             const info = yield* shell.create(
               {
                 command,
@@ -853,10 +867,28 @@ export const Plugin = {
                     invocation.env[key] = [invocation.env[key], path.dirname(rg)].filter(Boolean).join(path.delimiter)
                   }
                   // Asking for permission can take a while; a stop then ends the call before any command starts.
-                  finalTimeout = yield* restore(
+                  const prepared = yield* restore(
                     Effect.raceFirst(prepare(invocation, context, { cwd, target }), stoppedBeforeStart),
                   )
+                  finalTimeout = prepared.timeout
+                  preparedTarget.value = prepared.target
                 }),
+            ).pipe(
+              Effect.catchTag("AppProcessError", (error) => {
+                const remote = preparedTarget.value
+                const cause = PlatformError.isPlatformError(error.cause) ? error.cause.reason.cause : error.cause
+                if (
+                  remote === undefined ||
+                  !isPairedMachine(remote) ||
+                  cause instanceof Machine.NotSent ||
+                  cause instanceof Machine.Unknown
+                )
+                  return Effect.fail(error)
+                return restore(Effect.raceFirst(validateWorkdir(remote), stoppedBeforeStart)).pipe(
+                  Effect.catchTag("Environment.Failed", () => Effect.fail(error)),
+                  Effect.andThen(Effect.fail(error)),
+                )
+              }),
             )
             yield* context.progress({ shellID: info.id })
 

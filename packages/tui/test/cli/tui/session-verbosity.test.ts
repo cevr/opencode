@@ -239,7 +239,7 @@ test("execute counts its nested calls instead of itself", () => {
       metadata: {
         toolCalls: [
           { tool: "read", status: "completed" },
-          { tool: "read", status: "completed" },
+          { tool: "read", status: "interrupted" },
           { tool: "custom.lookup", status: "error" },
           { tool: "custom.slow", status: "running" },
         ],

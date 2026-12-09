@@ -805,6 +805,14 @@ describe("ShellTool conditional process substitution", () => {
       "bash",
     ))
 
+  // `wait` on a process substitution's $! needs Bash 4.4; macOS's /bin/bash 3.2 reports it is not a child.
+  const bash = Bun.which("bash")
+  const waitTest =
+    bash &&
+    Number(Bun.spawnSync([bash, "-c", "echo $(( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] ))"]).stdout.toString()) >=
+      404
+      ? test
+      : permissionIt.live.skip
   for (const reply of ["reject", "always"] as const) {
     // A reject never runs the command, so it needs no wait.
     const run = reply === "reject" ? test : waitTest

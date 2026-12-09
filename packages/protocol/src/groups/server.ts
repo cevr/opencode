@@ -1,6 +1,6 @@
 import { Schema } from "effect"
 import { HttpApiEndpoint, HttpApiGroup, OpenApi } from "effect/http-api"
-import { UnauthorizedError } from "../errors.js"
+import { ForbiddenError, UnauthorizedError } from "../errors.js"
 
 export const ServerInfo = Schema.Struct({
   version: Schema.String,
@@ -58,6 +58,7 @@ export const ServerGroup = HttpApiGroup.make("server.server")
   .add(
     HttpApiEndpoint.post("server.pair", "/api/pair", {
       success: PairingCode,
+      error: ForbiddenError,
     }).annotateMerge(
       OpenApi.annotations({
         identifier: "server.pair",
@@ -70,7 +71,7 @@ export const ServerGroup = HttpApiGroup.make("server.server")
     HttpApiEndpoint.get("server.connect", PAIRING_CONNECT_PATH, {
       params: { code: Schema.String },
       success: PairingSession,
-      error: UnauthorizedError,
+      error: [UnauthorizedError, ForbiddenError],
     }).annotateMerge(
       OpenApi.annotations({
         identifier: "server.connect",
