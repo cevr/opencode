@@ -17,7 +17,9 @@ import { SessionRunner } from "./runner/index.js"
 import { SessionSchema } from "./schema.js"
 import { SessionStore } from "./store.js"
 import { SessionMessageTable } from "./sql.js"
-import { and, eq, gt } from "drizzle-orm"
+import { and, asc, eq, gt } from "drizzle-orm"
+import { SubagentCompletion } from "./subagent-completion.js"
+import { SessionHistory } from "./history.js"
 import { SessionSynthetic } from "./synthetic.js"
 import { toSessionError } from "./to-session-error.js"
 import { ExternalAgent } from "../external-agent.js"
@@ -190,6 +192,46 @@ export const layer = Layer.effect(
             Effect.orDie,
             Effect.map((rows) => rows.length > 0),
           ),
+      answers: (sessionID, afterSeq) =>
+        Effect.gen(function* () {
+          const task = yield* db
+            .select({ seq: SessionMessageTable.seq })
+            .from(SessionMessageTable)
+            .where(
+              and(
+                eq(SessionMessageTable.session_id, sessionID),
+                eq(SessionMessageTable.type, "user"),
+                afterSeq === undefined ? undefined : gt(SessionMessageTable.seq, afterSeq),
+              ),
+            )
+            .orderBy(asc(SessionMessageTable.seq))
+            .limit(1)
+            .get()
+            .pipe(Effect.orDie)
+          if (!task) return []
+          const rows = yield* db
+            .select()
+            .from(SessionMessageTable)
+            .where(
+              and(
+                eq(SessionMessageTable.session_id, sessionID),
+                eq(SessionMessageTable.type, "assistant"),
+                gt(SessionMessageTable.seq, task.seq),
+              ),
+            )
+            .orderBy(asc(SessionMessageTable.seq))
+            .all()
+            .pipe(Effect.orDie)
+          // Each answer the child gave (a finished reply that called no tool), as a single-turn report reads its last.
+          return (yield* SessionHistory.decodeMessageRows(db, rows).pipe(Effect.orDie)).flatMap((message) =>
+            message.type === "assistant" &&
+            message.time.completed !== undefined &&
+            message.error === undefined &&
+            message.finish !== "tool-calls"
+              ? [SubagentCompletion.text(message)].filter((text) => text !== SubagentCompletion.NO_TEXT)
+              : [],
+          )
+        }),
       told: {
         get: (sessionID) =>
           kv.get(TOLD + sessionID).pipe(Effect.map((mark) => (typeof mark === "number" ? mark : undefined))),

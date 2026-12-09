@@ -50,9 +50,16 @@ export type Deps = {
   readonly tasked?: (sessionID: SessionSchema.ID, afterSeq: number) => Effect.Effect<boolean>
   /**
    * Fork (report after cancel): the child's durable report mark, the seq of the terminal event whose report its parent
-   * was last given. `set` runs inside that terminal's commit (pure SQL), so the mark and the report's outbox row commit
+   * was last given (r2: or of the last period settled as not its parent's to hear). `set` runs inside that terminal's commit (pure SQL), so the mark and the report's outbox row commit
    * together and a restart reads what the parent was given. Absent, a mark kept in memory.
    */
+  /**
+   * Fork (report after cancel r2): the text of each answer the child gave to the task its parent has not yet been
+   * answered on, in order: from the first task (a user message) after `afterSeq` (the report mark: the period last
+   * reported, or settled as not its parent's to hear), or from its first task when it has none. An answer is a finished reply that called no tool; one without text is left out. Absent, a
+   * report carries its period's last answer only.
+   */
+  readonly answers?: (sessionID: SessionSchema.ID, afterSeq: number | undefined) => Effect.Effect<ReadonlyArray<string>>
   readonly told?: {
     readonly get: (sessionID: SessionSchema.ID) => Effect.Effect<number | undefined>
     readonly set: (sessionID: SessionSchema.ID, seq: number) => Effect.Effect<void>
@@ -68,6 +75,9 @@ export type Inbox = {
     readonly commit?: Bus.PublishOptions["commit"]
   }) => Effect.Effect<unknown, SessionInbox.LifecycleConflict>
 }
+
+/** Fork (report after cancel r2): what separates the turns of one report: a blank line. */
+export const ANSWER_JOIN = "\n\n"
 
 type PostCommit =
   | { readonly type: "none" }
@@ -123,6 +133,12 @@ export const make = (deps: Deps) => {
   ): Effect.fn.Return<{ readonly status: Exclude<Job.Status, "running">; readonly body: string } | undefined> {
     if (outcome.type === "failed") return { status: "error", body: outcome.error.message }
     if (outcome.type === "interrupted") return { status: "cancelled", body: "Subagent cancelled" }
+    // Fork (report after cancel r2): every unreported answer of the task, so an answer withheld while the child's own
+    // work ran is not replaced by what its end's notice drew. One answer reads as before.
+    if (deps.answers) {
+      const turns = yield* deps.answers(sessionID, yield* told.get(sessionID))
+      if (turns.length > 0) return { status: "completed", body: turns.join(ANSWER_JOIN) }
+    }
     // A corrupt message row must not abort the release or skip the outbox row.
     const assistant = yield* deps.store.lastAssistantAfter({ sessionID, afterSeq: startedSeq }).pipe(Effect.result)
     if (Result.isFailure(assistant)) return { status: "error", body: assistant.failure.message }
@@ -333,7 +349,12 @@ export const make = (deps: Deps) => {
         !(yield* owed(sessionID)))
     ) {
       return {
-        commit: () => deps.store.release(sessionID, period?.startedSeq),
+        // Fork (report after cancel r2): a child's period its parent is not to hear is settled all the same: the next
+        // report carries only answers to tasks given after it.
+        commit: (seq: number) =>
+          deps.store
+            .release(sessionID, period?.startedSeq)
+            .pipe(Effect.andThen(initial?.parentID ? told.set(sessionID, seq) : Effect.void)),
         deliver: Effect.void,
       }
     }
