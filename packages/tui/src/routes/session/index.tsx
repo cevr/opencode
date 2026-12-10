@@ -156,7 +156,7 @@ import {
   toolDisplay,
   useRowGutter,
 } from "./message-parts"
-import { defaultVerbosity, type GroupKind, type SessionEntry } from "./grouping/session"
+import { defaultVerbosity, groupOpen, type ActivityFold, type GroupKind, type SessionEntry } from "./grouping/session"
 import { SessionGroupView, type GapRow, type ToolRef } from "./group-view"
 import { createSessionGallery, galleryMessages, inPart } from "./gallery"
 import { useEntryAnchor } from "./anchor-view"
@@ -340,10 +340,9 @@ export function Session(props: {
     () => (config.session?.grouping ?? plugins.layout().transcript?.grouping) !== "none",
   )
   const verbosity = createMemo(() => config.session?.verbosity ?? defaultVerbosity)
-  // High opens exploration and instruction summaries by default; everything else starts collapsed.
+  const activityFold = (): ActivityFold => plugins.layout().transcript?.fold?.() ?? "collapsed"
   const groupExpanded = (groupID: string, kind: GroupKind) =>
-    sessionTabs.groupExpanded(sessionID, groupID) ??
-    (verbosity() === "high" && (kind === "exploration" || kind === "instructions"))
+    groupOpen(sessionTabs.groupExpanded(sessionID, groupID), kind, verbosity(), activityFold())
   const groupedKind = (kind: GroupKind) =>
     kind === "reasoning" ? thinkingMode() === "hide" : kind === "exploration" ? groupExploration() : true
 
@@ -1971,6 +1970,7 @@ export function Session(props: {
       value={{
         anchors,
         groupExpanded,
+        activityFold,
         setGroupExpanded: (id, expanded, anchor) => {
           // A group that ends the transcript would open off screen while the reader follows the bottom.
           const last = rows.findLast((row) => row.type !== "assistant-footer" && row.type !== "turn-usage")

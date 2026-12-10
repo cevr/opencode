@@ -716,6 +716,12 @@ export interface Layout {
     readonly grouping?: "auto" | "none"
     /** Whether reasoning shows in full. The host default is "hide". */
     readonly thinking?: "show" | "hide"
+    /**
+     * How much of a low-verbosity activity row shows, read as it draws: "collapsed" (the host default) one
+     * summary; "thoughts" each thought in place and the calls between two thoughts one summary each; "open"
+     * every row. A row the reader opened or closed keeps that.
+     */
+    readonly fold?: () => "collapsed" | "thoughts" | "open"
   }
 }
 

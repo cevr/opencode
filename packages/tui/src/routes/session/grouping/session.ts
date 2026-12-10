@@ -30,6 +30,20 @@ export type SessionGroup = {
 /** Experimental transcript detail; undefined selects the default production rules. */
 export type Verbosity = "low" | "medium" | "high"
 export const defaultVerbosity: Verbosity = "low"
+/** How much of a closed low-verbosity activity group shows: one summary, its thoughts in place, or every row. */
+export type ActivityFold = "collapsed" | "thoughts" | "open"
+
+/**
+ * Whether a group draws open: as the reader left it, else by default. High opens exploration and instruction
+ * groups, the "open" fold activity groups; the rest start collapsed.
+ */
+export function groupOpen(stored: boolean | undefined, kind: GroupKind, verbosity: Verbosity, fold: ActivityFold) {
+  return (
+    stored ??
+    ((verbosity === "high" && (kind === "exploration" || kind === "instructions")) ||
+      (kind === "activity" && fold === "open"))
+  )
+}
 
 export type SessionRow = SessionEntry | SessionGroup
 

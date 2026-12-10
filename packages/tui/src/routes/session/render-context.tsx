@@ -7,7 +7,7 @@ import type { ThinkingMode } from "../../context/thinking"
 import type { MediaItem } from "../../component/media/model"
 import type { createTimelineAnchors } from "./anchors"
 import type { FindMatch, FindPart } from "./find"
-import type { GroupKind } from "./grouping/session"
+import type { ActivityFold, GroupKind } from "./grouping/session"
 
 export type PendingAction = "steer" | "queue" | "cancel"
 
@@ -27,6 +27,8 @@ export const context = createContext<{
   /** An anchor keeps its viewport row through the layout change the toggle causes. */
   setGroupExpanded: (groupID: string, expanded: boolean, anchor?: Renderable | null) => void
   thinkingMode: () => ThinkingMode
+  /** How much of a closed activity group shows (the plugin layout's `transcript.fold`); unset, "collapsed". */
+  activityFold?: () => ActivityFold
   markdownMode: () => "source" | "rendered"
   groupExploration: () => boolean
   diffWrapMode: () => "word" | "none"

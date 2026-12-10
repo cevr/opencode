@@ -204,8 +204,15 @@ function GroupContent(props: GroupProps) {
 
 /** Low verbosity: one summary for a run of tools, thoughts and instruction loads. */
 function ActivityGroup(props: GroupProps) {
+  const ctx = use()
   const theme = useTheme()
   const disclosure = useDisclosure(props)
+  // At the "thoughts" fold a closed group draws each thought in place, the rows between two thoughts one group each.
+  const split = createMemo(() =>
+    !disclosure.expanded() && ctx.activityFold?.() === "thoughts"
+      ? thoughtSegments(props.node, props.message)
+      : undefined,
+  )
   const [hover, setHover] = createSignal(false)
   const entries = createMemo(() => descendants(props.node))
   const summary = createMemo(() => summarizeActivity(props.node, props.message, props.pending, props.completed))
@@ -219,7 +226,8 @@ function ActivityGroup(props: GroupProps) {
   )
   return (
     <GroupAnchor groupID={disclosure.id()} active={summary().label !== ""}>
-      <Show when={summary().label}>
+      <Show when={split()}>{(nodes) => <Children {...props} nodes={nodes()} mode="normal" />}</Show>
+      <Show when={!split() && summary().label}>
         <InlineToolRow
           icon={disclosure.expanded() ? "−" : "+"}
           color={hover() ? theme.text.base : theme.text.muted}
@@ -242,6 +250,32 @@ function ActivityGroup(props: GroupProps) {
       <PendingEntries {...props} entries={entries()} />
     </GroupAnchor>
   )
+}
+
+/**
+ * An activity group's rows split at its thoughts: each run of thoughts apart, each run of other rows between two
+ * of them an activity group of its own, which holds no thought and so draws as one summary. None without a thought.
+ */
+function thoughtSegments(node: Extract<SessionNode, { type: "group" }>, message: Renderers["message"]) {
+  const words = (entry: SessionEntry) => {
+    const item = entry.type === "part" ? message(entry.ref.messageID) : undefined
+    const part = item?.type === "assistant" && entry.type === "part" ? resolvePart(item, entry.ref.partID) : undefined
+    return part?.type === "reasoning" && reasoningContent(part) !== ""
+  }
+  const thought = (child: SessionNode) =>
+    child.type === "group" &&
+    child.kind === "reasoning" &&
+    child.children.some((each) => each.type === "entry" && words(each.entry))
+  if (!node.children.some(thought)) return
+  return node.children.reduce<SessionNode[]>((segments, child) => {
+    const last = segments.at(-1)
+    if (thought(child) || last?.type !== "group" || last.kind !== "activity")
+      return [
+        ...segments,
+        thought(child) ? child : { type: "group", kind: "activity", size: child.size, children: [child] },
+      ]
+    return [...segments.slice(0, -1), { ...last, size: last.size + child.size, children: [...last.children, child] }]
+  }, [])
 }
 
 /** Consecutive instruction loads, summarized by the number of distinct files. */
