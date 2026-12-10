@@ -136,7 +136,9 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
       )
     }
     // Automations run from any server process (`service`, `opencode serve`, or `--standalone`); the table holds all their state.
-    yield* Effect.forkIn(Context.get(context, Automation.Service).run, applicationScope)
+    // Fork: the scheduler runs in the context the routes get, so a simulated server's clock (routes.ts provides it in
+    // that context) drives its due times and sleeps; a real server's context holds no Clock, so it keeps the real one.
+    yield* Effect.forkIn(Context.get(context, Automation.Service).run.pipe(Effect.provide(context)), applicationScope)
     // Likewise the one-time session search build, once a location has sqlite_fts on.
     yield* Effect.forkIn(Context.get(context, SessionSearchBuild.Service).run, applicationScope)
     const boundAddress = bound.server.address()
