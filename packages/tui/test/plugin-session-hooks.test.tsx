@@ -253,6 +253,29 @@ test("a plugin claims completion notices, and layout rules see notices as their 
   expect(frame).not.toContain("Worker finished")
 })
 
+test("a plugin claims the other notices, and completions keep the host's row", async () => {
+  const notice = (id: string, created: number, metadata: Record<string, unknown>, description: string) => ({
+    type: "synthetic",
+    id,
+    text: "Notice",
+    description,
+    metadata,
+    time: { created },
+  })
+  // Newest first, as the server pages them.
+  const history = [
+    notice("msg_goal", 6, { source: "goal" }, "Goal updated"),
+    notice("msg_done", 5, { source: "subagent", state: "completed", agent: "worker", childID: "ses_b" }, "Fix b"),
+    ...messages,
+  ]
+  await using app = await openSession("notice-row", history)
+  await app.ready
+  const frame = await waitForHighlightedFrame(app, (frame) => frame.includes("Notice claimed: msg_goal") && frame.includes("Worker finished"))
+  // The goal notice is the plugin's; the completion keeps the host's own row.
+  expect(frame).not.toContain("Goal updated")
+  expect(frame).toContain("Fix b")
+})
+
 test("a layout gutter starts every host row, a notice's glyph and prose alike, in one column", async () => {
   const goal = { type: "synthetic", id: "msg_goal", text: "Notice", description: "Goal updated", metadata: { source: "goal" }, time: { created: 6 } }
   await using app = await openSession("row-gutter", [goal, ...messages])

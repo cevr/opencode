@@ -2815,14 +2815,16 @@ function SessionNoticeMessageV2(props: { message: SessionMessageInfo }) {
     <Show
       when={completion()}
       fallback={
-        <InlineToolRow
-          icon={source() === "goal" ? "◎" : source() === "mail" ? "✉" : "◈"}
-          color={theme.text.muted}
-          pending="Notice"
-          complete={true}
-        >
-          {text()}
-        </InlineToolRow>
+        <Slot path="session.message.notice" input={{ sessionID: ctx.sessionID, messageID: props.message.id }}>
+          <InlineToolRow
+            icon={source() === "goal" ? "◎" : source() === "mail" ? "✉" : "◈"}
+            color={theme.text.muted}
+            pending="Notice"
+            complete={true}
+          >
+            {text()}
+          </InlineToolRow>
+        </Slot>
       }
     >
       <Slot path="session.message.completion" input={{ sessionID: ctx.sessionID, messageID: props.message.id }}>

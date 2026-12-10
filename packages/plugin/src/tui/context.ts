@@ -366,6 +366,8 @@ export interface SlotMap {
   readonly "session.message.assistant.footer": SessionMessageInput
   /** A background subagent's or shell's completion notice (`↳ Subagent finished · …`). */
   readonly "session.message.completion": SessionMessageInput
+  /** Any other notice another program put in the session (`◈ …`, a goal's `◎`, mail's `✉`): one row. */
+  readonly "session.message.notice": SessionMessageInput
   /** A compaction: its rule, label and usage, then its summary or its error. */
   readonly "session.message.compaction": SessionMessageInput
   readonly "session.part.text": SessionPartInput
