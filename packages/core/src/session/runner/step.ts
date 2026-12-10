@@ -29,6 +29,13 @@ import { SessionRunnerModel } from "./model.js"
 import { createStreamEventPublisher } from "./publish-stream-event.js"
 import { SessionRunnerRetry } from "./retry.js"
 
+/**
+ * Fork (marked answer): the tool result metadata key that ends the turn when it is `true` (a plugin's execute.after sets
+ * it, e.g. on a second look at running work that has nothing new): the turn ends once that result is recorded, as the
+ * `endsTurnTool`'s does.
+ */
+export const TURN_ENDS = "turnEnds"
+
 export type Outcome = Data.TaggedEnum<{
   Completed: { readonly needsContinuation: boolean }
   Retry: {
@@ -170,6 +177,9 @@ export const make = Effect.gen(function* () {
                 Effect.flatMap(toolOutput.truncate),
                 Effect.flatMap((outcome) => {
                   if (input.endsTurnTool !== undefined && event.name === input.endsTurnTool) endsTurn = true
+                  // Fork (marked answer): a result a plugin's execute.after marked `turnEnds: true` ends the turn too; the
+                  // Session's background work then resumes it, as any idle Session's.
+                  if (outcome.metadata?.[TURN_ENDS] === true) endsTurn = true
                   return publisher.toolExecution(event.id, event.name, outcome)
                 }),
                 Effect.catchTag("Tool.Error", (error) =>

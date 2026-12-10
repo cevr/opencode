@@ -166,6 +166,94 @@ for (const fixture of [
   )
 }
 
+// Fork (marked answer): a tool result whose metadata carries `turnEnds: true` ends the turn once recorded, as the
+// endsTurnTool's does; without it, or with any other value, the step continues as before.
+for (const fixture of [
+  { name: "true", metadata: { turnEnds: true }, ends: true },
+  { name: "absent", metadata: undefined, ends: false },
+  { name: "false", metadata: { turnEnds: false }, ends: false },
+  { name: "a string", metadata: { turnEnds: "still running" }, ends: false },
+  { name: "1", metadata: { turnEnds: 1 }, ends: false },
+] as const) {
+  it.effect(`a tool result marked turnEnds ${fixture.name} ${fixture.ends ? "ends" : "does not end"} the turn`, () =>
+    Effect.gen(function* () {
+      const db = (yield* Database.Service).db
+      const llm = yield* TestLLM.Test
+      const sessionID = Session.ID.create()
+      const assistantMessageID = SessionMessage.ID.create()
+      const steps = yield* SessionStep.make.pipe(
+        Effect.provide(
+          Layer.mock(Snapshot.Service)({
+            capture: () => Effect.succeed(Snapshot.ID.make("same")),
+            files: () => Effect.succeed([]),
+          }),
+        ),
+      )
+      yield* db
+        .insert(ProjectTable)
+        .values({ id: Project.ID.global, worktree: AbsolutePath.make("/project"), sandboxes: [] })
+        .onConflictDoNothing()
+        .run()
+      yield* db
+        .insert(SessionTable)
+        .values({ id: sessionID, project_id: Project.ID.global, slug: "step", directory: "/project", version: "test" })
+        .run()
+      const model = SessionRunnerModel.resolved(
+        LanguageModel.make({
+          id: "test-model",
+          provider: "test",
+          api: ChatCompletions.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }),
+        }),
+        {
+          capabilities: { tools: true, input: ["text"], output: ["text"] },
+          limit: { context: 100_000, output: 1_000 },
+          cost: [
+            {
+              input: Money.USDPerMillionTokens.make(1),
+              output: Money.USDPerMillionTokens.make(1),
+              cache: { read: Money.USDPerMillionTokens.make(1), write: Money.USDPerMillionTokens.make(1) },
+            },
+          ],
+        },
+      )
+      yield* llm.push(
+        TestLLM.complete(
+          { reason: "tool-calls", usage: { inputTokens: 1, outputTokens: 1 } },
+          StreamEvent.toolCall({ id: "call-look", name: "shell", input: {} }),
+        ),
+      )
+      const result = yield* steps.attempt({
+        isLocationClosed: () => false,
+        sessionID,
+        assistantMessageID,
+        agent: Agent.defaultID,
+        model,
+        prepared: {
+          retry: () => Effect.void,
+          request: ai.request({ model: model.model, prompt: "Look again" }),
+          options: {},
+          executeTool: () =>
+            Effect.succeed({
+              content: [{ type: "text" as const, text: "still running" }],
+              ...(fixture.metadata === undefined ? {} : { metadata: fixture.metadata }),
+            }),
+        },
+        retry: () => Effect.succeed({ retry: false }),
+        recoverContinuation: true,
+        recoverOverflow: Effect.succeed(false),
+        recoverSignature: Effect.succeed(false),
+      })
+      expect(result).toEqual(SessionStep.Outcome.Completed({ needsContinuation: !fixture.ends }))
+      // The result is recorded before the turn ends.
+      const [message] = yield* SessionHistory.withParts(
+        db,
+        yield* db.select().from(SessionMessageTable).where(eq(SessionMessageTable.id, assistantMessageID)).all(),
+      )
+      expect(message?.data).toMatchObject({ content: [{ type: "tool", state: { status: "completed" } }] })
+    }),
+  )
+}
+
 it.effect("records the cost the endpoint reports instead of the catalog price", () =>
   Effect.gen(function* () {
     const db = (yield* Database.Service).db
