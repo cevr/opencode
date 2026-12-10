@@ -270,10 +270,12 @@ const layer = Layer.effect(
                   const state = yield* begin
                   const selected = yield* prepareContext(sessionID, state.route)
                   // Delivery re-plans after preparation; only a fresh turn's entry may take a queued prompt.
+                  // Fork (held notices): a boundary outside a running turn starts one; held notices ride with it.
                   const promoted = yield* inbox.promote(
                     sessionID,
                     entering && at._tag !== "Continue" ? promotable : "steer",
                     hooks,
+                    at._tag !== "Continue",
                   )
                   // A control admitted during context preparation owns this boundary.
                   if (promoted === undefined) return undefined

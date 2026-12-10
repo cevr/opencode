@@ -9115,4 +9115,142 @@ describe("SessionRunnerLLM", () => {
     if (!(defect instanceof Error)) return
     expect(defect.message).toBe("Tool input delta before start: call-1")
   })
+
+  // Fork (held notices): a child's "ended its turn, still waiting on its own work" notice starts no turn and steers
+  // none; it rides with the next turn other input starts, at most the latest one per child, and that child's own
+  // news (report, failure, cancellation, question) drops it (mods' subagents/child-wake.ts).
+  const admitWaiting = (s: Scenario, child: string, text: string) =>
+    s.sessionInbox.admit({
+      id: SessionMessage.ID.create(),
+      sessionID,
+      item: {
+        type: "synthetic",
+        payload: SessionInbox.SyntheticPayload.make({
+          text,
+          description: "Child",
+          metadata: { source: "subagent-waiting", childID: child, state: "waiting" },
+        }),
+        delivery: "steer",
+      },
+    })
+  const admitNews = (s: Scenario, child: string, source: string, state: string, text: string) =>
+    s.sessionInbox.admit({
+      id: SessionMessage.ID.create(),
+      sessionID,
+      item: {
+        type: "synthetic",
+        payload: SessionInbox.SyntheticPayload.make({
+          text,
+          description: "Child",
+          metadata: { source, childID: child, state },
+        }),
+        delivery: "steer",
+      },
+    })
+  const allUserTexts = (s: Scenario) => s.requests.flatMap((request) => userTexts(request))
+  // A wake: the unforced drain the Session's doorbell runs (an explicit resume forces a step).
+  const wake = Effect.gen(function* () {
+    const runner = yield* SessionRunner.Service
+    return yield* runner.drain({ sessionID, at: { _tag: "Fresh", forced: false } })
+  })
+
+  scenario("a held waiting notice alone starts no turn", function* (s) {
+    yield* admitWaiting(s, "ses_child_a", "Child a is waiting")
+    yield* wake
+    expect(s.requests).toHaveLength(0)
+    expect((yield* s.inbox).map((item) => item.type)).toEqual(["synthetic"])
+  })
+
+  scenario("a held waiting notice rides with the owner's next prompt, before it", function* (s) {
+    yield* admitWaiting(s, "ses_child_a", "Child a is waiting")
+    yield* s.llm.push(TestLLM.text("Answer", "text-held-owner"))
+    yield* s.runPrompt("Owner prompt")
+    expect(s.requests).toHaveLength(1)
+    const texts = userTexts(s.requests[0]!)
+    expect(texts.indexOf("Child a is waiting")).toBeGreaterThanOrEqual(0)
+    expect(texts.indexOf("Child a is waiting")).toBeLessThan(texts.indexOf("Owner prompt"))
+    expect(yield* s.inbox).toEqual([])
+  })
+
+  scenario("two notices of a child: only the latest rides, with another child's", function* (s) {
+    yield* admitWaiting(s, "ses_child_a", "Child a waiting first")
+    yield* admitWaiting(s, "ses_child_b", "Child b waiting")
+    yield* admitWaiting(s, "ses_child_a", "Child a waiting again")
+    yield* wake
+    expect(s.requests).toHaveLength(0)
+    yield* s.llm.push(TestLLM.text("Answer", "text-held-two"))
+    yield* s.runPrompt("Owner prompt")
+    const texts = userTexts(s.requests[0]!)
+    expect(texts).not.toContain("Child a waiting first")
+    expect(texts).toContain("Child a waiting again")
+    expect(texts).toContain("Child b waiting")
+    expect(texts.indexOf("Child b waiting")).toBeLessThan(texts.indexOf("Child a waiting again"))
+    expect(yield* s.inbox).toEqual([])
+  })
+
+  for (const [kind, source, state] of [
+    ["report", "subagent", "completed"],
+    ["failure", "subagent", "error"],
+    ["cancellation", "subagent", "cancelled"],
+    ["question", "question", "asked"],
+  ] as const) {
+    scenario(`a child's ${kind} after its held notice wakes the turn and drops the notice`, function* (s) {
+      yield* admitWaiting(s, "ses_child_a", "Child a is waiting")
+      yield* admitWaiting(s, "ses_child_b", "Child b is waiting")
+      yield* admitNews(s, "ses_child_a", source, state, `Child a ${kind}`)
+      yield* s.llm.push(TestLLM.text("Answer", `text-held-${kind}`))
+      yield* wake
+      expect(s.requests).toHaveLength(1)
+      const texts = userTexts(s.requests[0]!)
+      expect(texts).toContain(`Child a ${kind}`)
+      expect(texts).not.toContain("Child a is waiting")
+      // Another child's held notice rides with that wake.
+      expect(texts).toContain("Child b is waiting")
+      expect(yield* s.inbox).toEqual([])
+    })
+  }
+
+  scenario("a held notice admitted mid-turn steers no running turn and waits for the next one", function* (s) {
+    yield* s.admit("Work")
+    yield* s.llm.push(
+      TestLLM.toolCall("call-held-mid", "echo", { text: "working" }),
+      TestLLM.text("Done", "text-held-mid-done"),
+    )
+    const tools = yield* s.blockTools()
+    const run = yield* s.resume.pipe(Effect.forkChild)
+    yield* tools.started
+    yield* admitWaiting(s, "ses_child_a", "Child a is waiting")
+    yield* tools.release
+    yield* Fiber.join(run)
+    yield* s.session.wait(sessionID)
+    // The turn ran its two steps and ended: the notice joined neither and started no third.
+    expect(s.requests).toHaveLength(2)
+    expect(allUserTexts(s)).not.toContain("Child a is waiting")
+    expect((yield* s.inbox).map((item) => item.type)).toEqual(["synthetic"])
+    yield* s.llm.push(TestLLM.text("Answer", "text-held-mid-next"))
+    yield* s.runPrompt("Next")
+    expect(s.requests).toHaveLength(3)
+    expect(userTexts(s.requests[2]!)).toContain("Child a is waiting")
+    expect(yield* s.inbox).toEqual([])
+  })
+
+  scenario("a held notice does not ride with a steer into a running turn", function* (s) {
+    yield* s.admit("Work")
+    yield* s.llm.push(
+      TestLLM.toolCall("call-held-steer", "echo", { text: "working" }),
+      TestLLM.text("Done", "text-held-steer-done"),
+    )
+    const tools = yield* s.blockTools()
+    const run = yield* s.resume.pipe(Effect.forkChild)
+    yield* tools.started
+    yield* admitWaiting(s, "ses_child_a", "Child a is waiting")
+    yield* s.session.prompt({ sessionID, text: "Steer while working", delivery: "steer" })
+    yield* tools.release
+    yield* Fiber.join(run)
+    yield* s.session.wait(sessionID)
+    expect(s.requests).toHaveLength(2)
+    expect(userTexts(s.requests[1]!)).toContain("Steer while working")
+    expect(allUserTexts(s)).not.toContain("Child a is waiting")
+    expect((yield* s.inbox).map((item) => item.type)).toEqual(["synthetic"])
+  })
 })

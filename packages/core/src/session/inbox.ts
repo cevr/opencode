@@ -333,8 +333,13 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
    * `experimental.queue.deliver` hook may merge with the queued user prompts behind it.
    */
   const promote = Effect.fn("SessionInbox.promote")(
-    (sessionID: SessionSchema.ID, scope: Promotable, hooks?: Pick<PluginHooks.Interface, "trigger">) =>
-      serialized(sessionID, promoteUnlocked(db, bus, sessionID, scope, hooks)),
+    (
+      sessionID: SessionSchema.ID,
+      scope: Promotable,
+      hooks?: Pick<PluginHooks.Interface, "trigger">,
+      /** Fork (held notices): this promotion starts a turn, so the held notices ride with it. */
+      starts?: boolean,
+    ) => serialized(sessionID, promoteUnlocked(db, bus, sessionID, scope, hooks, starts)),
   )
 
   return {
@@ -521,7 +526,21 @@ export type Prompt = {
   readonly id: SessionMessage.ID
   readonly type: "user" | "synthetic"
   readonly delivery: Delivery
+  /** Fork (held notices): the child a held waiting notice is of ({@link HELD_SOURCE}); such a prompt wakes nothing. */
+  readonly held?: string
+  /** Fork (held notices): the child whose news this input is (its metadata's `childID`), which drops that child's held notice. */
+  readonly child?: string
 }
+
+/**
+ * Fork (held notices): the source of a child's notice that it ended its turn still waiting on its own background work
+ * (execution/subagent-report.ts `tellWaiting`). Such a notice gives its parent nothing to act on, so it is held: no
+ * boundary plans it, it starts no turn and steers no running one, and it is delivered with the parent's next turn
+ * that other input starts, oldest first and at most the latest one per child. Any other input of that child (its
+ * report, failure, cancellation, or a question that names it) drops it when promoted. The rule mirrors mods'
+ * subagents/child-wake.ts: `delivery` (waiting holds, every other kind wakes), `fold` and `release`.
+ */
+export const HELD_SOURCE = "subagent-waiting"
 
 /** A pending control the runner handles itself; only a compaction's (its recorded reason) or a move's payload is read. */
 export type Control =
@@ -557,7 +576,9 @@ export type Boundary =
  * prompts up to the first steered control. With no steers, the queue head goes alone, if the
  * reach allows its kind.
  */
-export function plan(pending: ReadonlyArray<Promotion>, reach: Reach): Boundary {
+export function plan(all: ReadonlyArray<Promotion>, reach: Reach): Boundary {
+  // Fork (held notices): a held notice is never this boundary's work; it rides with a turn's start (`promote`).
+  const pending = all.filter((item) => !isHeld(item))
   const steers = pending.filter((item) => item.delivery === "steer")
   const prompts = Array.takeWhile(steers, isPrompt)
   const control = steers.find(isControl)
@@ -587,6 +608,25 @@ const kind = (type: Item["type"]): "prompt" | "control" => {
 
 const isPrompt = (item: Promotion): item is Prompt => kind(item.type) === "prompt"
 
+const isHeld = (item: Promotion): item is Prompt & { readonly held: string } =>
+  "held" in item && item.held !== undefined
+
+/**
+ * Fork (held notices): what a promotion of `promoted` (real input) does with the held notices among `pending`: those
+ * superseded (an older one of the same child, or one of a child the promoted input is news of) are dropped, and the
+ * rest ride along when the promotion starts a turn, oldest first.
+ */
+export function held(pending: ReadonlyArray<Promotion>, promoted: ReadonlyArray<Prompt>, starts: boolean) {
+  const notices = pending.filter(isHeld)
+  const news = new Set(promoted.flatMap((item) => (item.child === undefined ? [] : [item.child])))
+  const latest = new Map(notices.map((item) => [item.held, item.id]))
+  const live = (item: (typeof notices)[number]) => !news.has(item.held) && latest.get(item.held) === item.id
+  return {
+    drop: notices.filter((item) => !live(item)),
+    ride: starts ? notices.filter(live) : [],
+  }
+}
+
 const isControl = (item: Promotion): item is Control => kind(item.type) === "control"
 
 /** Reads the pending inbox and plans its next boundary. */
@@ -606,21 +646,12 @@ export const has = Effect.fn("SessionInbox.has")(function* (
   sessionID: SessionSchema.ID,
   scope: Scope,
 ) {
-  const row = yield* db
-    .select({ id: SessionInboxTable.id })
-    .from(SessionInboxTable)
-    .where(
-      and(
-        eq(SessionInboxTable.session_id, sessionID),
-        scope === "input"
-          ? or(eq(SessionInboxTable.delivery, "steer"), eq(SessionInboxTable.delivery, "queue"))
-          : eq(SessionInboxTable.delivery, scope),
-      ),
-    )
-    .limit(1)
-    .get()
-    .pipe(Effect.orDie)
-  return row !== undefined
+  // Fork (held notices): a held notice is no pending input: it keeps no Session working.
+  return (yield* pending(db, sessionID)).some(
+    (item) =>
+      !isHeld(item) &&
+      (scope === "input" ? item.delivery === "steer" || item.delivery === "queue" : item.delivery === scope),
+  )
 })
 
 const publish = Effect.fn("SessionInbox.publish")(function* (
@@ -658,18 +689,32 @@ const promoteUnlocked = (
   sessionID: SessionSchema.ID,
   scope: Promotable,
   hooks?: Pick<PluginHooks.Interface, "trigger">,
+  starts = false,
 ) =>
   Effect.gen(function* () {
-    const next = plan(yield* pending(db, sessionID), scope)
+    const rows = yield* pending(db, sessionID)
+    const next = plan(rows, scope)
     if (next._tag === "Control") return undefined
     if (next._tag !== "Promote") return 0
-    if (next.items[0].delivery === "steer") return yield* publish(db, bus, sessionID, next.items)
-    const promoted = yield* publish(db, bus, sessionID, [yield* mergeQueued(db, bus, hooks, sessionID, next.items[0])])
+    // Fork (held notices): the held notices this promotion supersedes go; the rest ride with a turn's start, first.
+    const notices = held(rows, next.items, starts)
+    yield* Effect.forEach(notices.drop, (item) => dropHeld(bus, sessionID, item.id), { discard: true })
+    const riding = notices.ride.length === 0 ? 0 : yield* publish(db, bus, sessionID, notices.ride)
+    if (next.items[0].delivery === "steer") return riding + (yield* publish(db, bus, sessionID, next.items))
+    const promoted =
+      riding + (yield* publish(db, bus, sessionID, [yield* mergeQueued(db, bus, hooks, sessionID, next.items[0])]))
     // Admission does not take the inbox lock: steers admitted while the queued prompt was
     // published join it at this boundary.
     const joined = plan(yield* pending(db, sessionID), "steer")
     return promoted + (joined._tag === "Promote" ? yield* publish(db, bus, sessionID, joined.items) : 0)
   })
+
+/** Fork (held notices): a superseded held notice leaves the inbox; one already taken is gone already. */
+const dropHeld = (bus: Bus.Interface, sessionID: SessionSchema.ID, inboxID: SessionMessage.ID) =>
+  bus.publish(SessionEvent.InboxCancelled, { sessionID, inboxID }).pipe(
+    Effect.asVoid,
+    Effect.catchDefect((defect) => (defect instanceof LifecycleConflict ? Effect.void : Effect.die(defect))),
+  )
 
 /**
  * Promotes pending input into visible messages and returns the promoted count,
@@ -677,6 +722,7 @@ const promoteUnlocked = (
  * Steered compaction takes priority over pending prompts, without crossing a move.
  * Only the "input" scope may fall through to one queued input, which the
  * `experimental.queue.deliver` hook may merge with the queued user prompts behind it.
+ * Fork (held notices): `starts` is a turn's start, which the held notices ride with.
  */
 export const promote = Effect.fn("SessionInbox.promote")(function* (
   db: DatabaseService,
@@ -684,9 +730,10 @@ export const promote = Effect.fn("SessionInbox.promote")(function* (
   sessionID: SessionSchema.ID,
   scope: Promotable,
   hooks?: Pick<PluginHooks.Interface, "trigger">,
+  starts?: boolean,
 ) {
   const inbox = yield* Service
-  return yield* inbox.serialized(sessionID, promoteUnlocked(db, bus, sessionID, scope, hooks))
+  return yield* inbox.serialized(sessionID, promoteUnlocked(db, bus, sessionID, scope, hooks, starts))
 })
 
 const pending = (db: DatabaseService, sessionID: SessionSchema.ID) =>
@@ -709,7 +756,14 @@ const promotion = (
   if (row.type === "move") return { id: row.id, type: "move", delivery: row.delivery, payload: decodeMove(row.payload) }
   if (row.type === "compaction")
     return { id: row.id, type: "compaction", delivery: row.delivery, payload: decodeCompaction(row.payload) }
-  return { id: row.id, type: row.type, delivery: row.delivery }
+  if (row.type === "user") return { id: row.id, type: row.type, delivery: row.delivery }
+  // Fork (held notices): a child's held waiting notice, and the child other input is news of.
+  const metadata = decodeSynthetic(row.payload).metadata
+  const child = typeof metadata?.childID === "string" ? metadata.childID : undefined
+  if (child === undefined) return { id: row.id, type: row.type, delivery: row.delivery }
+  return metadata?.source === HELD_SOURCE
+    ? { id: row.id, type: row.type, delivery: row.delivery, held: child }
+    : { id: row.id, type: row.type, delivery: row.delivery, child }
 }
 
 /** The queued user prompts from the oldest queued row, oldest first, up to the first queued row that is not one. */

@@ -253,7 +253,7 @@ export const make = (deps: Deps) => {
   })
 
   /**
-   * Fork (report withheld): tells the parent once, without a report and without waking it, that its child ended its
+   * Fork (report withheld): tells the parent once, without a report and without waking it (held, SessionInbox.HELD_SOURCE), that its child ended its
    * turn with its own background work still running: who, since when, and on what, so it can end that work or the child.
    */
   const tellWaiting = Effect.fnUntraced(function* (
@@ -280,7 +280,9 @@ export const make = (deps: Deps) => {
             text: SubagentCompletion.waiting(sessionID, child.title ?? "Subagent", now, outstanding),
             description: child.title ?? "Subagent",
             metadata: {
-              source: "subagent-waiting",
+              // Fork (held notices): held input (SessionInbox.HELD_SOURCE): it starts no turn and steers none, and rides
+              // with the parent's next turn other input starts, unless this child's own news supersedes it first.
+              source: SessionInbox.HELD_SOURCE,
               childID: sessionID,
               agent: child.agent ?? "subagent",
               state: "waiting",

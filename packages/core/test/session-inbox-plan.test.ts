@@ -114,3 +114,55 @@ describe("SessionRunner.reach", () => {
     }
   })
 })
+
+// Fork (held notices): mods' subagents/child-wake.ts, mirrored over the pending items a boundary reads. A child's news
+// is a synthetic prompt naming it (`child`); its waiting notice is held (`held`).
+describe("SessionInbox held notices", () => {
+  const news = (name: string, child: string) =>
+    ({ id: SessionMessage.ID.make(`msg_${name}`), type: "synthetic", delivery: "steer", child }) as const
+  const waiting = (name: string, child: string) =>
+    ({ id: SessionMessage.ID.make(`msg_${name}`), type: "synthetic", delivery: "steer", held: child }) as const
+  // Every kind of child news (child-wake.ts KINDS): only waiting is held, every other kind wakes.
+  const kinds = {
+    "handed-back": news("report", "a"),
+    asked: news("question", "a"),
+    failed: news("failure", "a"),
+    died: news("cancelled", "a"),
+    waiting: waiting("waiting", "a"),
+  } as const
+
+  test("only a waiting notice is held: alone it is no boundary's work at any reach", () => {
+    for (const [kind, item] of Object.entries(kinds))
+      for (const reach of reaches)
+        expect(SessionInbox.plan([item], reach)).toEqual(
+          kind === "waiting" ? { _tag: "Empty" } : { _tag: "Promote", items: [item] },
+        )
+  })
+
+  test("a held notice keeps no other input from its boundary and is not part of it", () => {
+    const pending = [waiting("w", "a"), prompt("q", "queue")]
+    expect(SessionInbox.plan(pending, "input")).toEqual({ _tag: "Promote", items: [prompt("q", "queue")] })
+    expect(SessionInbox.plan(pending, "steer")).toEqual({ _tag: "Parked" })
+  })
+
+  test("a child's other news drops its held notice; another child's rides", () => {
+    for (const [kind, item] of Object.entries(kinds)) {
+      if (kind === "waiting") continue
+      const pending = [waiting("wa", "a"), waiting("wb", "b"), item]
+      expect(SessionInbox.held(pending, [item], true)).toEqual({
+        drop: [waiting("wa", "a")],
+        ride: [waiting("wb", "b")],
+      })
+      expect(SessionInbox.held(pending, [item], false)).toEqual({ drop: [waiting("wa", "a")], ride: [] })
+    }
+  })
+
+  test("at most the latest notice of a child rides, oldest first, and only with a turn's start", () => {
+    const pending = [waiting("a1", "a"), waiting("b1", "b"), waiting("a2", "a"), prompt("p", "steer")]
+    expect(SessionInbox.held(pending, [prompt("p", "steer")], true)).toEqual({
+      drop: [waiting("a1", "a")],
+      ride: [waiting("b1", "b"), waiting("a2", "a")],
+    })
+    expect(SessionInbox.held(pending, [prompt("p", "steer")], false)).toEqual({ drop: [waiting("a1", "a")], ride: [] })
+  })
+})
