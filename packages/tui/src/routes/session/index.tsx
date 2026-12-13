@@ -342,6 +342,7 @@ export function Session(props: {
   )
   const verbosity = createMemo(() => config.session?.verbosity ?? defaultVerbosity)
   const activityFold = (): ActivityFold => plugins.layout().transcript?.fold?.() ?? "collapsed"
+  const activityItem = createMemo(() => plugins.layout().transcript?.activityItem)
   const groupExpanded = (groupID: string, kind: GroupKind) =>
     groupOpen(sessionTabs.groupExpanded(sessionID, groupID), kind, verbosity(), activityFold())
   const groupedKind = (kind: GroupKind) =>
@@ -387,6 +388,7 @@ export function Session(props: {
     },
     // A scroll-triggered history load joins this boundary load instead of publishing its own page.
     () => pinAbove(),
+    activityItem,
   )
   // The session's children (every subagent it ever ran, hundreds in a long orchestration) are read
   // once its transcript is drawn: the first frame needs the session and its live children only, and
@@ -1972,6 +1974,9 @@ export function Session(props: {
         anchors,
         groupExpanded,
         activityFold,
+        get activityItem() {
+          return activityItem()
+        },
         setGroupExpanded: (id, expanded, anchor) => {
           // A group that ends the transcript would open off screen while the reader follows the bottom.
           const last = rows.findLast((row) => row.type !== "assistant-footer" && row.type !== "turn-usage")

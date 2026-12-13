@@ -7,7 +7,7 @@ import type { ThinkingMode } from "../../context/thinking"
 import type { MediaItem } from "../../component/media/model"
 import type { createTimelineAnchors } from "./anchors"
 import type { FindMatch, FindPart } from "./find"
-import type { ActivityFold, GroupKind } from "./grouping/session"
+import type { ActivityFold, ActivityItem, GroupKind } from "./grouping/session"
 
 export type PendingAction = "steer" | "queue" | "cancel"
 
@@ -25,6 +25,8 @@ export const context = createContext<{
   thinkingMode: () => ThinkingMode
   /** How much of a closed activity group shows (the plugin layout's `transcript.fold`); unset, "collapsed". */
   activityFold?: () => ActivityFold
+  /** The words a notice joins the activity row above it as (the plugin layout's `transcript.activityItem`); unset, none. */
+  activityItem?: ActivityItem
   markdownMode: () => "source" | "rendered"
   groupExploration: () => boolean
   diffWrapMode: () => "word" | "none"

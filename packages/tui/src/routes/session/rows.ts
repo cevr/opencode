@@ -8,11 +8,13 @@ import {
   append,
   completePrevious,
   groupRefs,
+  hasMessage,
   hasPart,
   messagePath,
   partitionPending,
   partPath,
   projectEntries,
+  type ActivityItem,
   type AppendPart,
   type CacheUsage,
   type PartRef,
@@ -48,6 +50,7 @@ export function createSessionRows(
   sessionID: Accessor<string>,
   onSynced?: (sessionID: string) => void,
   beforePublish?: () => void,
+  activityItem: () => ActivityItem | undefined = () => undefined,
 ) {
   const data = useData()
   const client = useClient()
@@ -74,6 +77,7 @@ export function createSessionRows(
       inputs,
       turnTokens(),
       verbosity(),
+      activityItem(),
     )
     partitionPending(rows, pendingPermissions())
     const position = rows.findIndex((row) => row.type === "message" && inputs.has(row.messageID))
@@ -187,12 +191,12 @@ export function createSessionRows(
   )
   createEffect(on(messageKeys, rebuild, { defer: true }))
 
-  createEffect(on([turnTokens, verbosity], rebuild, { defer: true }))
+  createEffect(on([turnTokens, verbosity, activityItem], rebuild, { defer: true }))
 
   const appendMessage = (messageID: string) =>
     setRows(
       produce((draft) => {
-        if (draft.some((row) => row.type === "message" && row.messageID === messageID)) return
+        if (hasMessage(draft, messageID)) return
         const pending = isPending(messageID)
         const message = data.session.message.get(sessionID(), messageID)
         const index =
@@ -375,6 +379,7 @@ export function reduceSessionRows(
   inputs = new Set<string>(),
   turnTokens = false,
   verbosity: Verbosity = defaultVerbosity,
+  activityItem?: ActivityItem,
 ) {
   const isInput = (message: SessionMessageInfo) => inputs.has(message.id)
   const pendingCompactions = messages.filter((message) => message.type === "compaction" && message.status === "running")
@@ -419,9 +424,15 @@ export function reduceSessionRows(
       if (message.type === "compaction" && message.status !== "running")
         shownError = message.status === "failed" ? message.error : undefined
       if (message.type === "compaction" && message.status === "completed" && usage) usage.previousTurnCache = undefined
+      // A notice the plugin names joins the activity row just above it, as one more of its items.
+      const joins =
+        verbosity === "low" &&
+        !pending.has(message.id) &&
+        rows.at(-1)?.path?.[0] === "activity" &&
+        activityItem?.(message) !== undefined
       rows.push({
         entry: { type: "message", messageID: message.id },
-        path: messagePath(message, verbosity),
+        path: joins ? ["activity"] : messagePath(message, verbosity),
         closesPrevious: !pending.has(message.id),
       })
       return rows

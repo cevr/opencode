@@ -6,7 +6,14 @@ import type {
 } from "@opencode/client"
 import { canonicalToolName, executeCalls } from "../../util/tool-display"
 import { visitEntries } from "./anchor-view"
-import { instructionPaths, type PartRef, type SessionEntry, type SessionNode } from "./grouping/session"
+import {
+  instructionPaths,
+  type ActivityItem,
+  type ActivityNoun,
+  type PartRef,
+  type SessionEntry,
+  type SessionNode,
+} from "./grouping/session"
 import { reasoningContent } from "./message-parts"
 import { resolvePart } from "./rows"
 
@@ -25,6 +32,7 @@ export function summarizeActivity(
   message: (messageID: string) => SessionMessageInfo | undefined,
   pending: readonly PartRef[],
   closed: boolean,
+  activityItem?: ActivityItem,
 ) {
   const entries: SessionEntry[] = []
   visitEntries(node.children, (entry) => entries.push(entry))
@@ -39,7 +47,14 @@ export function summarizeActivity(
   const files = new Set(
     entries.flatMap((entry) => (entry.type === "message" ? instructionPaths(message(entry.messageID)) : [])),
   )
-  const summary = activitySummary(items, files.size, closed)
+  // Notices that joined the row (the layout's `transcript.activityItem`), which no instruction file counts.
+  const notices = entries.flatMap((entry) => {
+    if (entry.type !== "message") return []
+    const item = message(entry.messageID)
+    const noun = item && instructionPaths(item).length === 0 ? activityItem?.(item) : undefined
+    return noun ? [noun] : []
+  })
+  const summary = activitySummary(items, files.size, closed, notices)
   const thinking = items.find((item) => item.part.type === "reasoning" && isActive(item, closed))
   return { ...summary, label: summary.label || (thinking ? busyLabel(thinking.part) : "") }
 }
@@ -59,8 +74,14 @@ export function busyLabel(part: Item["part"]) {
  * A code cell (code-mode `execute`, Prime's `kernel`) counts its nested calls rather than itself.
  * Instructions count distinct loaded files, matching the instruction subgroup.
  * Once a later row closes the group, its thoughts count as finished, as in Medium.
+ * Notices that joined the group count last, each by its own words.
  */
-export function activitySummary(items: readonly Item[], instructions: number, closed = false) {
+export function activitySummary(
+  items: readonly Item[],
+  instructions: number,
+  closed = false,
+  notices: readonly ActivityNoun[] = [],
+) {
   const counts = { command: 0, edit: 0, thought: 0, read: 0, tool: 0, instruction: instructions }
   const count = (tool: string) => {
     const name = canonicalToolName(tool)
@@ -84,10 +105,13 @@ export function activitySummary(items: readonly Item[], instructions: number, cl
     }
     count(item.part.name)
   })
+  const joined = new Map<string, ActivityNoun[]>()
+  notices.forEach((noun) => joined.set(noun.one, [...(joined.get(noun.one) ?? []), noun]))
   return {
     label: Object.entries(counts)
       .filter(([, count]) => count > 0)
       .map(([name, count]) => `${count} ${name}${count === 1 ? "" : "s"}`)
+      .concat([...joined.values()].map((same) => `${same.length} ${same.length === 1 ? same[0]!.one : same[0]!.other}`))
       .join(", "),
     active: items.some((item) => isActive(item, closed)),
   }

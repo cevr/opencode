@@ -215,7 +215,9 @@ function ActivityGroup(props: GroupProps) {
   )
   const [hover, setHover] = createSignal(false)
   const entries = createMemo(() => descendants(props.node))
-  const summary = createMemo(() => summarizeActivity(props.node, props.message, props.pending, props.completed))
+  const summary = createMemo(() =>
+    summarizeActivity(props.node, props.message, props.pending, props.completed, ctx.activityItem),
+  )
   const richMedia = useRichMedia()
   // A collapsed summary shows its tools' media; once expanded, each tool shows its own.
   const tools = createMemo(() =>
