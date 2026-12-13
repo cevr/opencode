@@ -450,6 +450,7 @@ impl Sessions {
                 let mut call = check(Client::session_switch_model_call(&SessionSwitchModelInput {
                     session_id,
                     model: model.clone(),
+                    origin: None,
                 }))?;
                 check(call.field("origin", "explicit"))?;
                 self.client.empty(call).await

@@ -217,7 +217,7 @@ impl Fetch for CatalogRead {
 
 impl Fetch for Shells {
     async fn fetch(self, remote: &Remote) -> Completion {
-        let input = ShellListInput { location: self.location.query() };
+        let input = ShellListInput { location: self.location.query(), exited: None };
         Completion::Shells(self, remote.client().shell_list(&input).await.map_err(Error::new))
     }
 }
@@ -708,7 +708,8 @@ impl Data {
         if let Some(request) = existing {
             return request;
         }
-        let input = SessionCompactInput { session_id: session.clone(), id: Some(id.clone()), delivery: None };
+        let input =
+            SessionCompactInput { session_id: session.clone(), id: Some(id.clone()), delivery: None, reason: None };
         let target = session.clone();
         self.send_admission(
             session,
@@ -717,7 +718,11 @@ impl Data {
             move |client| async move {
                 if let Some(model) = model {
                     client
-                        .session_switch_model(&SessionSwitchModelInput { session_id: input.session_id.clone(), model })
+                        .session_switch_model(&SessionSwitchModelInput {
+                            session_id: input.session_id.clone(),
+                            model,
+                            origin: None,
+                        })
                         .await
                         .map_err(Error::new)?;
                 }

@@ -520,6 +520,7 @@ async fn failed_preparation(kind: &str) {
                 let input = SessionSwitchModelInput {
                     session_id: session(),
                     model: ModelRef { provider_id: ProviderID("demo".into()), id: "second".into(), variant: None },
+                    origin: None,
                 };
                 client.session_switch_model(&input).await.map_err(Arc::new)
             }

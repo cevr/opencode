@@ -426,6 +426,7 @@ impl Turns {
                         session_id: session_id(),
                         id: Some(SessionMessageID(prepared.start.id.clone())),
                         delivery: None,
+                        reason: None,
                     })
                     .await,
             )?;

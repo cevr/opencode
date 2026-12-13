@@ -132,7 +132,11 @@ async fn live_reads_decode() {
             client.vcs_branch_list(&VcsBranchListInput { location: location(), ..Default::default() }).await,
             |_| String::new(),
         );
-        report.check("shell.list", client.shell_list(&ShellListInput { location: location() }).await, count);
+        report.check(
+            "shell.list",
+            client.shell_list(&ShellListInput { location: location(), exited: None }).await,
+            count,
+        );
         report.check("pty.list", client.pty_list(&PtyListInput { location: location() }).await, count);
         report.check("file.list", client.file_list(&FileListInput { location: location(), path: None }).await, count);
         if let Some(project) = projects.as_ref().and_then(|items| items.first()) {

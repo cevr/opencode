@@ -371,7 +371,7 @@ impl Commit {
             let input = SessionSwitchAgentInput { session_id: self.session.clone(), agent };
             self.client.session_switch_agent(&input).await.map_err(Error::new)?;
         }
-        let input = SessionSwitchModelInput { session_id: self.session, model: self.model };
+        let input = SessionSwitchModelInput { session_id: self.session, model: self.model, origin: None };
         self.client.session_switch_model(&input).await.map_err(|error| {
             Error::new(opencode_api::error::Error::Transport(format!("Failed to switch model: {error}")))
         })

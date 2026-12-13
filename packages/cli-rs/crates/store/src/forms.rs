@@ -37,6 +37,7 @@ impl State {
             title: form.title.clone(),
             metadata: form.metadata.clone(),
             fields: form.fields.clone(),
+            actions: form.actions.clone(),
         };
         if self.forms.add(Waiting { info, location: location.clone() }) {
             self.touch_forms(&form.session_id);

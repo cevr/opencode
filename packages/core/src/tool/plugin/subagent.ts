@@ -15,6 +15,7 @@ import { SessionSchema } from "../../session/schema.js"
 import { SubagentDepth } from "../../session/subagent-depth.js"
 import { SubagentJob } from "../../session/subagent-job.js"
 import { Flag } from "../../flag.js"
+import { waitOffered } from "../wait-guidance.js"
 
 export const name = "subagent"
 
@@ -102,7 +103,7 @@ export const Plugin = {
         editor.add({
           name,
           options: { codemode: false },
-          description: description(flags.current().full_codemode.enabled),
+          description: description(waitOffered(flags)),
           input: Input,
           output: Output,
           execute: (input, context) =>
@@ -240,7 +241,7 @@ export const Plugin = {
               // Fork (agent kinds): the plugin's verdict, so a held start is not answered as running.
               // By its model too: a model of a provider an external agent runs is that agent's to admit, on any agent.
               const admission = yield* externals.admit(agent.id, child.id, moved ?? child.model)
-              return backgroundResult(child.id, flags.current().full_codemode.enabled, admission?.held)
+              return backgroundResult(child.id, waitOffered(flags), admission?.held)
             }).pipe(
               Effect.map((output) => ({
                 output,

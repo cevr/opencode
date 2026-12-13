@@ -1,0 +1,945 @@
+// Single strict-CSP boot module for OpenCode Web (Rune):
+// 1. Trailing-slash mount normalization & immediate URL credential stripping (before any storage/UI/locale work).
+// 2. Guarded storage access (works in-memory when localStorage/sessionStorage are disabled).
+// 3. Single validated server target shared with Rust (`app.start(server, token)`).
+// 4. Explicit candidate vs verified credential state machine (zero cookies; preserves working saved tokens).
+// 5. Frame-0 `oc-2` theme/skeleton sync, Tier-0 prefetches (`window.opencodeStarted`), streaming Wasm + warming,
+//    quiet SW registration + one-shot `LinkError` self-heal, and `runepanic` recovery.
+
+/* bounded-response-reader */
+const readBoundedBody = typeof boundedBody === 'function' ? boundedBody : async function (response, url, maxBytes) {
+  if (response.type === 'opaqueredirect') {
+    return { status: 302, headers: [], body: new Uint8Array(0), type: 'opaqueredirect', redirected: true, exceeded: false, limit: 0, length: null };
+  }
+  const path = new URL(url, location.href).pathname;
+  const message = /\/api\/session\/[^/]+\/message(?:\/|$)/.test(path);
+  const single = message && (/[?&]limit=1(?:&|$)/.test(url) || /\/api\/session\/[^/]+\/message\/[^/?]+$/.test(path));
+  const explicit = typeof maxBytes === 'number' && Number.isFinite(maxBytes) && maxBytes >= 0 ? Math.floor(maxBytes) : null;
+  const defaultLimit = single ? 64 << 20 : message ? 32 << 20 : 64 << 20;
+  const limit = response.status >= 300 ? 65536 : explicit !== null ? explicit : defaultLimit;
+  const rawLength = response.headers.get('content-length');
+  const parsedLength = rawLength !== null && rawLength.trim() !== '' ? Number(rawLength) : NaN;
+  const length = Number.isFinite(parsedLength) && parsedLength >= 0 ? parsedLength : null;
+  const declaredOver = response.status < 300 && length !== null && length > limit;
+  const budget = response.status >= 300 ? limit : declaredOver ? (message ? 8192 : 0) : limit + 1;
+  const chunks = [];
+  let size = 0;
+  let truncated = declaredOver;
+  if (response.body) {
+    const reader = response.body.getReader();
+    try {
+      while (size < budget) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const n = Math.min(budget - size, value.length);
+        chunks.push(n === value.length ? value : value.slice(0, n));
+        size += n;
+      }
+      if (size === budget) {
+        if (response.status < 300 && !declaredOver && size > limit) truncated = true;
+        await reader.cancel();
+      }
+    } finally { reader.releaseLock(); }
+  }
+  const exceeded = response.status < 300 && (declaredOver || truncated || size > limit);
+  const body = new Uint8Array(size);
+  let pos = 0;
+  for (const chunk of chunks) { body.set(chunk, pos); pos += chunk.length; }
+  return { status: response.status, headers: [...response.headers], body, type: response.type ?? 'default', redirected: !!response.redirected, exceeded, limit, length };
+};
+
+// Redirect bare mount paths (`/rune` -> `/rune/`) before kicking off any fetches.
+const needsSlash = !/\/$|\.html$/.test(location.pathname);
+if (needsSlash) location.replace(`${location.pathname}/${location.search}${location.hash}`);
+
+const PAGE = JSON.parse(document.querySelector('#page')?.textContent ?? '{}');
+const isPlayground = PAGE.playground === true;
+let messages = PAGE.en ?? {};
+const say = (key, vars = {}) => (messages[key] ?? PAGE.en?.[key] ?? key).replace(/\{\{(\w+)\}\}/g, (_, n) => vars[n] ?? '');
+const statusEl = document.querySelector('#status');
+const skeletonEl = document.querySelector('#shell-skeleton');
+const params = new URLSearchParams(location.search);
+const hasJspi = typeof WebAssembly === 'object' && typeof WebAssembly.Suspending === 'function';
+
+function decodeAuthToken(raw) {
+  if (raw === null) return null;
+  try {
+    const norm = raw.trim().replace(/ /g, '+').replace(/-/g, '+').replace(/_/g, '/');
+    const pad = norm.padEnd(norm.length + (4 - norm.length % 4) % 4, '=');
+    const decoded = new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(atob(pad), c => c.charCodeAt(0)));
+    const colon = decoded.indexOf(':');
+    return colon >= 0 ? decoded.slice(colon + 1) : raw;
+  } catch { return raw; }
+}
+
+// Strip URL credentials FIRST — before any storage access, theme sync, or locale fetches —
+// including in playground mode (where extracted credentials are discarded).
+function extractUrlAuth() {
+  const rawHash = location.hash;
+  const body = rawHash.startsWith('#') ? rawHash.slice(1) : '';
+  const hashParams = new URLSearchParams(body);
+  const pairCode = hashParams.get('pair')?.trim() || null;
+  const hashToken = hashParams.get('token')?.trim() || null;
+  const hashStripped = hashParams.has('pair') || hashParams.has('token');
+  const cleanHash = hashStripped
+    ? (() => {
+        const kept = body.split('&').filter(part => {
+          if (!part) return false;
+          const rawKey = part.includes('=') ? part.slice(0, part.indexOf('=')) : part;
+          let k = rawKey;
+          try { k = decodeURIComponent(rawKey.replace(/\+/g, ' ')); } catch {}
+          return k !== 'pair' && k !== 'token';
+        });
+        return kept.length ? `#${kept.join('&')}` : '';
+      })()
+    : rawHash;
+  const queryPassword = params.get('password')?.trim() || null;
+  const queryAuthToken = decodeAuthToken(params.get('auth_token'))?.trim() || null;
+  const queryStripped = params.has('password') || params.has('auth_token');
+  if (queryStripped) { params.delete('password'); params.delete('auth_token'); }
+  if (hashStripped || queryStripped) {
+    const qs = params.toString();
+    try { history.replaceState(null, '', `${location.pathname}${qs ? `?${qs}` : ''}${cleanHash}`); } catch {}
+  }
+  return isPlayground
+    ? { pairCode: null, directToken: null }
+    : { pairCode, directToken: hashToken ?? queryAuthToken ?? queryPassword };
+}
+const initialUrlAuth = needsSlash ? { pairCode: null, directToken: null } : extractUrlAuth();
+
+const SIGNIN_KEY = 'opencode-rune.signin';
+const SESSION_TOKEN_KEY = 'opencode-rune.session-token';
+const WASM_MISMATCH_KEY = 'opencode-rune.wasm-mismatch-reload';
+const LEGACY_SW_CACHE_RE = /^rune-v2-[0-9a-f]{12}$/;
+const REDEEM_TIMEOUT_MS = 10000;
+const REDEEM_MAX_BYTES = 65536;
+const VALID_PAIR_CODE = /^[A-Za-z0-9_-]+$/;
+const THEME_COLORS = { light: '#fafafa', dark: '#080808' };
+const THEME_KEYS = new Set([
+  'opencode.global.dat:rune.settings',
+  'opencode.global.dat:theme',
+  'opencode.global.dat:settings.v3',
+  'opencode-color-scheme',
+]);
+
+// Guarded storage access: never throws when browser storage is disabled (e.g. strict privacy /
+// sandboxed iframes); falls back cleanly to in-memory startup.
+function safeStorage(kind) {
+  try { return window[kind] ?? null; } catch { return null; }
+}
+function safeGetItem(kind, key) {
+  try { return safeStorage(kind)?.getItem(key) ?? null; } catch { return null; }
+}
+function safeSetItem(kind, key, value) {
+  try { safeStorage(kind)?.setItem(key, value); return true; } catch { return false; }
+}
+function safeRemoveItem(kind, key) {
+  try { safeStorage(kind)?.removeItem(key); } catch {}
+}
+const readJson = (kind, key, fallback) => {
+  try {
+    const raw = safeGetItem(kind, key);
+    return raw ? (JSON.parse(raw) ?? fallback) : fallback;
+  } catch { return fallback; }
+};
+const writeJson = (kind, key, value) => {
+  if (value && Object.keys(value).length) safeSetItem(kind, key, JSON.stringify(value));
+  else safeRemoveItem(kind, key);
+};
+
+const parseUrl = (input, base) => { try { return base === undefined ? new URL(input) : new URL(input, base); } catch { return null; } };
+const normalizeBase = at => (at ?? '').trim().replace(/\/+$/, '');
+const normalizeServerBase = raw => {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed)) return null;
+  const parsed = parseUrl(trimmed);
+  if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) return null;
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) return null;
+  return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
+};
+const serverKey = at => normalizeServerBase(at) ?? normalizeBase(at);
+const isRootKey = key => { const u = parseUrl(key); return !!u && (u.pathname === '' || u.pathname === '/'); };
+const loopback = host => ['localhost', '127.0.0.1', '[::1]'].includes(host);
+const isBlockedHttp = base => location.protocol === 'https:' && /^http:\/\//i.test(base) && !loopback(parseUrl(base)?.hostname ?? '');
+const authOf = pw => pw?.trim() ? `Basic ${btoa(String.fromCharCode(...new TextEncoder().encode(`opencode:${pw.trim()}`)))}` : '';
+
+// Single server target resolution shared by boot and Rust: reject malformed or conflicting
+// explicit `?server=` values instead of silently falling back to the mount base.
+function resolvePageServer() {
+  if (isPlayground) return { kind: 'playground', url: null, explicit: false };
+  const rawServers = params.getAll('server');
+  if (rawServers.length > 0) {
+    let resolved = null;
+    for (const raw of rawServers) {
+      const normalized = normalizeServerBase(raw);
+      if (!normalized || (resolved !== null && resolved !== normalized)) {
+        return { kind: 'invalid', url: null, explicit: true };
+      }
+      resolved = normalized;
+    }
+    return { kind: 'ok', url: resolved, explicit: true };
+  }
+  const mountBase = new URL('./', location.href).href.replace(/\/+$/, '');
+  return { kind: 'ok', url: mountBase, explicit: false };
+}
+
+// ── Explicit Frame-0 & live `oc-2` theme state machine ───────────────────────────────────────
+function normalizeScheme(v) {
+  if (typeof v !== 'string') return null;
+  const s = v.trim().toLowerCase();
+  return s === 'light' || s === 'dark' || s === 'system' ? s : null;
+}
+function readStoredScheme() {
+  for (const key of THEME_KEYS) {
+    try {
+      const raw = safeGetItem('localStorage', key);
+      if (raw === null) continue;
+      const direct = normalizeScheme(raw);
+      if (direct) return direct;
+      const parsed = JSON.parse(raw);
+      if (typeof parsed === 'string') { const s = normalizeScheme(parsed); if (s) return s; continue; }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+      const s = normalizeScheme(parsed.appearance) ?? normalizeScheme(parsed.colorScheme)
+        ?? normalizeScheme(parsed.scheme) ?? normalizeScheme(parsed.mode)
+        ?? normalizeScheme(parsed.appearance?.colorScheme) ?? normalizeScheme(parsed.appearance?.scheme);
+      if (s) return s;
+    } catch {}
+  }
+  return null;
+}
+function stepTheme(state, event) {
+  const resolve = (mode, dark) => (mode === 'system' ? (dark ? 'dark' : 'light') : mode);
+  if (event.type === 'init') {
+    const mode = event.query ?? event.stored ?? 'system';
+    return { state: { mode, effective: resolve(mode, event.systemDark), lastStored: event.stored }, writeAttr: true, writeMeta: true };
+  }
+  if (event.type === 'storage') {
+    if (event.stored === state.lastStored) return { state, writeAttr: false, writeMeta: false };
+    const mode = event.query ?? event.stored ?? 'system';
+    const effective = resolve(mode, event.systemDark);
+    const changed = mode !== state.mode || effective !== state.effective;
+    return { state: { mode, effective, lastStored: event.stored }, writeAttr: changed, writeMeta: changed };
+  }
+  if (event.type === 'media') {
+    if (state.mode !== 'system') return { state, writeAttr: false, writeMeta: false };
+    return { state: { ...state, effective: event.systemDark ? 'dark' : 'light' }, writeAttr: true, writeMeta: true };
+  }
+  if (event.type === 'attr') {
+    const explicit = event.value === 'light' || event.value === 'dark' ? event.value : null;
+    if (explicit) {
+      return { state: { ...state, mode: explicit, effective: explicit }, writeAttr: false, writeMeta: true };
+    }
+    return { state: { ...state, mode: 'system', effective: event.systemDark ? 'dark' : 'light' }, writeAttr: true, writeMeta: true };
+  }
+  return { state, writeAttr: false, writeMeta: false };
+}
+function applyInitialAppearance() {
+  const root = document.documentElement;
+  const qTheme = params.get('theme');
+  const queryTheme = qTheme === 'light' || qTheme === 'dark' ? qTheme : null;
+  const sidebarClosed = params.get('sidebar-closed');
+  const forcedClosed = sidebarClosed !== null && sidebarClosed !== '0' && sidebarClosed !== 'false';
+  const queryLayout = params.get('tab-layout');
+  let sidebarOpen = false;
+  let sidebarWidth = null;
+  let mobileTitlebar = 'top';
+  let storedScheme = null;
+
+  if (isPlayground) {
+    sidebarOpen = !forcedClosed && (queryLayout === 'vertical' || queryLayout === 'inbox');
+  } else {
+    const runeSettings = readJson('localStorage', 'opencode.global.dat:rune.settings', null);
+    const settingsV3 = readJson('localStorage', 'opencode.global.dat:settings.v3', null);
+    const layout = readJson('localStorage', 'opencode.global.dat:layout', null);
+    storedScheme = readStoredScheme();
+    const navObj = settingsV3?.navigation ?? runeSettings?.newNavigation;
+    const tabLayout = queryLayout ?? settingsV3?.appearance?.tabLayout ?? runeSettings?.tabLayout;
+    const hasSidebar = navObj?.enabled === true
+      ? !(navObj?.mode === 'tabs' && navObj?.tabPosition === 'top')
+      : (tabLayout === 'vertical' || tabLayout === 'inbox');
+    const storedOpen = typeof layout?.sidebar?.opened === 'boolean' ? layout.sidebar.opened
+      : typeof settingsV3?.appearance?.sidebarOpen === 'boolean' ? settingsV3.appearance.sidebarOpen
+      : typeof runeSettings?.sidebar_open === 'boolean' ? runeSettings.sidebar_open : true;
+    sidebarOpen = hasSidebar && !forcedClosed && storedOpen;
+    if (typeof layout?.tabsSidebarWidth === 'number' && Number.isFinite(layout.tabsSidebarWidth) && layout.tabsSidebarWidth >= 136 && layout.tabsSidebarWidth <= 640) {
+      sidebarWidth = Math.round(layout.tabsSidebarWidth);
+    }
+    if ((settingsV3?.general?.mobileTitlebarPosition ?? runeSettings?.mobileTitlebarPosition) === 'bottom') {
+      mobileTitlebar = 'bottom';
+    }
+  }
+
+  let themeState = { mode: 'system', effective: 'light', lastStored: null };
+  const darkMedia = typeof matchMedia === 'function' ? matchMedia('(prefers-color-scheme: dark)') : null;
+  const dispatchTheme = event => {
+    const { state, writeAttr, writeMeta } = stepTheme(themeState, event);
+    themeState = state;
+    if (writeAttr && root.dataset.scheme !== state.effective) root.dataset.scheme = state.effective;
+    if (writeMeta) {
+      const color = THEME_COLORS[state.effective] ?? THEME_COLORS.light;
+      for (const meta of document.querySelectorAll('meta[name="theme-color"]')) {
+        let c = color;
+        if (state.mode === 'system') {
+          const m = meta.getAttribute('media') ?? '';
+          if (m.includes('dark')) c = THEME_COLORS.dark;
+          else if (m.includes('light')) c = THEME_COLORS.light;
+        }
+        if (meta.getAttribute('content') !== c) meta.setAttribute('content', c);
+      }
+    }
+  };
+  dispatchTheme({ type: 'init', query: queryTheme, stored: storedScheme, systemDark: !!darkMedia?.matches });
+  darkMedia?.addEventListener?.('change', () => dispatchTheme({ type: 'media', systemDark: darkMedia.matches }));
+  if (typeof MutationObserver === 'function') {
+    new MutationObserver(() => dispatchTheme({ type: 'attr', value: root.dataset.scheme ?? '', systemDark: !!darkMedia?.matches }))
+      .observe(root, { attributes: true, attributeFilter: ['data-scheme'] });
+  }
+  const ls = isPlayground ? null : safeStorage('localStorage');
+  if (ls) {
+    const onThemeStorage = () => dispatchTheme({ type: 'storage', query: queryTheme, stored: readStoredScheme(), systemDark: !!darkMedia?.matches });
+    window.addEventListener('storage', ev => { if (ev.key === null || THEME_KEYS.has(ev.key)) onThemeStorage(); });
+    try {
+      const proto = Storage.prototype;
+      for (const fn of ['setItem', 'removeItem', 'clear']) {
+        const orig = proto[fn];
+        if (typeof orig !== 'function') continue;
+        proto[fn] = function () {
+          const r = orig.apply(this, arguments);
+          if (this === ls && (fn === 'clear' || (typeof arguments[0] === 'string' && THEME_KEYS.has(arguments[0])))) {
+            try { onThemeStorage(); } catch {}
+          }
+          return r;
+        };
+      }
+    } catch {}
+  }
+  root.dataset.sidebar = sidebarOpen ? 'open' : 'closed';
+  if (sidebarOpen && sidebarWidth !== null) root.style.setProperty('--sk-side-w', `${sidebarWidth}px`);
+  root.dataset.mobileTitlebar = mobileTitlebar;
+}
+if (!needsSlash) applyInitialAppearance();
+
+// ── Explicit `#status` + `#shell-skeleton` state machine ─────────────────────────────────────
+let statusState = { kind: 'idle' };
+function setStatus(next) {
+  statusState = next;
+  if (next.kind === 'done') { skeletonEl?.remove(); statusEl?.remove(); return; }
+  if (skeletonEl) skeletonEl.hidden = next.kind !== 'loading';
+  if (!statusEl) return;
+  statusEl.dataset.kind = next.kind;
+  if (next.kind === 'idle') { statusEl.textContent = ''; return; }
+  if (next.kind === 'loading') { statusEl.textContent = localeState.kind === 'loading' ? '' : say('rune.web.loading'); return; }
+  statusEl.textContent = next.key ? (localeState.kind === 'loading' ? '' : say(next.key)) : (next.text ?? '');
+}
+
+// ── Explicit locale catalog state machine (`idle | loading | fallback | loaded`) ─────────────
+function detectLocale() {
+  const tags = PAGE.locales ?? [];
+  const known = id => typeof id === 'string' && (id === 'en' || tags.some(([k]) => k === id));
+  const arg = params.get('language');
+  if (known(arg)) return arg;
+  if (!isPlayground) {
+    const saved = readJson('localStorage', 'opencode.global.dat:language', null)?.locale;
+    if (known(saved)) return saved;
+  }
+  for (const wanted of navigator.languages ?? [navigator.language]) {
+    const w = String(wanted ?? '').toLowerCase();
+    const exact = tags.find(([, tag]) => tag.toLowerCase() === w);
+    if (exact) return exact[0];
+    if (w.startsWith('zh')) return /hant|-tw|-hk|-mo/.test(w) ? 'zht' : 'zh';
+    const base = tags.find(([id, tag]) => tag.toLowerCase() === w.split('-')[0] || id === w.split('-')[0]);
+    if (base) return base[0];
+  }
+  return 'en';
+}
+let localeState = { kind: 'idle', id: needsSlash ? 'en' : detectLocale(), promise: Promise.resolve() };
+function stepLocale(state, event) {
+  if (event.type === 'start' && state.kind === 'idle') {
+    if (needsSlash || state.id === 'en') {
+      return { state: { kind: 'loaded', id: state.id, promise: Promise.resolve() }, effects: needsSlash ? [] : ['meta', 'refresh'] };
+    }
+    return { state: { kind: 'loading', id: state.id, promise: event.promise, resolve: event.resolve }, effects: ['meta', 'fetch'] };
+  }
+  if (event.type === 'ok' && state.kind === 'loading') {
+    return { state: { kind: 'loaded', id: state.id, promise: state.promise }, effects: [{ type: 'install', raw: event.raw, parsed: event.parsed }, 'refresh', { type: 'resolve', fn: state.resolve }] };
+  }
+  if (event.type === 'fail' && state.kind === 'loading') {
+    return { state: { kind: 'fallback', id: state.id, promise: state.promise }, effects: ['refresh', { type: 'resolve', fn: state.resolve }] };
+  }
+  return { state, effects: [] };
+}
+function dispatchLocale(event) {
+  const { state, effects } = stepLocale(localeState, event);
+  localeState = state;
+  for (const fx of effects) {
+    if (fx === 'meta') {
+      const meta = (PAGE.locales ?? []).find(([k]) => k === state.id);
+      document.documentElement.lang = meta?.[1] ?? state.id;
+      document.documentElement.dir = meta?.[2] ? 'rtl' : 'ltr';
+    } else if (fx === 'refresh') {
+      if (statusState.kind === 'loading' || (statusState.kind === 'error' && statusState.key)) setStatus(statusState);
+    } else if (fx === 'fetch') {
+      fetch(`i18n/${state.id}.json`, { credentials: 'omit' })
+        .then(async r => {
+          if (!r.ok) { dispatchLocale({ type: 'fail' }); return; }
+          const raw = await r.text();
+          dispatchLocale({ type: 'ok', raw, parsed: JSON.parse(raw) });
+        })
+        .catch(() => dispatchLocale({ type: 'fail' }));
+    } else if (fx.type === 'install') {
+      window.opencodeInitialLocale = [state.id, fx.raw];
+      messages = fx.parsed;
+    } else if (fx.type === 'resolve') {
+      fx.fn?.();
+    }
+  }
+}
+let resolveLocale = null;
+dispatchLocale({ type: 'start', promise: new Promise(r => { resolveLocale = r; }), resolve: resolveLocale });
+if (!needsSlash) setStatus(hasJspi ? { kind: 'loading' } : { kind: 'error', key: 'rune.web.needsJspi' });
+
+// ── Zero-cookie explicit token storage & candidate/verified state machine ────────────────────
+const folder = location.pathname.replace(/[^/]*$/, '') || '/';
+function clearLegacyCookies() {
+  const secure = location.protocol === 'https:' ? '; Secure' : '';
+  for (const name of ['opencode-rune-signin', 'opencode-rune-server']) {
+    for (const path of new Set([folder, '/'])) {
+      try { document.cookie = `${name}=; Path=${path}; Max-Age=0; SameSite=Strict${secure}`; } catch {}
+    }
+  }
+}
+function localKeys(at) {
+  const key = serverKey(at);
+  const keys = new Set([key, (at ?? '').trim(), normalizeBase(at)].filter(Boolean));
+  if (key && isRootKey(key)) {
+    const origin = parseUrl(at)?.origin;
+    if (origin) { keys.add(origin); keys.add(`${origin}/`); }
+  }
+  return [...keys];
+}
+function readStoredToken(at) {
+  const key = serverKey(at);
+  if (!key) return null;
+  const sess = readJson('sessionStorage', SESSION_TOKEN_KEY, {})[key];
+  if (typeof sess === 'string' && sess.trim()) return sess.trim();
+  const page = readJson('localStorage', SIGNIN_KEY, {});
+  for (const k of localKeys(at)) {
+    if (typeof page[k] === 'string' && page[k].trim()) return page[k].trim();
+  }
+  return null;
+}
+function saveStoredToken(at, token) {
+  const key = serverKey(at);
+  const val = typeof token === 'string' ? token.trim() : '';
+  if (!key || !val) return;
+  const sess = readJson('sessionStorage', SESSION_TOKEN_KEY, {});
+  sess[key] = val;
+  writeJson('sessionStorage', SESSION_TOKEN_KEY, sess);
+  const page = readJson('localStorage', SIGNIN_KEY, {});
+  for (const k of localKeys(at)) { if (k !== key) delete page[k]; }
+  page[key] = val;
+  writeJson('localStorage', SIGNIN_KEY, page);
+}
+function revokeMatchingToken(at, expectedAuth) {
+  const key = serverKey(at);
+  if (key && expectedAuth) {
+    const sess = readJson('sessionStorage', SESSION_TOKEN_KEY, {});
+    if (typeof sess[key] === 'string' && authOf(sess[key]) === expectedAuth) {
+      delete sess[key];
+      writeJson('sessionStorage', SESSION_TOKEN_KEY, sess);
+    }
+    const page = readJson('localStorage', SIGNIN_KEY, {});
+    let changed = false;
+    for (const k of localKeys(at)) {
+      if (typeof page[k] === 'string' && authOf(page[k]) === expectedAuth) { delete page[k]; changed = true; }
+    }
+    if (changed) writeJson('localStorage', SIGNIN_KEY, page);
+  }
+  clearLegacyCookies();
+}
+function forgetStoredToken(at) {
+  const key = serverKey(at);
+  if (key) {
+    const sess = readJson('sessionStorage', SESSION_TOKEN_KEY, {});
+    if (key in sess) { delete sess[key]; writeJson('sessionStorage', SESSION_TOKEN_KEY, sess); }
+    const page = readJson('localStorage', SIGNIN_KEY, {});
+    let changed = false;
+    for (const k of localKeys(at)) { if (k in page) { delete page[k]; changed = true; } }
+    if (changed) writeJson('localStorage', SIGNIN_KEY, page);
+  }
+  clearLegacyCookies();
+}
+
+// Explicit page credential state machine (`none | candidate | verified`):
+// Unverified URL/pair candidates stay in memory until the matching server confirms success,
+// preserving any existing verified saved sign-in on rejection or transport failure.
+function stepAuth(state, event) {
+  switch (event.type) {
+    case 'init': {
+      const server = serverKey(event.server);
+      const token = typeof event.token === 'string' ? event.token.trim() : '';
+      if (!server || !token) return { state: { kind: 'none', server }, effects: [] };
+      const authHeader = authOf(token);
+      if (event.verified) {
+        return { state: { kind: 'verified', server, token, authHeader }, effects: [] };
+      }
+      return { state: { kind: 'candidate', server, token, authHeader }, effects: [] };
+    }
+    case 'confirmed': {
+      const server = serverKey(event.server);
+      const authHeader = typeof event.authHeader === 'string' ? event.authHeader : '';
+      if (state.kind === 'candidate' && state.server === server && state.authHeader === authHeader) {
+        return {
+          state: { kind: 'verified', server, token: state.token, authHeader },
+          effects: [{ type: 'persist', server, token: state.token }],
+        };
+      }
+      return { state, effects: [] };
+    }
+    case 'setVerified': {
+      const server = serverKey(event.server);
+      const token = typeof event.token === 'string' ? event.token.trim() : '';
+      if (!server || !token) return { state, effects: [] };
+      const effects = [{ type: 'persist', server, token }];
+      if (server === state.server) {
+        return { state: { kind: 'verified', server, token, authHeader: authOf(token) }, effects };
+      }
+      return { state, effects };
+    }
+    case 'rejected': {
+      const server = serverKey(event.server);
+      const authHeader = typeof event.authHeader === 'string' ? event.authHeader : '';
+      if (!server || server !== state.server) return { state, effects: [] };
+      if (state.kind === 'candidate' && state.authHeader === authHeader) {
+        // Candidate was never written to storage: drop it and preserve any existing verified token.
+        return { state: { kind: 'none', server }, effects: [{ type: 'clearFirstReads' }, { type: 'clearLegacyCookies' }] };
+      }
+      if (state.kind === 'verified' && state.authHeader === authHeader) {
+        return {
+          state: { kind: 'none', server },
+          effects: [{ type: 'clearFirstReads' }, { type: 'revokeMatching', server, authHeader }],
+        };
+      }
+      return { state, effects: [] };
+    }
+    case 'signOut':
+      return {
+        state: { kind: 'none', server: state.server },
+        effects: [{ type: 'clearFirstReads' }, { type: 'forgetAll', server: state.server }],
+      };
+    default:
+      return { state, effects: [] };
+  }
+}
+
+async function redeemPairingCode(base, code) {
+  const cleanBase = normalizeBase(base);
+  const cleanCode = (code ?? '').trim();
+  if (!cleanBase || !VALID_PAIR_CODE.test(cleanCode)) return { kind: 'notServer' };
+  if (isBlockedHttp(cleanBase)) return { kind: 'insecure' };
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), REDEEM_TIMEOUT_MS);
+  try {
+    const url = `${cleanBase}/auth/connect/${encodeURIComponent(cleanCode)}`;
+    const r = await fetch(url, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      credentials: 'omit',
+      cache: 'no-store',
+      redirect: 'manual',
+      signal: ctrl.signal,
+    });
+    if (r.type === 'opaqueredirect' || (r.status >= 300 && r.status < 400)) return { kind: 'notServer' };
+    if (r.status === 401 || r.status === 410) return { kind: 'expired' };
+    if (r.status === 403) return { kind: 'forbidden' };
+    if (r.status === 408 || r.status === 429 || (r.status >= 500 && r.status < 600)) return { kind: 'retryable' };
+    if (!r.ok) return { kind: 'notServer' };
+    const ct = r.headers.get('content-type') ?? '';
+    if (ct && !/\bjson\b/i.test(ct)) return { kind: 'notServer' };
+    const done = await readBoundedBody(r, url, REDEEM_MAX_BYTES);
+    if (done.exceeded) return { kind: 'notServer' };
+    let parsed = null;
+    try { parsed = JSON.parse(new TextDecoder().decode(done.body)); } catch {}
+    const token = (typeof parsed?.token === 'string' ? parsed.token : typeof parsed?.data?.token === 'string' ? parsed.data.token : '').trim();
+    return token ? { kind: 'ok', token } : { kind: 'notServer' };
+  } catch {
+    return { kind: 'unreachable' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ── Tier-0 prefetches (`window.opencodeStarted`) ─────────────────────────────────────────────
+let firstReadControllers = [];
+function clearFirstReads() {
+  for (const c of firstReadControllers) c.abort();
+  firstReadControllers = [];
+  delete window.opencodeStarted;
+}
+function startFirstReads(base, token) {
+  const key = serverKey(base);
+  if (!key || isBlockedHttp(key)) return;
+  clearFirstReads();
+  const auth = authOf(token);
+  const paths = ['/api/project', '/api/session?parentID=null&archived=false&order=desc&limit=500', '/api/session/active'];
+  const rawSid = (params.get('session')?.trim() ?? '').replace(/^@session:/, '');
+  const sessionPath = /^ses_[A-Za-z0-9_-]+$/.test(rawSid) ? `/api/session/${encodeURIComponent(rawSid)}/message?limit=12&order=desc` : null;
+  if (sessionPath) paths.push(sessionPath);
+  const map = new Map();
+  for (const path of paths) {
+    const url = key + path;
+    const headers = auth ? { Authorization: auth } : {};
+    if (path === sessionPath) headers['X-OpenCode-Capabilities'] = 'experimental-media-uri';
+    const controller = new AbortController();
+    firstReadControllers.push(controller);
+    const entry = { auth, controller, promise: null, done: undefined };
+    entry.promise = fetch(url, { headers, credentials: 'omit', cache: 'no-store', redirect: 'manual', signal: controller.signal }).then(async r => {
+      const isRedirect = r.type === 'opaqueredirect' || (r.status >= 300 && r.status < 400);
+      if ((isRedirect || r.status === 401 || r.status === 403) && window.opencodeStarted === map) {
+        map.delete(url);
+        throw new Error(isRedirect ? `redirected: ${r.status || 302}` : `http status: ${r.status}`);
+      }
+      entry.done = await readBoundedBody(r, url);
+      return entry.done;
+    });
+    entry.promise.catch(() => { if (window.opencodeStarted === map) map.delete(url); });
+    map.set(url, entry);
+  }
+  window.opencodeStarted = map;
+}
+
+// ── Streaming Wasm + desktop worker warming ──────────────────────────────────────────────────
+const wasmUrl = PAGE.build ? `app_bg.wasm?v=${encodeURIComponent(PAGE.build)}` : 'app_bg.wasm';
+let warmState = { kind: 'idle' };
+function stopWarming() {
+  if (warmState.kind !== 'active') { warmState = { kind: 'stopped' }; return; }
+  for (const t of warmState.timers) clearInterval(t);
+  for (const w of warmState.workers) { w.onmessage = null; w.onerror = null; w.terminate(); }
+  warmState = { kind: 'stopped' };
+}
+function startWarming(compiledPromise) {
+  const cores = navigator.hardwareConcurrency ?? 2;
+  const enabled = !needsSlash && hasJspi && !!navigator.userAgentData && !(navigator.deviceMemory < 4) && cores >= 4;
+  if (!enabled) return;
+  const count = Math.min(3, Math.max(1, (cores >> 1) - 1));
+  const warmerUrl = new URL('warm.js', import.meta.url);
+  const spawn = () => { try { return new Worker(warmerUrl, { name: 'warm' }); } catch { return null; } };
+  const lanes = Array.from({ length: count }, spawn).filter(Boolean);
+  if (!lanes.length) return;
+  warmState = { kind: 'active', workers: new Set(lanes), timers: new Set() };
+  compiledPromise.then(compiled => {
+    if (warmState.kind !== 'active') return;
+    if (!(compiled instanceof WebAssembly.Module) || !WebAssembly.Module.customSections(compiled, 'rune.warm').length) {
+      stopWarming();
+      return;
+    }
+    const state = warmState;
+    const run = (worker, lane, after = -1) => {
+      if (warmState !== state) { worker.terminate(); return; }
+      let at = after;
+      let heard = performance.now();
+      const finish = () => {
+        clearInterval(watch); state.timers.delete(watch);
+        worker.onmessage = null; worker.onerror = null; worker.terminate(); state.workers.delete(worker);
+        if (warmState === state && state.workers.size === 0) warmState = { kind: 'stopped' };
+      };
+      const watch = setInterval(() => {
+        if (warmState !== state) { clearInterval(watch); return; }
+        if (performance.now() - heard < 1000) return;
+        finish();
+        const next = spawn();
+        if (next && warmState === state) { state.workers.add(next); run(next, lane, at + 32); }
+        else if (next) next.terminate();
+      }, 250);
+      state.timers.add(watch);
+      worker.onmessage = ({ data }) => {
+        if (warmState !== state) { finish(); return; }
+        heard = performance.now();
+        if (data >= 0) { at = data; return; }
+        finish();
+      };
+      worker.onerror = () => finish();
+      worker.postMessage({ module: compiled, lane, count: lanes.length, after });
+    };
+    lanes.forEach((w, lane) => run(w, lane));
+  }, () => stopWarming());
+}
+
+// ── Quiet SW registration & one-shot `WebAssembly.LinkError` recovery ────────────────────────
+function isWasmMismatch(err) {
+  if (typeof WebAssembly === 'object' && typeof WebAssembly.LinkError === 'function' && err instanceof WebAssembly.LinkError) return true;
+  if (err && typeof err === 'object' && err.name === 'LinkError') return true;
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /import function .* must be callable|function import requires a callable|WebAssembly\.instantiate(?:Streaming)?\(\): Import #|incompatible import type/i.test(msg);
+}
+async function recoverWasmMismatch(err) {
+  if (isPlayground || !navigator.onLine || !isWasmMismatch(err) || !navigator.serviceWorker?.controller) return false;
+  if (safeGetItem('sessionStorage', WASM_MISMATCH_KEY) === '1') return false;
+  if (!safeSetItem('sessionStorage', WASM_MISMATCH_KEY, '1')) return false;
+  try {
+    const scope = new URL('./', location.href);
+    const prefix = `rune-v2:${encodeURIComponent(scope.pathname)}:`;
+    for (const name of await caches.keys()) {
+      if (name.startsWith(prefix) || LEGACY_SW_CACHE_RE.test(name)) await caches.delete(name);
+    }
+    const reg = await navigator.serviceWorker.getRegistration('./');
+    await reg?.update().catch(() => {});
+    reg?.waiting?.postMessage({ type: 'SKIP_WAITING' });
+  } catch {}
+  location.reload();
+  return true;
+}
+// Explicit service-worker update machine (`idle | ready | applying | reloading`, matching
+// `packages/gui-plugins/src/updater/web-driver.ts` & `web-machine.ts`): keeps upgrades waiting
+// until the user clicks Reload in the in-app `oc-2` toast/pill, then reloads every controlled tab.
+const SW_CHECK_SPACING_MS = 60_000;
+const SW_CHECK_INTERVAL_MS = 10 * 60_000;
+const SW_APPLY_TIMEOUT_MS = 10_000;
+let swUpdateState = { kind: 'idle' };
+let swApplyTimer = null;
+function publishSwUpdateState(kind) {
+  window.opencodeWebUpdateState = kind === 'reloading' ? 'applying' : kind;
+  window.dispatchEvent(new CustomEvent('opencodewebupdate', { detail: { state: window.opencodeWebUpdateState } }));
+}
+function stepSwUpdate(state, event) {
+  if (state.kind === 'reloading') return { state, effects: [] };
+  switch (event.type) {
+    case 'waiting':
+      if (!event.worker || state.kind === 'applying') return { state, effects: [] };
+      if (state.kind === 'ready' && state.worker === event.worker) return { state, effects: [] };
+      return { state: { kind: 'ready', worker: event.worker }, effects: [{ type: 'publish', kind: 'ready' }] };
+    case 'redundant':
+      if ((state.kind === 'ready' || state.kind === 'applying') && state.worker === event.worker) {
+        return { state: { kind: 'idle' }, effects: [{ type: 'clearTimer' }, { type: 'publish', kind: 'idle' }] };
+      }
+      return { state, effects: [] };
+    case 'apply':
+      if (state.kind !== 'ready') return { state, effects: [] };
+      if (state.worker.state === 'activated' || event.controller === state.worker) {
+        return { state: { kind: 'reloading' }, effects: [{ type: 'reload' }] };
+      }
+      return {
+        state: { kind: 'applying', worker: state.worker },
+        effects: [{ type: 'publish', kind: 'applying' }, { type: 'skipWaiting', worker: state.worker }],
+      };
+    case 'controllerchange':
+      return event.wasControlled
+        ? { state: { kind: 'reloading' }, effects: [{ type: 'clearTimer' }, { type: 'reload' }] }
+        : { state, effects: [] };
+    case 'applyTimeout':
+      return state.kind === 'applying'
+        ? { state: { kind: 'reloading' }, effects: [{ type: 'reload' }] }
+        : { state, effects: [] };
+    default:
+      return { state, effects: [] };
+  }
+}
+function dispatchSwUpdate(event) {
+  const { state, effects } = stepSwUpdate(swUpdateState, event);
+  swUpdateState = state;
+  for (const fx of effects) {
+    if (fx.type === 'publish') publishSwUpdateState(fx.kind);
+    else if (fx.type === 'clearTimer') { if (swApplyTimer !== null) { clearTimeout(swApplyTimer); swApplyTimer = null; } }
+    else if (fx.type === 'skipWaiting') {
+      try { fx.worker.postMessage({ type: 'SKIP_WAITING' }); } catch { location.reload(); return; }
+      if (swApplyTimer !== null) clearTimeout(swApplyTimer);
+      swApplyTimer = setTimeout(() => { swApplyTimer = null; dispatchSwUpdate({ type: 'applyTimeout' }); }, SW_APPLY_TIMEOUT_MS);
+    } else if (fx.type === 'reload') {
+      location.reload();
+    }
+  }
+}
+function registerWebSw() {
+  if (isPlayground || !navigator.serviceWorker) return;
+  const sw = navigator.serviceWorker;
+  const wasControlled = !!sw.controller;
+  const tracked = new WeakSet();
+  const reportBuild = controller => {
+    if (controller && PAGE.build) {
+      try { controller.postMessage({ type: 'CLIENT_BUILD', build: PAGE.build }); } catch {}
+    }
+  };
+  reportBuild(sw.controller);
+  window.opencodeWebUpdateState = 'idle';
+  window.opencodeApplyWebUpdate = () => dispatchSwUpdate({ type: 'apply', controller: sw.controller ?? null });
+  sw.addEventListener('controllerchange', () => {
+    reportBuild(sw.controller);
+    dispatchSwUpdate({ type: 'controllerchange', wasControlled });
+  });
+  const watchWorker = worker => {
+    if (!worker || tracked.has(worker)) return;
+    tracked.add(worker);
+    const onState = () => {
+      if (worker.state === 'installed' && sw.controller) dispatchSwUpdate({ type: 'waiting', worker });
+      else if (worker.state === 'redundant') dispatchSwUpdate({ type: 'redundant', worker });
+    };
+    worker.addEventListener('statechange', onState);
+    onState();
+  };
+  sw.register('sw.js', { scope: './' })
+    .then(reg => {
+      reportBuild(sw.controller ?? reg.active);
+      if (reg.waiting && sw.controller) { watchWorker(reg.waiting); dispatchSwUpdate({ type: 'waiting', worker: reg.waiting }); }
+      if (reg.installing) watchWorker(reg.installing);
+      reg.addEventListener('updatefound', () => watchWorker(reg.installing));
+      let lastCheck = Date.now();
+      const checkForUpdate = () => {
+        if (!navigator.onLine) return;
+        const now = Date.now();
+        if (now - lastCheck < SW_CHECK_SPACING_MS) return;
+        lastCheck = now;
+        reg.update().catch(() => {});
+      };
+      document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') checkForUpdate(); });
+      window.addEventListener('online', checkForUpdate);
+      setInterval(() => { if (document.visibilityState === 'visible') checkForUpdate(); }, SW_CHECK_INTERVAL_MS);
+    })
+    .catch(() => {});
+}
+
+// ── Explicit `runepanic` recovery overlay (`oc-2` styling, zero `#009fff`) ───────────────────
+let panicState = { kind: 'idle' };
+window.addEventListener('runepanic', event => {
+  event.preventDefault();
+  if (panicState.kind === 'shown') return;
+  panicState = { kind: 'shown' };
+  stopWarming();
+  clearFirstReads();
+  for (const el of document.querySelectorAll('canvas[data-rune-canvas]')) el.remove();
+  if (skeletonEl) skeletonEl.hidden = true;
+  if (statusEl) statusEl.hidden = true;
+  const message = typeof event.detail?.message === 'string' && event.detail.message.trim()
+    ? event.detail.message.trim().slice(0, 300)
+    : 'An unexpected error interrupted this tab.';
+  const overlay = document.createElement('div');
+  overlay.id = 'panic-recovery';
+  overlay.setAttribute('role', 'alertdialog');
+  overlay.setAttribute('aria-modal', 'true');
+  overlay.style.cssText = 'position:fixed;inset:0;z-index:20;box-sizing:border-box;display:grid;place-items:center;padding:24px;background:var(--bg-deep);touch-action:manipulation;';
+  const card = document.createElement('div');
+  card.className = 'panic-card';
+  const heading = document.createElement('h2');
+  heading.textContent = 'OpenCode ran into a problem';
+  heading.style.cssText = 'margin:0 0 8px;font-size:14px;font-weight:600;color:var(--fg);';
+  const body = document.createElement('p');
+  body.textContent = 'Reload this tab to continue. Unsaved changes from the last few seconds may need to be re-entered.';
+  body.style.cssText = 'margin:0 0 10px;font-size:13px;line-height:19px;color:var(--fg-muted);';
+  const pre = document.createElement('pre');
+  pre.textContent = message;
+  pre.style.cssText = 'margin:0 0 14px;padding:8px 10px;font:11px/16px ui-monospace,monospace;white-space:pre-wrap;word-break:break-word;border:1px solid var(--border);border-radius:6px;background:var(--bg-deep);color:var(--fg-muted);max-height:120px;overflow:auto;';
+  const actions = document.createElement('div');
+  actions.style.cssText = 'display:flex;justify-content:flex-end;gap:8px;';
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'panic-btn';
+  btn.textContent = 'Reload';
+  btn.onclick = () => location.reload();
+  actions.append(btn);
+  card.append(heading, body, pre, actions);
+  overlay.append(card);
+  document.body.append(overlay);
+  btn.focus();
+});
+
+// ── Main boot sequence ───────────────────────────────────────────────────────────────────────
+if (!needsSlash) {
+  const target = resolvePageServer();
+  const pageServer = target.kind === 'ok' ? target.url : null;
+  let authState = { kind: 'none', server: pageServer ? serverKey(pageServer) : '' };
+  const dispatchAuth = event => {
+    const { state, effects } = stepAuth(authState, event);
+    authState = state;
+    for (const fx of effects) {
+      if (fx.type === 'persist') saveStoredToken(fx.server, fx.token);
+      else if (fx.type === 'clearFirstReads') clearFirstReads();
+      else if (fx.type === 'clearLegacyCookies') clearLegacyCookies();
+      else if (fx.type === 'revokeMatching') revokeMatchingToken(fx.server, fx.authHeader);
+      else if (fx.type === 'forgetAll') { if (fx.server) forgetStoredToken(fx.server); else clearLegacyCookies(); }
+    }
+  };
+
+  if (!isPlayground && target.kind === 'ok') {
+    window.opencodeSetPageToken = (base, token) => dispatchAuth({ type: 'setVerified', server: base, token });
+    window.opencodeAuthConfirmed = (base, confirmedAuth) => dispatchAuth({ type: 'confirmed', server: base, authHeader: confirmedAuth });
+    window.opencodeAuthRejected = (rejectedBase, rejectedAuth) => dispatchAuth({ type: 'rejected', server: rejectedBase, authHeader: rejectedAuth });
+    window.opencodeSignOut = () => {
+      dispatchAuth({ type: 'signOut' });
+      const nextUrl = new URL(folder, location.origin);
+      const next = new URLSearchParams(location.search);
+      next.delete('password');
+      next.delete('auth_token');
+      next.delete('settings');
+      if (target.explicit && pageServer) next.set('server', pageServer);
+      else next.delete('server');
+      nextUrl.search = next.toString();
+      location.replace(nextUrl.href);
+    };
+  }
+
+  (async () => {
+    if (!hasJspi) {
+      await localeState.promise;
+      setStatus({ kind: 'error', key: 'rune.web.needsJspi' });
+      return;
+    }
+    if (target.kind === 'invalid') {
+      await localeState.promise;
+      setStatus({ kind: 'error', key: 'server.connect.address.invalid' });
+      return;
+    }
+
+    const appPromise = import('./app.js');
+    const fetchedWasm = fetch(wasmUrl);
+    const compiledWasm = typeof WebAssembly.compileStreaming === 'function'
+      ? WebAssembly.compileStreaming(fetchedWasm).catch(() => fetch(wasmUrl))
+      : fetchedWasm;
+    startWarming(compiledWasm);
+
+    let token = null;
+    if (!isPlayground && pageServer) {
+      const stored = readStoredToken(pageServer);
+      let candidate = null;
+      if (initialUrlAuth.pairCode) {
+        const redeemed = await redeemPairingCode(pageServer, initialUrlAuth.pairCode);
+        if (redeemed.kind === 'ok') {
+          candidate = redeemed.token;
+        } else {
+          window.opencodeInitialPairError = redeemed.kind;
+        }
+      } else if (initialUrlAuth.directToken) {
+        candidate = initialUrlAuth.directToken;
+      }
+      if (candidate && authOf(candidate) !== authOf(stored)) {
+        token = candidate;
+        dispatchAuth({ type: 'init', server: pageServer, token, verified: false });
+      } else if (stored) {
+        token = stored;
+        dispatchAuth({ type: 'init', server: pageServer, token, verified: true });
+      } else {
+        dispatchAuth({ type: 'init', server: pageServer, token: null, verified: false });
+      }
+      startFirstReads(pageServer, token);
+    }
+
+    try {
+      const [app, mod] = await Promise.all([appPromise, compiledWasm, localeState.promise]);
+      const wasm = await app.default({ module_or_path: mod });
+      globalThis.__runeWasm = wasm;
+      stopWarming();
+      document.addEventListener('runepresent', () => {
+        stopWarming();
+        safeRemoveItem('sessionStorage', WASM_MISMATCH_KEY);
+        setStatus({ kind: 'done' });
+        registerWebSw();
+      }, { once: true });
+      await app.start(pageServer ?? undefined, token ?? undefined);
+    } catch (error) {
+      stopWarming();
+      clearFirstReads();
+      if (await recoverWasmMismatch(error)) return;
+      setStatus({ kind: 'error', text: error instanceof Error ? error.message : String(error) });
+      console.error(error);
+    }
+  })();
+}
