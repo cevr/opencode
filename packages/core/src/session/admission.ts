@@ -80,6 +80,10 @@ export const Sources = {
     keeps: false,
     why: "the notice of the user's own request to background a session's blocking work",
   },
+  automation: {
+    keeps: false,
+    why: "an automation's pause notice to the session that owns it: it has no other home",
+  },
 } as const
 
 export type Source = keyof typeof Sources
@@ -116,6 +120,10 @@ export const Exempt: Record<string, { readonly sites: number; readonly why: stri
     sites: 2,
     why: "the parent's turn prompting its own child (a deliberate act of a live, prompted parent; upstream kept), and the external agent kind's admit check (`externals.admit`): no session admission",
   },
+  "packages/core/src/tool/plugin/cross-session.ts": {
+    sites: 2,
+    why: "the cross-session tools (session_tools flag): a user-requested prompt to an independent session, and a new session's first prompt, each from a live, prompted turn (as the subagent tool's); upstream kept",
+  },
   "packages/core/src/tool/plugin/codemode-agents.ts": {
     sites: 4,
     why: "Code Mode's agent() prompting the child it created: its task, a retry of it, a schema reminder, and a worker handle's turn (a deliberate act of a live, prompted parent); upstream kept",
@@ -133,7 +141,6 @@ export const Exempt: Record<string, { readonly sites: number; readonly why: stri
     why: "a subagent command's prompt to the child it just created for the user's command; upstream kept",
   },
   "packages/core/src/aisdk.ts": { sites: 1, why: "a model request's prompt field: no session admission" },
-  "packages/core/src/codemode/instructions.ts": { sites: 1, why: "an instruction template: no session admission" },
 }
 
 /**

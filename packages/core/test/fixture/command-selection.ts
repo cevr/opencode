@@ -5,8 +5,9 @@ import { mkdir, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { Effect, Layer } from "effect"
 import { ChatCompletions } from "@opencode/ai/apis"
-import { LanguageModel } from "@opencode/ai/effect"
+
 import { TestLLM } from "@opencode/ai/testing"
+import { languageModel } from "../../../ai/test/lib/model"
 import { Agent } from "@opencode/core/agent"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
@@ -28,7 +29,7 @@ import { offlineModels } from "./models"
 import { tmpdirScoped } from "./tmpdir"
 import { database } from "./test-database"
 
-const llm = TestLLM.testLayer({ fallback: TestLLM.text("Done", "work") })
+const llm = TestLLM.layer({ fallback: TestLLM.text("Done", "work") })
 
 export const commandLayer = (replacements: LayerNode.Replacements = [], file?: string) =>
   Layer.merge(
@@ -47,7 +48,7 @@ export const commandLayer = (replacements: LayerNode.Replacements = [], file?: s
             resolve: () =>
               Effect.succeed(
                 SessionRunnerModel.resolved(
-                  LanguageModel.make({
+                  languageModel({
                     id: "m",
                     provider: "test",
                     api: ChatCompletions.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }),

@@ -39,6 +39,8 @@ const INTERRUPT_WAIT = "500 millis"
 // How long a foreground command runs before it moves to the background and its call returns its handle (upstream's
 // default timeout); `experimental.shell_background_after` replaces it (0: never), a call's `timeout` overrides both.
 export const DEFAULT_TIMEOUT_MS = 2 * 60 * 1_000
+// Upstream b42c3f0115: a call's own foreground wait is capped; past it the command moves to the background.
+const MAX_TIMEOUT_MS = 10 * 60 * 1_000
 // How long a `wait` action waits by default.
 const DEFAULT_WAIT_MS = 10 * 60 * 1_000
 // The output a handle shows: the tail of a command that moved to the background or started there, and the
@@ -116,7 +118,7 @@ export const Input = Schema.StructWithRest(
         "Run: working directory to execute it in. Defaults to the current working directory. When possible, avoid changing directories in the command and set the working directory here instead.",
     }),
     timeout: Schema.optionalKey(NonNegativeInt).annotate({
-      description: `Run: milliseconds. For a foreground command, how long it may run before it moves to the background and the call returns its handle (it is never killed); 0 waits until it ends. Defaults to ${DEFAULT_TIMEOUT_MS}. For a background command, a deadline after which it is killed; none by default.`,
+      description: `Run: milliseconds. For a foreground command, how long it may run before it moves to the background and the call returns its handle (it is never killed), capped at ${MAX_TIMEOUT_MS} (10 minutes); 0 waits until it ends. Defaults to ${DEFAULT_TIMEOUT_MS}. For a background command, a deadline after which it is killed; none by default.`,
     }),
     description: Schema.optionalKey(Schema.String).annotate({
       description: "Run: a few words on what the command does, shown when the session's shells are listed.",
@@ -524,7 +526,8 @@ export const Plugin = {
     const cursors = new Map<string, number>()
 
     const backgroundAfter = Effect.fnUntraced(function* (input: Input, context: Tool.Context) {
-      if (input.timeout !== undefined) return input.timeout
+      if (input.timeout !== undefined)
+        return context.codemode || input.timeout === 0 ? input.timeout : Math.min(input.timeout, MAX_TIMEOUT_MS)
       // Inside Code Mode a command runs until it exits, as upstream's: a slow script backgrounds as a whole (CodeModeJob).
       if (context.codemode) return 0
       return Config.latest(yield* config.entries(), "experimental")?.shell_background_after ?? DEFAULT_TIMEOUT_MS

@@ -59,6 +59,7 @@ impl Client {
     endpoint!(" `POST /api/session/:sessionID/background` (`background`)", session_background, session_background_call, empty, (), input: SessionBackgroundInput);
     endpoint!(" `GET /api/session/:sessionID/message/:messageID` (`message.get`)", session_message_get, session_message_get_call, data, SessionMessageGetOutput, input: SessionMessageGetInput);
     endpoint!(" `GET /api/session/:sessionID/form` (`form.list`)", session_form_list, session_form_list_call, data, SessionFormListOutput, input: SessionFormListInput);
+    endpoint!(" `GET /api/session/:sessionID/family/request` (`family.request.list`)", session_family_request_list, session_family_request_list_call, data, SessionFamilyRequestListOutput, input: SessionFamilyRequestListInput);
     endpoint!(" `POST /api/session/:sessionID/form` (`form.create`)", session_form_create, session_form_create_call, data, SessionFormCreateOutput, input: SessionFormCreateInput);
     endpoint!(" `GET /api/session/:sessionID/form/:formID` (`form.get`)", session_form_get, session_form_get_call, data, SessionFormGetOutput, input: SessionFormGetInput);
     endpoint!(" `POST /api/session/:sessionID/form/:formID/reply` (`form.reply`)", session_form_reply, session_form_reply_call, empty, (), input: SessionFormReplyInput);
@@ -77,10 +78,13 @@ impl Client {
     endpoint!(" `DELETE /api/experimental/session/:sessionID/instructions/entries/:key` (`instructions.entry.remove`)", experimental_session_instructions_entry_remove, experimental_session_instructions_entry_remove_call, empty, (), input: ExperimentalSessionInstructionsEntryRemoveInput);
     endpoint!(" `GET /api/experimental/session/:sessionID/log` (`log`)", experimental_session_log, experimental_session_log_call, sse, SseResponse<ExperimentalSessionLogOutput>, input: ExperimentalSessionLogInput);
     endpoint!(" `GET /api/session/:sessionID/message` (`list`)", message_list, message_list_call, json, MessageListOutput, input: MessageListInput);
+    endpoint!(" `GET /api/session/:sessionID/outline` (`outline`)", message_outline, message_outline_call, data, MessageOutlineOutput, input: MessageOutlineInput);
     endpoint!(" `GET /api/model` (`list`)", model_list, model_list_call, json, ModelListOutput, input: ModelListInput);
     endpoint!(" `GET /api/model/default` (`default`)", model_default, model_default_call, json, ModelDefaultOutput, input: ModelDefaultInput);
     endpoint!(" `POST /api/experimental/generate/text` (`text`)", experimental_generate_text, experimental_generate_text_call, data, ExperimentalGenerateTextOutput, input: ExperimentalGenerateTextInput);
     endpoint!(" `POST /api/experimental/generate/image` (`image`)", experimental_generate_image, experimental_generate_image_call, data, ExperimentalGenerateImageOutput, input: ExperimentalGenerateImageInput);
+    endpoint!(" `POST /api/experimental/generate/speech` (`speech`)", experimental_generate_speech, experimental_generate_speech_call, binary, bytes::Bytes, input: ExperimentalGenerateSpeechInput);
+    endpoint!(" `POST /api/experimental/generate/transcription` (`transcription`)", experimental_generate_transcription, experimental_generate_transcription_call, data, ExperimentalGenerateTranscriptionOutput, input: ExperimentalGenerateTranscriptionInput);
     endpoint!(" `POST /api/experimental/generate/video` (`video.create`)", experimental_generate_video_create, experimental_generate_video_create_call, data, ExperimentalGenerateVideoCreateOutput, input: ExperimentalGenerateVideoCreateInput);
     endpoint!(" `GET /api/experimental/generate/video/:id` (`video.get`)", experimental_generate_video_get, experimental_generate_video_get_call, data, ExperimentalGenerateVideoGetOutput, input: ExperimentalGenerateVideoGetInput);
     endpoint!(" `POST /api/experimental/generate/decisions` (`decisions`)", experimental_generate_decisions, experimental_generate_decisions_call, data, ExperimentalGenerateDecisionsOutput, input: ExperimentalGenerateDecisionsInput);
@@ -187,6 +191,7 @@ impl Client {
     endpoint!(" `POST /api/experimental/automation` (`automation.create`)", experimental_automation_create, experimental_automation_create_call, data, ExperimentalAutomationCreateOutput, input: ExperimentalAutomationCreateInput);
     endpoint!(" `GET /api/experimental/automation` (`automation.list`)", experimental_automation_list, experimental_automation_list_call, data, ExperimentalAutomationListOutput, input: ExperimentalAutomationListInput);
     endpoint!(" `GET /api/experimental/automation/:automationID` (`automation.get`)", experimental_automation_get, experimental_automation_get_call, data, ExperimentalAutomationGetOutput, input: ExperimentalAutomationGetInput);
+    endpoint!(" `PATCH /api/experimental/automation/:automationID` (`automation.update`)", experimental_automation_update, experimental_automation_update_call, data, ExperimentalAutomationUpdateOutput, input: ExperimentalAutomationUpdateInput);
     endpoint!(" `POST /api/experimental/automation/:automationID/pause` (`automation.pause`)", experimental_automation_pause, experimental_automation_pause_call, data, ExperimentalAutomationPauseOutput, input: ExperimentalAutomationPauseInput);
     endpoint!(" `POST /api/experimental/automation/:automationID/resume` (`automation.resume`)", experimental_automation_resume, experimental_automation_resume_call, data, ExperimentalAutomationResumeOutput, input: ExperimentalAutomationResumeInput);
     endpoint!(" `POST /api/experimental/automation/:automationID/run` (`automation.run`)", experimental_automation_run, experimental_automation_run_call, data, ExperimentalAutomationRunOutput, input: ExperimentalAutomationRunInput);
@@ -246,6 +251,7 @@ impl Client {
     endpoint!(" `POST /api/shell` (`create`)", shell_create, shell_create_call, json, ShellCreateOutput, input: ShellCreateInput);
     endpoint!(" `GET /api/shell/:id` (`get`)", shell_get, shell_get_call, json, ShellGetOutput, input: ShellGetInput);
     endpoint!(" `GET /api/shell/:id/output` (`output`)", shell_output, shell_output_call, json, ShellOutputOutput, input: ShellOutputInput);
+    endpoint!(" `POST /api/shell/:id/kill` (`kill`)", shell_kill, shell_kill_call, json, ShellKillOutput, input: ShellKillInput);
     endpoint!(" `DELETE /api/shell/:id` (`remove`)", shell_remove, shell_remove_call, empty, (), input: ShellRemoveInput);
     endpoint!(" `GET /api/reference` (`list`)", reference_list, reference_list_call, json, ReferenceListOutput, input: ReferenceListInput);
     endpoint!(" `GET /api/worktree` (`list`)", worktree_list, worktree_list_call, json, WorktreeListOutput, input: WorktreeListInput);

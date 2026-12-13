@@ -23,6 +23,8 @@ pub struct ServerInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hostname: Option<String>,
     pub urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<Vec<String>>,
     pub paths: ServerInfoPaths,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<ServerInfoCapabilities>,
@@ -679,6 +681,14 @@ pub struct SessionInfoFork {
     pub boundary: SessionForkBoundary,
 }
 
+literal_enum! {
+/// `Model.SelectionOrigin`
+ModelSelectionOrigin {
+    Explicit => "explicit",
+    Default => "default",
+}
+}
+
 /// `Money.USD`
 pub type MoneyUSD = f64;
 
@@ -774,6 +784,8 @@ pub struct SessionInfo {
     pub agent: Option<AgentID>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelRef>,
+    #[serde(rename = "modelOrigin", default, skip_serializing_if = "Option::is_none")]
+    pub model_origin: Option<ModelSelectionOrigin>,
     #[serde(serialize_with = "crate::ser::number")]
     pub cost: MoneyUSD,
     pub tokens: TokenUsageInfo,
@@ -818,6 +830,7 @@ pub struct SessionCreateInput {
     pub title: Option<Option<String>>,
     pub agent: Option<Option<AgentID>>,
     pub model: Option<Option<ModelRef>>,
+    pub model_origin: Option<Option<ModelSelectionOrigin>>,
     pub location: Option<Option<LocationPublicRef>>,
     pub metadata: Option<Option<SessionMetadata>>,
     pub permissions: Option<Option<PermissionRuleset>>,
@@ -871,6 +884,7 @@ pub struct SessionSwitchAgentInput {
 pub struct SessionSwitchModelInput {
     pub session_id: SessionID,
     pub model: ModelRef,
+    pub origin: Option<Option<ModelSelectionOrigin>>,
 }
 
 /// Input of `Client::session_update`.
@@ -1094,18 +1108,20 @@ pub struct SessionInboxSyntheticPayload {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SessionInboxSynthetic {
+pub struct SessionInboxSyntheticAdmitted {
     pub id: SessionMessageID,
     #[serde(rename = "sessionID")]
     pub session_id: SessionID,
     pub time: SessionInboxUserTime,
-    pub r#type: tag::Synthetic,
+    pub r#type: String,
     pub payload: SessionInboxSyntheticPayload,
     pub delivery: SessionInboxDelivery,
+    #[serde(default, deserialize_with = "crate::de::double_option", skip_serializing_if = "Option::is_none")]
+    pub held: Option<Option<bool>>,
 }
 
 /// Output of `Client::session_synthetic`.
-pub type SessionSyntheticOutput = SessionInboxSynthetic;
+pub type SessionSyntheticOutput = SessionInboxSyntheticAdmitted;
 
 /// Input of `Client::session_shell`.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -1115,16 +1131,27 @@ pub struct SessionShellInput {
     pub command: String,
 }
 
+literal_enum! {
+SessionCompactInputReason {
+    Auto => "auto",
+    Manual => "manual",
+}
+}
+
 /// Input of `Client::session_compact`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SessionCompactInput {
     pub session_id: SessionID,
     pub id: Option<SessionMessageID>,
     pub delivery: Option<SessionInboxDelivery>,
+    pub reason: Option<SessionCompactInputReason>,
 }
 
-/// Any value but `null`.
-pub type SessionInboxCompactionPayload = crate::de::NotNull;
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SessionInboxCompactionPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<SessionCompactInputReason>,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionInboxCompaction {
@@ -1357,6 +1384,8 @@ pub struct SessionMessageAssistantTime {
     #[serde(default, serialize_with = "crate::ser::option_number", skip_serializing_if = "Option::is_none")]
     pub completed: Option<f64>,
 }
+
+string_type!(CredentialID, "`Credential.ID`");
 
 /// `Session.Message.Native`
 pub type SessionMessageNative = IndexMap<String, serde_json::Value>;
@@ -1644,6 +1673,8 @@ pub struct SessionMessageAssistant {
     pub r#type: tag::Assistant,
     pub agent: AgentID,
     pub model: ModelRef,
+    #[serde(rename = "credentialID", default, skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<CredentialID>,
     pub content: Vec<SessionMessageAssistantContentItem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<SessionMessageAssistantSnapshot>,
@@ -1663,13 +1694,6 @@ pub struct SessionMessageAssistant {
     pub retry: Option<SessionMessageAssistantRetry>,
 }
 
-literal_enum! {
-SessionMessageCompactionRunningReason {
-    Auto => "auto",
-    Manual => "manual",
-}
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionMessageCompactionRunning {
     pub r#type: tag::Compaction,
@@ -1678,7 +1702,7 @@ pub struct SessionMessageCompactionRunning {
     pub metadata: Option<IndexMap<String, serde_json::Value>>,
     pub time: SessionInboxUserTime,
     pub status: tag::Running,
-    pub reason: SessionMessageCompactionRunningReason,
+    pub reason: SessionCompactInputReason,
     pub summary: String,
 }
 
@@ -1690,9 +1714,11 @@ pub struct SessionMessageCompactionCompleted {
     pub metadata: Option<IndexMap<String, serde_json::Value>>,
     pub time: SessionInboxUserTime,
     pub status: tag::Completed,
-    pub reason: SessionMessageCompactionRunningReason,
+    pub reason: SessionCompactInputReason,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelRef>,
+    #[serde(rename = "credentialID", default, skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<CredentialID>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native: Option<SessionMessageNative>,
     pub summary: String,
@@ -1710,7 +1736,7 @@ pub struct SessionMessageCompactionFailed {
     pub metadata: Option<IndexMap<String, serde_json::Value>>,
     pub time: SessionInboxUserTime,
     pub status: tag::Failed,
-    pub reason: SessionMessageCompactionRunningReason,
+    pub reason: SessionCompactInputReason,
     pub error: SessionStructuredError,
     #[serde(default, serialize_with = "crate::ser::option_number", skip_serializing_if = "Option::is_none")]
     pub cost: Option<MoneyUSD>,
@@ -1810,7 +1836,7 @@ impl SessionMessageCompaction {
     }
 
     /// The `reason` field, of the members that have it.
-    pub fn reason(&self) -> Option<&SessionMessageCompactionRunningReason> {
+    pub fn reason(&self) -> Option<&SessionCompactInputReason> {
         match self {
             Self::Running(value) => Some(&value.reason),
             Self::Completed(value) => Some(&value.reason),
@@ -2180,6 +2206,17 @@ pub struct SessionInboxListInput {
     pub session_id: SessionID,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionInboxSynthetic {
+    pub id: SessionMessageID,
+    #[serde(rename = "sessionID")]
+    pub session_id: SessionID,
+    pub time: SessionInboxUserTime,
+    pub r#type: tag::Synthetic,
+    pub payload: SessionInboxSyntheticPayload,
+    pub delivery: SessionInboxDelivery,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct SessionInboxMovePayload {
     #[serde(rename = "projectID")]
@@ -2374,6 +2411,15 @@ string_type!(FormID, "`Form.ID`");
 
 /// `Form.Metadata`
 pub type FormMetadata = IndexMap<String, serde_json::Value>;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct FormAction {
+    pub key: String,
+    pub label: String,
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<String>,
+}
 
 literal_enum! {
 FormWhenOp {
@@ -2729,11 +2775,53 @@ pub struct FormInfo {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<FormMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actions: Option<Vec<FormAction>>,
     pub fields: FormFields,
 }
 
 /// Output of `Client::session_form_list`.
 pub type SessionFormListOutput = Vec<FormInfo>;
+
+/// Input of `Client::session_family_request_list`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SessionFamilyRequestListInput {
+    pub session_id: SessionID,
+}
+
+string_type!(PermissionID, "`Permission.ID`");
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct PermissionSource {
+    pub r#type: String,
+    #[serde(rename = "messageID")]
+    pub message_id: String,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct PermissionRequest {
+    pub id: PermissionID,
+    #[serde(rename = "sessionID")]
+    pub session_id: SessionID,
+    pub action: String,
+    pub resources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<IndexMap<String, serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<PermissionSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SessionFamilyRequestListOutput {
+    pub sessions: Vec<SessionID>,
+    pub permissions: Vec<PermissionRequest>,
+    pub forms: Vec<FormInfo>,
+}
 
 /// Input of `Client::session_form_create`.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -2742,6 +2830,7 @@ pub struct SessionFormCreateInput {
     pub id: Option<Option<FormID>>,
     pub title: String,
     pub metadata: Option<FormMetadata>,
+    pub actions: Option<Vec<FormAction>>,
     pub fields: FormFields,
 }
 
@@ -2860,6 +2949,8 @@ pub struct FormDetail {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<FormMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actions: Option<Vec<FormAction>>,
     pub fields: FormFields,
     pub state: FormState,
 }
@@ -3468,6 +3559,8 @@ pub struct SessionCreatedData {
     pub agent: Option<AgentID>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelRef>,
+    #[serde(rename = "modelOrigin", default, skip_serializing_if = "Option::is_none")]
+    pub model_origin: Option<ModelSelectionOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<SessionMetadata>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3517,6 +3610,8 @@ pub struct SessionModelSelectedData {
     #[serde(rename = "sessionID")]
     pub session_id: SessionID,
     pub model: ModelRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<ModelSelectionOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous: Option<ModelRef>,
 }
@@ -4140,6 +4235,8 @@ pub struct SessionStepStartedData {
     pub assistant_message_id: SessionMessageID,
     pub agent: AgentID,
     pub model: ModelRef,
+    #[serde(rename = "credentialID", default, skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<CredentialID>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<SnapshotID>,
     pub started: i64,
@@ -4193,6 +4290,31 @@ pub struct SessionStepStreamed {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<LocationRef>,
     pub data: SessionStepFirstTokenData,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SessionStepUsageData {
+    #[serde(rename = "sessionID")]
+    pub session_id: SessionID,
+    #[serde(rename = "assistantMessageID")]
+    pub assistant_message_id: SessionMessageID,
+    #[serde(serialize_with = "crate::ser::number")]
+    pub cost: MoneyUSD,
+    pub tokens: TokenUsageInfo,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SessionStepUsage {
+    pub id: EventID,
+    #[serde(serialize_with = "crate::ser::number")]
+    pub created: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<IndexMap<String, serde_json::Value>>,
+    pub r#type: tag::SessionStepUsage,
+    pub durable: SessionCreatedDurable,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<LocationRef>,
+    pub data: SessionStepUsageData,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4299,6 +4421,8 @@ pub struct SessionTextEndedData {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native: Option<SessionMessageNative>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -4542,7 +4666,7 @@ pub struct SessionRetryScheduled {
 pub struct SessionCompactionStartedData {
     #[serde(rename = "sessionID")]
     pub session_id: SessionID,
-    pub reason: SessionMessageCompactionRunningReason,
+    pub reason: SessionCompactInputReason,
     #[serde(rename = "inputID", default, skip_serializing_if = "Option::is_none")]
     pub input_id: Option<SessionMessageID>,
 }
@@ -4565,9 +4689,11 @@ pub struct SessionCompactionStarted {
 pub struct SessionCompactionEndedData {
     #[serde(rename = "sessionID")]
     pub session_id: SessionID,
-    pub reason: SessionMessageCompactionRunningReason,
+    pub reason: SessionCompactInputReason,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelRef>,
+    #[serde(rename = "credentialID", default, skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<CredentialID>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native: Option<SessionMessageNative>,
     pub text: String,
@@ -4595,7 +4721,7 @@ pub struct SessionCompactionEnded {
 pub struct SessionCompactionFailedData {
     #[serde(rename = "sessionID")]
     pub session_id: SessionID,
-    pub reason: SessionMessageCompactionRunningReason,
+    pub reason: SessionCompactInputReason,
     pub error: SessionStructuredError,
     #[serde(rename = "inputID", default, skip_serializing_if = "Option::is_none")]
     pub input_id: Option<SessionMessageID>,
@@ -4821,6 +4947,7 @@ pub enum SessionEventDurable {
     SessionStepStarted(SessionStepStarted),
     SessionStepFirstToken(SessionStepFirstToken),
     SessionStepStreamed(SessionStepStreamed),
+    SessionStepUsage(SessionStepUsage),
     SessionStepEnded(SessionStepEnded),
     SessionStepFailed(SessionStepFailed),
     SessionTextStarted(SessionTextStarted),
@@ -4883,6 +5010,7 @@ impl SessionEventDurable {
             Some("session.step.started") => raw.variant().map(Self::SessionStepStarted),
             Some("session.step.first-token") => raw.variant().map(Self::SessionStepFirstToken),
             Some("session.step.streamed") => raw.variant().map(Self::SessionStepStreamed),
+            Some("session.step.usage") => raw.variant().map(Self::SessionStepUsage),
             Some("session.step.ended") => raw.variant().map(Self::SessionStepEnded),
             Some("session.step.failed") => raw.variant().map(Self::SessionStepFailed),
             Some("session.text.started") => raw.variant().map(Self::SessionTextStarted),
@@ -4941,6 +5069,7 @@ impl SessionEventDurable {
             Self::SessionStepStarted(value) => value.r#type.as_str(),
             Self::SessionStepFirstToken(value) => value.r#type.as_str(),
             Self::SessionStepStreamed(value) => value.r#type.as_str(),
+            Self::SessionStepUsage(value) => value.r#type.as_str(),
             Self::SessionStepEnded(value) => value.r#type.as_str(),
             Self::SessionStepFailed(value) => value.r#type.as_str(),
             Self::SessionTextStarted(value) => value.r#type.as_str(),
@@ -4997,6 +5126,7 @@ impl SessionEventDurable {
             Self::SessionStepStarted(value) => value.id.as_str(),
             Self::SessionStepFirstToken(value) => value.id.as_str(),
             Self::SessionStepStreamed(value) => value.id.as_str(),
+            Self::SessionStepUsage(value) => value.id.as_str(),
             Self::SessionStepEnded(value) => value.id.as_str(),
             Self::SessionStepFailed(value) => value.id.as_str(),
             Self::SessionTextStarted(value) => value.id.as_str(),
@@ -5053,6 +5183,7 @@ impl SessionEventDurable {
             Self::SessionStepStarted(value) => value.created,
             Self::SessionStepFirstToken(value) => value.created,
             Self::SessionStepStreamed(value) => value.created,
+            Self::SessionStepUsage(value) => value.created,
             Self::SessionStepEnded(value) => value.created,
             Self::SessionStepFailed(value) => value.created,
             Self::SessionTextStarted(value) => value.created,
@@ -5109,6 +5240,7 @@ impl SessionEventDurable {
             Self::SessionStepStarted(value) => value.metadata.as_ref(),
             Self::SessionStepFirstToken(value) => value.metadata.as_ref(),
             Self::SessionStepStreamed(value) => value.metadata.as_ref(),
+            Self::SessionStepUsage(value) => value.metadata.as_ref(),
             Self::SessionStepEnded(value) => value.metadata.as_ref(),
             Self::SessionStepFailed(value) => value.metadata.as_ref(),
             Self::SessionTextStarted(value) => value.metadata.as_ref(),
@@ -5165,6 +5297,7 @@ impl SessionEventDurable {
             Self::SessionStepStarted(value) => value.durable.aggregate_id.as_str(),
             Self::SessionStepFirstToken(value) => value.durable.aggregate_id.as_str(),
             Self::SessionStepStreamed(value) => value.durable.aggregate_id.as_str(),
+            Self::SessionStepUsage(value) => value.durable.aggregate_id.as_str(),
             Self::SessionStepEnded(value) => value.durable.aggregate_id.as_str(),
             Self::SessionStepFailed(value) => value.durable.aggregate_id.as_str(),
             Self::SessionTextStarted(value) => value.durable.aggregate_id.as_str(),
@@ -5223,6 +5356,7 @@ impl SessionEventDurable {
             Self::SessionStepStarted(value) => value.durable.seq,
             Self::SessionStepFirstToken(value) => value.durable.seq,
             Self::SessionStepStreamed(value) => value.durable.seq,
+            Self::SessionStepUsage(value) => value.durable.seq,
             Self::SessionStepEnded(value) => value.durable.seq,
             Self::SessionStepFailed(value) => value.durable.seq,
             Self::SessionTextStarted(value) => value.durable.seq,
@@ -5281,6 +5415,7 @@ impl SessionEventDurable {
             Self::SessionStepStarted(value) => value.durable.version,
             Self::SessionStepFirstToken(value) => value.durable.version,
             Self::SessionStepStreamed(value) => value.durable.version,
+            Self::SessionStepUsage(value) => value.durable.version,
             Self::SessionStepEnded(value) => value.durable.version,
             Self::SessionStepFailed(value) => value.durable.version,
             Self::SessionTextStarted(value) => value.durable.version,
@@ -5339,6 +5474,7 @@ impl SessionEventDurable {
             Self::SessionStepStarted(value) => value.location.as_ref(),
             Self::SessionStepFirstToken(value) => value.location.as_ref(),
             Self::SessionStepStreamed(value) => value.location.as_ref(),
+            Self::SessionStepUsage(value) => value.location.as_ref(),
             Self::SessionStepEnded(value) => value.location.as_ref(),
             Self::SessionStepFailed(value) => value.location.as_ref(),
             Self::SessionTextStarted(value) => value.location.as_ref(),
@@ -5395,6 +5531,7 @@ impl SessionEventDurable {
             Self::SessionStepStarted(value) => value.data.session_id.as_str(),
             Self::SessionStepFirstToken(value) => value.data.session_id.as_str(),
             Self::SessionStepStreamed(value) => value.data.session_id.as_str(),
+            Self::SessionStepUsage(value) => value.data.session_id.as_str(),
             Self::SessionStepEnded(value) => value.data.session_id.as_str(),
             Self::SessionStepFailed(value) => value.data.session_id.as_str(),
             Self::SessionTextStarted(value) => value.data.session_id.as_str(),
@@ -5479,6 +5616,7 @@ impl SessionLogItem {
             | Some("session.step.started")
             | Some("session.step.first-token")
             | Some("session.step.streamed")
+            | Some("session.step.usage")
             | Some("session.step.ended")
             | Some("session.step.failed")
             | Some("session.text.started")
@@ -5570,6 +5708,52 @@ pub struct SessionMessagesResponse {
 /// Output of `Client::message_list`.
 pub type MessageListOutput = SessionMessagesResponse;
 
+/// Input of `Client::message_outline`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MessageOutlineInput {
+    pub session_id: SessionID,
+    pub after: Option<SessionMessageID>,
+    pub before: Option<SessionMessageID>,
+    pub limit: Option<i64>,
+}
+
+literal_enum! {
+SessionOutlineEntryType {
+    AgentSwitched => "agent-switched",
+    ModelSwitched => "model-switched",
+    LocationSwitched => "location-switched",
+    User => "user",
+    Synthetic => "synthetic",
+    System => "system",
+    Skill => "skill",
+    Shell => "shell",
+    Assistant => "assistant",
+    Compaction => "compaction",
+    Idle => "idle",
+}
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionOutlineEntry {
+    pub id: SessionMessageID,
+    pub r#type: SessionOutlineEntryType,
+    #[serde(serialize_with = "crate::ser::number")]
+    pub time: f64,
+    #[serde(default, serialize_with = "crate::ser::option_number", skip_serializing_if = "Option::is_none")]
+    pub completed: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, serialize_with = "crate::ser::option_number", skip_serializing_if = "Option::is_none")]
+    pub tools: Option<f64>,
+    #[serde(default, serialize_with = "crate::ser::option_number", skip_serializing_if = "Option::is_none")]
+    pub thoughts: Option<f64>,
+}
+
+/// Output of `Client::message_outline`.
+pub type MessageOutlineOutput = Vec<SessionOutlineEntry>;
+
 /// Input of `Client::model_list`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ModelListInput {
@@ -5630,6 +5814,31 @@ pub struct ModelCompatibility {
     pub supports_system_updates: Option<bool>,
     #[serde(rename = "mediaInput", default, skip_serializing_if = "Option::is_none")]
     pub media_input: Option<ModelMediaInput>,
+}
+
+literal_enum! {
+ModelRealtimeTransportsItem {
+    Webrtc => "webrtc",
+    Websocket => "websocket",
+}
+}
+
+literal_enum! {
+/// `Model.RealtimeAuth`
+ModelRealtimeAuth {
+    Ephemeral => "ephemeral",
+    None => "none",
+    Direct => "direct",
+}
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ModelRealtime {
+    pub protocol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transports: Option<Vec<ModelRealtimeTransportsItem>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<ModelRealtimeAuth>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -5777,6 +5986,8 @@ pub struct ModelInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub realtime: Option<ModelRealtime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<ModelSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headers: Option<IndexMap<String, String>>,
@@ -5880,6 +6091,45 @@ pub struct GenerateImageResult {
 
 /// Output of `Client::experimental_generate_image`.
 pub type ExperimentalGenerateImageOutput = GenerateImageResult;
+
+/// Input of `Client::experimental_generate_speech`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ExperimentalGenerateSpeechInput {
+    pub model: ModelRef,
+    pub text: String,
+    pub voice: Option<String>,
+    pub format: Option<String>,
+    pub speed: Option<f64>,
+    pub language: Option<String>,
+    pub instructions: Option<String>,
+}
+
+/// Input of `Client::experimental_generate_transcription`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ExperimentalGenerateTranscriptionInput {
+    pub model: ModelRef,
+    pub audio: GenerateFile,
+    pub language: Option<String>,
+    pub prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct GenerateTranscriptionResult {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, serialize_with = "crate::ser::option_number", skip_serializing_if = "Option::is_none")]
+    pub duration: Option<f64>,
+    #[serde(default, serialize_with = "crate::ser::option_number", skip_serializing_if = "Option::is_none")]
+    pub cost: Option<MoneyUSD>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<GenerateUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<GenerateNative>,
+}
+
+/// Output of `Client::experimental_generate_transcription`.
+pub type ExperimentalGenerateTranscriptionOutput = GenerateTranscriptionResult;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct GenerateImageFile {
@@ -6941,8 +7191,6 @@ impl IntegrationMethod {
     }
 }
 
-string_type!(CredentialID, "`Credential.ID`");
-
 literal_enum! {
 ConnectionCredentialInfoMethod {
     Key => "key",
@@ -7110,6 +7358,8 @@ pub struct IntegrationAttempt {
     pub mode: IntegrationAttemptMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paste: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
     pub time: IntegrationAttemptTime,
 }
 
@@ -8144,33 +8394,6 @@ pub struct PermissionRequestListInput {
     pub location: Option<LocationQueryInput>,
 }
 
-string_type!(PermissionID, "`Permission.ID`");
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-pub struct PermissionSource {
-    pub r#type: String,
-    #[serde(rename = "messageID")]
-    pub message_id: String,
-    pub id: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-pub struct PermissionRequest {
-    pub id: PermissionID,
-    #[serde(rename = "sessionID")]
-    pub session_id: SessionID,
-    pub action: String,
-    pub resources: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub save: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<IndexMap<String, serde_json::Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<PermissionSource>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message: Option<String>,
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct PermissionRequestListOutput {
     pub location: LocationPublicRef,
@@ -8457,6 +8680,24 @@ pub struct ModelsDevRefreshed {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<LocationRef>,
     pub data: ModelsDevRefreshedData,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ExperimentalModelsDevKilledData {
+    pub killed: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ExperimentalModelsDevKilled {
+    pub id: EventID,
+    #[serde(serialize_with = "crate::ser::number")]
+    pub created: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<IndexMap<String, serde_json::Value>>,
+    pub r#type: tag::ExperimentalModelsDevKilled,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<LocationRef>,
+    pub data: ExperimentalModelsDevKilledData,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -9173,6 +9414,27 @@ pub struct JobTime {
     pub completed: Option<f64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct JobProgress {
+    #[serde(default, serialize_with = "crate::ser::option_number", skip_serializing_if = "Option::is_none")]
+    pub progress: Option<f64>,
+    #[serde(default, serialize_with = "crate::ser::option_number", skip_serializing_if = "Option::is_none")]
+    pub total: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(
+        rename = "etaSeconds",
+        default,
+        serialize_with = "crate::ser::option_number",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub eta_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previews: Option<Vec<String>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JobShell {
     pub kind: tag::Shell,
@@ -9183,6 +9445,8 @@ pub struct JobShell {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub time: JobTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<JobProgress>,
     #[serde(rename = "shellID")]
     pub shell_id: String,
     pub command: String,
@@ -9198,6 +9462,8 @@ pub struct JobSubagent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub time: JobTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<JobProgress>,
     #[serde(rename = "childSessionID")]
     pub child_session_id: SessionID,
     pub agent: String,
@@ -9214,6 +9480,8 @@ pub struct JobImage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub time: JobTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<JobProgress>,
     pub path: String,
     pub model: String,
 }
@@ -9228,6 +9496,8 @@ pub struct JobVideo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub time: JobTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<JobProgress>,
     pub path: String,
 }
 
@@ -9241,6 +9511,8 @@ pub struct JobCodeMode {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub time: JobTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<JobProgress>,
 }
 
 /// `Job.Info`, tagged by `kind`.
@@ -9370,6 +9642,18 @@ impl JobInfo {
             Self::Image(value) => value.time.completed,
             Self::Video(value) => value.time.completed,
             Self::Codemode(value) => value.time.completed,
+            Self::Unknown(_) => None,
+        }
+    }
+
+    /// The `progress` field, of the members that have it.
+    pub fn progress(&self) -> Option<&JobProgress> {
+        match self {
+            Self::Shell(value) => value.progress.as_ref(),
+            Self::Subagent(value) => value.progress.as_ref(),
+            Self::Image(value) => value.progress.as_ref(),
+            Self::Video(value) => value.progress.as_ref(),
+            Self::Codemode(value) => value.progress.as_ref(),
             Self::Unknown(_) => None,
         }
     }
@@ -9937,6 +10221,7 @@ pub struct V2EventServerConnected {
 pub enum V2Event {
     LocationShutdown(LocationShutdown),
     ModelsDevRefreshed(ModelsDevRefreshed),
+    ExperimentalModelsDevKilled(ExperimentalModelsDevKilled),
     CredentialUpdated(CredentialUpdated),
     CredentialSwitched(CredentialSwitched),
     IntegrationUpdated(IntegrationUpdated),
@@ -9972,6 +10257,7 @@ pub enum V2Event {
     SessionStepStarted(SessionStepStarted),
     SessionStepFirstToken(SessionStepFirstToken),
     SessionStepStreamed(SessionStepStreamed),
+    SessionStepUsage(SessionStepUsage),
     SessionStepEnded(SessionStepEnded),
     SessionStepFailed(SessionStepFailed),
     SessionTextStarted(SessionTextStarted),
@@ -10057,6 +10343,7 @@ impl V2Event {
         match raw.field("type").as_str() {
             Some("location.shutdown") => raw.variant().map(Self::LocationShutdown),
             Some("models-dev.refreshed") => raw.variant().map(Self::ModelsDevRefreshed),
+            Some("experimental.models-dev.killed") => raw.variant().map(Self::ExperimentalModelsDevKilled),
             Some("credential.updated") => raw.variant().map(Self::CredentialUpdated),
             Some("credential.switched") => raw.variant().map(Self::CredentialSwitched),
             Some("integration.updated") => raw.variant().map(Self::IntegrationUpdated),
@@ -10092,6 +10379,7 @@ impl V2Event {
             Some("session.step.started") => raw.variant().map(Self::SessionStepStarted),
             Some("session.step.first-token") => raw.variant().map(Self::SessionStepFirstToken),
             Some("session.step.streamed") => raw.variant().map(Self::SessionStepStreamed),
+            Some("session.step.usage") => raw.variant().map(Self::SessionStepUsage),
             Some("session.step.ended") => raw.variant().map(Self::SessionStepEnded),
             Some("session.step.failed") => raw.variant().map(Self::SessionStepFailed),
             Some("session.text.started") => raw.variant().map(Self::SessionTextStarted),
@@ -10173,6 +10461,7 @@ impl V2Event {
         match self {
             Self::LocationShutdown(value) => value.r#type.as_str(),
             Self::ModelsDevRefreshed(value) => value.r#type.as_str(),
+            Self::ExperimentalModelsDevKilled(value) => value.r#type.as_str(),
             Self::CredentialUpdated(value) => value.r#type.as_str(),
             Self::CredentialSwitched(value) => value.r#type.as_str(),
             Self::IntegrationUpdated(value) => value.r#type.as_str(),
@@ -10208,6 +10497,7 @@ impl V2Event {
             Self::SessionStepStarted(value) => value.r#type.as_str(),
             Self::SessionStepFirstToken(value) => value.r#type.as_str(),
             Self::SessionStepStreamed(value) => value.r#type.as_str(),
+            Self::SessionStepUsage(value) => value.r#type.as_str(),
             Self::SessionStepEnded(value) => value.r#type.as_str(),
             Self::SessionStepFailed(value) => value.r#type.as_str(),
             Self::SessionTextStarted(value) => value.r#type.as_str(),
@@ -10287,6 +10577,7 @@ impl V2Event {
         match self {
             Self::LocationShutdown(value) => value.id.as_str(),
             Self::ModelsDevRefreshed(value) => value.id.as_str(),
+            Self::ExperimentalModelsDevKilled(value) => value.id.as_str(),
             Self::CredentialUpdated(value) => value.id.as_str(),
             Self::CredentialSwitched(value) => value.id.as_str(),
             Self::IntegrationUpdated(value) => value.id.as_str(),
@@ -10322,6 +10613,7 @@ impl V2Event {
             Self::SessionStepStarted(value) => value.id.as_str(),
             Self::SessionStepFirstToken(value) => value.id.as_str(),
             Self::SessionStepStreamed(value) => value.id.as_str(),
+            Self::SessionStepUsage(value) => value.id.as_str(),
             Self::SessionStepEnded(value) => value.id.as_str(),
             Self::SessionStepFailed(value) => value.id.as_str(),
             Self::SessionTextStarted(value) => value.id.as_str(),
@@ -10401,6 +10693,7 @@ impl V2Event {
         match self {
             Self::LocationShutdown(value) => Some(value.created),
             Self::ModelsDevRefreshed(value) => Some(value.created),
+            Self::ExperimentalModelsDevKilled(value) => Some(value.created),
             Self::CredentialUpdated(value) => Some(value.created),
             Self::CredentialSwitched(value) => Some(value.created),
             Self::IntegrationUpdated(value) => Some(value.created),
@@ -10436,6 +10729,7 @@ impl V2Event {
             Self::SessionStepStarted(value) => Some(value.created),
             Self::SessionStepFirstToken(value) => Some(value.created),
             Self::SessionStepStreamed(value) => Some(value.created),
+            Self::SessionStepUsage(value) => Some(value.created),
             Self::SessionStepEnded(value) => Some(value.created),
             Self::SessionStepFailed(value) => Some(value.created),
             Self::SessionTextStarted(value) => Some(value.created),
@@ -10514,6 +10808,7 @@ impl V2Event {
         match self {
             Self::LocationShutdown(value) => value.metadata.as_ref(),
             Self::ModelsDevRefreshed(value) => value.metadata.as_ref(),
+            Self::ExperimentalModelsDevKilled(value) => value.metadata.as_ref(),
             Self::CredentialUpdated(value) => value.metadata.as_ref(),
             Self::CredentialSwitched(value) => value.metadata.as_ref(),
             Self::IntegrationUpdated(value) => value.metadata.as_ref(),
@@ -10549,6 +10844,7 @@ impl V2Event {
             Self::SessionStepStarted(value) => value.metadata.as_ref(),
             Self::SessionStepFirstToken(value) => value.metadata.as_ref(),
             Self::SessionStepStreamed(value) => value.metadata.as_ref(),
+            Self::SessionStepUsage(value) => value.metadata.as_ref(),
             Self::SessionStepEnded(value) => value.metadata.as_ref(),
             Self::SessionStepFailed(value) => value.metadata.as_ref(),
             Self::SessionTextStarted(value) => value.metadata.as_ref(),
@@ -10654,6 +10950,7 @@ impl V2Event {
             Self::SessionStepStarted(value) => Some(value.durable.aggregate_id.as_str()),
             Self::SessionStepFirstToken(value) => Some(value.durable.aggregate_id.as_str()),
             Self::SessionStepStreamed(value) => Some(value.durable.aggregate_id.as_str()),
+            Self::SessionStepUsage(value) => Some(value.durable.aggregate_id.as_str()),
             Self::SessionStepEnded(value) => Some(value.durable.aggregate_id.as_str()),
             Self::SessionStepFailed(value) => Some(value.durable.aggregate_id.as_str()),
             Self::SessionTextStarted(value) => Some(value.durable.aggregate_id.as_str()),
@@ -10676,6 +10973,7 @@ impl V2Event {
             Self::WorktreeResolved(value) => Some(value.durable.aggregate_id.as_str()),
             Self::LocationShutdown(_)
             | Self::ModelsDevRefreshed(_)
+            | Self::ExperimentalModelsDevKilled(_)
             | Self::CredentialUpdated(_)
             | Self::CredentialSwitched(_)
             | Self::IntegrationUpdated(_)
@@ -10768,6 +11066,7 @@ impl V2Event {
             Self::SessionStepStarted(value) => Some(value.durable.seq),
             Self::SessionStepFirstToken(value) => Some(value.durable.seq),
             Self::SessionStepStreamed(value) => Some(value.durable.seq),
+            Self::SessionStepUsage(value) => Some(value.durable.seq),
             Self::SessionStepEnded(value) => Some(value.durable.seq),
             Self::SessionStepFailed(value) => Some(value.durable.seq),
             Self::SessionTextStarted(value) => Some(value.durable.seq),
@@ -10790,6 +11089,7 @@ impl V2Event {
             Self::WorktreeResolved(value) => Some(value.durable.seq),
             Self::LocationShutdown(_)
             | Self::ModelsDevRefreshed(_)
+            | Self::ExperimentalModelsDevKilled(_)
             | Self::CredentialUpdated(_)
             | Self::CredentialSwitched(_)
             | Self::IntegrationUpdated(_)
@@ -10882,6 +11182,7 @@ impl V2Event {
             Self::SessionStepStarted(value) => Some(value.durable.version),
             Self::SessionStepFirstToken(value) => Some(value.durable.version),
             Self::SessionStepStreamed(value) => Some(value.durable.version),
+            Self::SessionStepUsage(value) => Some(value.durable.version),
             Self::SessionStepEnded(value) => Some(value.durable.version),
             Self::SessionStepFailed(value) => Some(value.durable.version),
             Self::SessionTextStarted(value) => Some(value.durable.version),
@@ -10904,6 +11205,7 @@ impl V2Event {
             Self::WorktreeResolved(value) => Some(value.durable.version),
             Self::LocationShutdown(_)
             | Self::ModelsDevRefreshed(_)
+            | Self::ExperimentalModelsDevKilled(_)
             | Self::CredentialUpdated(_)
             | Self::CredentialSwitched(_)
             | Self::IntegrationUpdated(_)
@@ -10972,6 +11274,7 @@ impl V2Event {
 pub enum EventKind {
     LocationShutdown,
     ModelsDevRefreshed,
+    ExperimentalModelsDevKilled,
     CredentialUpdated,
     CredentialSwitched,
     IntegrationUpdated,
@@ -11007,6 +11310,7 @@ pub enum EventKind {
     SessionStepStarted,
     SessionStepFirstToken,
     SessionStepStreamed,
+    SessionStepUsage,
     SessionStepEnded,
     SessionStepFailed,
     SessionTextStarted,
@@ -11082,13 +11386,14 @@ pub enum EventKind {
 
 impl EventKind {
     /// How many kinds there are, `Unknown` included.
-    pub const COUNT: usize = 108;
+    pub const COUNT: usize = 110;
 
     /// The kind an event whose `type` is `tag` decodes to.
     pub fn from_tag(tag: &str) -> Self {
         match tag {
             "location.shutdown" => Self::LocationShutdown,
             "models-dev.refreshed" => Self::ModelsDevRefreshed,
+            "experimental.models-dev.killed" => Self::ExperimentalModelsDevKilled,
             "credential.updated" => Self::CredentialUpdated,
             "credential.switched" => Self::CredentialSwitched,
             "integration.updated" => Self::IntegrationUpdated,
@@ -11124,6 +11429,7 @@ impl EventKind {
             "session.step.started" => Self::SessionStepStarted,
             "session.step.first-token" => Self::SessionStepFirstToken,
             "session.step.streamed" => Self::SessionStepStreamed,
+            "session.step.usage" => Self::SessionStepUsage,
             "session.step.ended" => Self::SessionStepEnded,
             "session.step.failed" => Self::SessionStepFailed,
             "session.text.started" => Self::SessionTextStarted,
@@ -11210,6 +11516,7 @@ impl V2Event {
         match self {
             Self::LocationShutdown(_) => EventKind::LocationShutdown,
             Self::ModelsDevRefreshed(_) => EventKind::ModelsDevRefreshed,
+            Self::ExperimentalModelsDevKilled(_) => EventKind::ExperimentalModelsDevKilled,
             Self::CredentialUpdated(_) => EventKind::CredentialUpdated,
             Self::CredentialSwitched(_) => EventKind::CredentialSwitched,
             Self::IntegrationUpdated(_) => EventKind::IntegrationUpdated,
@@ -11245,6 +11552,7 @@ impl V2Event {
             Self::SessionStepStarted(_) => EventKind::SessionStepStarted,
             Self::SessionStepFirstToken(_) => EventKind::SessionStepFirstToken,
             Self::SessionStepStreamed(_) => EventKind::SessionStepStreamed,
+            Self::SessionStepUsage(_) => EventKind::SessionStepUsage,
             Self::SessionStepEnded(_) => EventKind::SessionStepEnded,
             Self::SessionStepFailed(_) => EventKind::SessionStepFailed,
             Self::SessionTextStarted(_) => EventKind::SessionTextStarted,
@@ -11753,6 +12061,7 @@ impl AutomationTarget {
 pub struct AutomationPromptActionInput {
     pub r#type: tag::Prompt,
     pub prompt: String,
+    /// Where the prompt goes: { session: "ses_..." }, or { subagent: "<agent>", model?: "providerID/modelID" | "providerID/modelID#variant" } to start a new child of the creating Session each run (model overrides the agent's and creating Session's). Defaults to the creating Session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<AutomationTarget>,
 }
@@ -11820,6 +12129,8 @@ pub struct ExperimentalAutomationCreateInput {
     pub trigger: AutomationTrigger,
     pub action: AutomationActionInput,
     pub expires: Option<String>,
+    pub timeout: Option<String>,
+    pub state: Option<serde_json::Value>,
 }
 
 string_type!(AutomationID, "`Automation.ID`");
@@ -11942,6 +12253,8 @@ pub struct AutomationInfo {
     #[serde(rename = "lastOutput", default, skip_serializing_if = "Option::is_none")]
     pub last_output: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<AutomationDuration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<serde_json::Value>,
@@ -11969,6 +12282,75 @@ pub struct ExperimentalAutomationGetInput {
 
 /// Output of `Client::experimental_automation_get`.
 pub type ExperimentalAutomationGetOutput = AutomationInfo;
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum ExperimentalAutomationUpdateInputExpires {
+    String(String),
+    Bool(bool),
+    /// A shape this client does not know, kept as it arrived.
+    Unknown(serde_json::Value),
+}
+
+impl<'de> Deserialize<'de> for ExperimentalAutomationUpdateInputExpires {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        crate::de::union(deserializer, Self::from_raw)
+    }
+}
+
+impl ExperimentalAutomationUpdateInputExpires {
+    fn from_raw(raw: &crate::de::Raw) -> Result<Self, serde_json::Error> {
+        if let Ok(member) = raw.decode() {
+            return Ok(Self::String(member));
+        }
+        if let Ok(member) = raw.decode() {
+            return Ok(Self::Bool(member));
+        }
+        raw.unknown().map(Self::Unknown)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum ExperimentalAutomationUpdateInputTimeout {
+    String(String),
+    Bool(bool),
+    /// A shape this client does not know, kept as it arrived.
+    Unknown(serde_json::Value),
+}
+
+impl<'de> Deserialize<'de> for ExperimentalAutomationUpdateInputTimeout {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        crate::de::union(deserializer, Self::from_raw)
+    }
+}
+
+impl ExperimentalAutomationUpdateInputTimeout {
+    fn from_raw(raw: &crate::de::Raw) -> Result<Self, serde_json::Error> {
+        if let Ok(member) = raw.decode() {
+            return Ok(Self::String(member));
+        }
+        if let Ok(member) = raw.decode() {
+            return Ok(Self::Bool(member));
+        }
+        raw.unknown().map(Self::Unknown)
+    }
+}
+
+/// Input of `Client::experimental_automation_update`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ExperimentalAutomationUpdateInput {
+    pub automation_id: AutomationID,
+    pub name: Option<String>,
+    pub trigger: Option<AutomationTrigger>,
+    pub action: Option<AutomationActionInput>,
+    pub expires: Option<ExperimentalAutomationUpdateInputExpires>,
+    pub timeout: Option<ExperimentalAutomationUpdateInputTimeout>,
+    pub state: Option<serde_json::Value>,
+}
+
+/// Output of `Client::experimental_automation_update`.
+pub type ExperimentalAutomationUpdateOutput = AutomationInfo;
 
 /// Input of `Client::experimental_automation_pause`.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -12931,6 +13313,7 @@ pub struct ExperimentalSpaceUnsubscribeInput {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ShellListInput {
     pub location: Option<LocationQueryInput>,
+    pub exited: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -12981,6 +13364,19 @@ pub struct ShellOutputInput {
 pub struct ShellOutputOutput {
     pub location: LocationPublicRef,
     pub data: SessionMessageShellOutput,
+}
+
+/// Input of `Client::shell_kill`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ShellKillInput {
+    pub id: ShellID,
+    pub location: Option<LocationQueryInput>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShellKillOutput {
+    pub location: LocationPublicRef,
+    pub data: ShellInfo,
 }
 
 /// Input of `Client::shell_remove`.
@@ -14226,6 +14622,8 @@ pub struct ConfigEntryDocumentInfoProvidersValueModelsValue {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub realtime: Option<ModelRealtime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<ConfigModelSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headers: Option<IndexMap<String, String>>,
@@ -14380,6 +14778,33 @@ impl ConfigEntryDocumentInfoExperimentalVideoGenerate {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
+pub enum ConfigEntryDocumentInfoExperimentalLocationIdleTimeout {
+    String(String),
+    Bool(bool),
+    /// A shape this client does not know, kept as it arrived.
+    Unknown(serde_json::Value),
+}
+
+impl<'de> Deserialize<'de> for ConfigEntryDocumentInfoExperimentalLocationIdleTimeout {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        crate::de::union(deserializer, Self::from_raw)
+    }
+}
+
+impl ConfigEntryDocumentInfoExperimentalLocationIdleTimeout {
+    fn from_raw(raw: &crate::de::Raw) -> Result<Self, serde_json::Error> {
+        if let Ok(member) = raw.decode() {
+            return Ok(Self::String(member));
+        }
+        if let Ok(member) = raw.decode() {
+            return Ok(Self::Bool(member));
+        }
+        raw.unknown().map(Self::Unknown)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
 pub enum ConfigEntryDocumentInfoExperimentalMachineRelays {
     Array(Vec<String>),
     Bool(bool),
@@ -14430,6 +14855,8 @@ pub struct ConfigEntryDocumentInfoExperimental {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codemode_repl: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codemode_shell_timeout: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codemode_agents: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machines: Option<bool>,
@@ -14440,17 +14867,15 @@ pub struct ConfigEntryDocumentInfoExperimental {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opencode_api: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mcp_skills: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_jobs: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_tools: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sqlite_fts: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub litellm: Option<bool>,
+    pub portkey: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser_stream_tunnel: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub identities: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rich_media: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -14460,6 +14885,10 @@ pub struct ConfigEntryDocumentInfoExperimental {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_secrets: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_onboarding: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_go_onboarding_kill: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_generate: Option<ConfigEntryDocumentInfoExperimentalVideoGenerate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part_rows: Option<bool>,
@@ -14468,7 +14897,9 @@ pub struct ConfigEntryDocumentInfoExperimental {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent_depth: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub location_idle_timeout: Option<String>,
+    pub shell_background_after: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location_idle_timeout: Option<ConfigEntryDocumentInfoExperimentalLocationIdleTimeout>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_relays: Option<ConfigEntryDocumentInfoExperimentalMachineRelays>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -15438,6 +15869,7 @@ pub mod tag {
         Delta = "delta", Detail = "detail", Directory = "directory", Disabled = "disabled", Document = "document",
         Env = "env", EnvSecretUpdated = "env_secret.updated", Error = "error", Event = "event", Every = "every",
         ExperimentalJobUpdated = "experimental.job.updated", ExperimentalMcpEvent = "experimental.mcp.event",
+        ExperimentalModelsDevKilled = "experimental.models-dev.killed",
         ExperimentalPushUpdated = "experimental.push.updated", ExperimentalSpaceDeleted = "experimental.space.deleted",
         ExperimentalSpaceResync = "experimental.space.resync", ExperimentalSpaceUpdated = "experimental.space.updated",
         Expired = "expired", External = "external", Failed = "failed", File = "file",
@@ -15482,22 +15914,22 @@ pub mod tag {
         SessionSkillActivated = "session.skill.activated", SessionStatus = "session.status",
         SessionStepEnded = "session.step.ended", SessionStepFailed = "session.step.failed",
         SessionStepFirstToken = "session.step.first-token", SessionStepStarted = "session.step.started",
-        SessionStepStreamed = "session.step.streamed", SessionSynthetic = "session.synthetic",
-        SessionTextDelta = "session.text.delta", SessionTextEnded = "session.text.ended",
-        SessionTextStarted = "session.text.started", SessionToolCalled = "session.tool.called",
-        SessionToolDurable = "session.tool.durable", SessionToolFailed = "session.tool.failed",
-        SessionToolInputDelta = "session.tool.input.delta", SessionToolInputEnded = "session.tool.input.ended",
-        SessionToolInputStarted = "session.tool.input.started", SessionToolProgress = "session.tool.progress",
-        SessionToolSuccess = "session.tool.success", SessionUnarchived = "session.unarchived",
-        SessionUsageRecorded = "session.usage.recorded", SessionUsageUpdated = "session.usage.updated",
-        SessionViewed = "session.viewed", Shell = "shell", ShellCreated = "shell.created",
-        ShellDeleted = "shell.deleted", ShellExited = "shell.exited", Skill = "skill", SkillUpdated = "skill.updated",
-        Snapshot = "snapshot", Streaming = "streaming", String = "string", Subagent = "subagent", Summary = "summary",
-        Synthetic = "synthetic", System = "system", Text = "text", Through = "through", Tool = "tool",
-        TuiCommandExecute = "tui.command.execute", TuiPromptAppend = "tui.prompt.append",
-        TuiSessionSelect = "tui.session.select", TuiToastShow = "tui.toast.show", Unpaired = "unpaired", Uri = "uri",
-        Url = "url", User = "user", VcsBranchUpdated = "vcs.branch.updated", Video = "video", Webrtc = "webrtc",
-        WebsearchUpdated = "websearch.updated", Websocket = "websocket", WorktreeResolved = "worktree.resolved",
-        WorktreeUpdated = "worktree.updated",
+        SessionStepStreamed = "session.step.streamed", SessionStepUsage = "session.step.usage",
+        SessionSynthetic = "session.synthetic", SessionTextDelta = "session.text.delta",
+        SessionTextEnded = "session.text.ended", SessionTextStarted = "session.text.started",
+        SessionToolCalled = "session.tool.called", SessionToolDurable = "session.tool.durable",
+        SessionToolFailed = "session.tool.failed", SessionToolInputDelta = "session.tool.input.delta",
+        SessionToolInputEnded = "session.tool.input.ended", SessionToolInputStarted = "session.tool.input.started",
+        SessionToolProgress = "session.tool.progress", SessionToolSuccess = "session.tool.success",
+        SessionUnarchived = "session.unarchived", SessionUsageRecorded = "session.usage.recorded",
+        SessionUsageUpdated = "session.usage.updated", SessionViewed = "session.viewed", Shell = "shell",
+        ShellCreated = "shell.created", ShellDeleted = "shell.deleted", ShellExited = "shell.exited", Skill = "skill",
+        SkillUpdated = "skill.updated", Snapshot = "snapshot", Streaming = "streaming", String = "string",
+        Subagent = "subagent", Summary = "summary", Synthetic = "synthetic", System = "system", Text = "text",
+        Through = "through", Tool = "tool", TuiCommandExecute = "tui.command.execute",
+        TuiPromptAppend = "tui.prompt.append", TuiSessionSelect = "tui.session.select", TuiToastShow = "tui.toast.show",
+        Unpaired = "unpaired", Uri = "uri", Url = "url", User = "user", VcsBranchUpdated = "vcs.branch.updated",
+        Video = "video", Webrtc = "webrtc", WebsearchUpdated = "websearch.updated", Websocket = "websocket",
+        WorktreeResolved = "worktree.resolved", WorktreeUpdated = "worktree.updated",
     }
 }

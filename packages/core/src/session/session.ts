@@ -432,12 +432,8 @@ export const make = Effect.fn("Session.make")(function* () {
     yield* execution.resume(sessionID)
   })
   // A stopped Session keeps a notice for its next task instead of running on it (SessionExecution.stop).
-  const admitSynthetic = SessionSynthetic.make(
-    store,
-    admission,
-    (sessionID) =>
-      execution.stopped(sessionID).pipe(Effect.flatMap((held) => (held ? Effect.void : execution.wake(sessionID)))),
-    database.db,
+  const admitSynthetic = yield* SessionSynthetic.make((sessionID) =>
+    execution.stopped(sessionID).pipe(Effect.flatMap((held) => (held ? Effect.void : execution.wake(sessionID)))),
   )
   const synthetic = (sessionID: SessionSchema.ID, input: Omit<Parameters<typeof admitSynthetic>[0], "sessionID">) =>
     admitSynthetic({ ...input, sessionID })

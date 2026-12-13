@@ -1,9 +1,10 @@
+import { shutdownDeadline } from "@opencode/client/effect/service"
 import { Logging } from "@opencode/util/observability/logging"
 import { Teardown } from "@opencode/util/teardown"
 import { Duration, Effect } from "effect"
 
 /** After SIGTERM or SIGINT, teardown gets this long before the process reports what it is stuck on and exits. */
-export const DEADLINE = Duration.seconds(10)
+export const DEADLINE = Duration.millis(shutdownDeadline)
 
 /**
  * Bounds signal-initiated teardown. NodeRuntime.runMain interrupts the main fiber on SIGTERM or SIGINT and then waits

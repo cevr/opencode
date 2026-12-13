@@ -1,9 +1,10 @@
 import { describe, expect } from "bun:test"
-import { AI, LanguageModel } from "@opencode/ai/effect"
+import { AI } from "@opencode/ai/effect"
 import { ChatCompletions, Messages } from "@opencode/ai/apis"
 // The bare Responses API, without the stateless options the openai provider adds; @opencode/ai exposes it to no package.
 import { OpenAIResponses } from "../../ai/src/protocols/openai-responses.js"
 import { TestLLM } from "@opencode/ai/testing"
+import { languageModel } from "../../ai/test/lib/model"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
 import { Config } from "@opencode/core/config"
@@ -128,7 +129,7 @@ const models = (resolved: Array<string>) =>
           if (ref.providerID === EXTERNAL)
             return yield* Effect.die(new Error(`Unsupported package for ${ref.providerID}/${ref.id}`))
           return SessionRunnerModel.resolved(
-            LanguageModel.make({
+            languageModel({
               id: ref.id,
               provider: ref.providerID,
               api: Object.hasOwn(PROTOCOLS, ref.id) ? PROTOCOLS[ref.id as Protocol] : PROTOCOLS.chat,
@@ -148,7 +149,7 @@ const harness = Effect.fnUntraced(function* () {
   const location = Location.Ref.make({ directory: AbsolutePath.make(dir.path) })
   const global = yield* Layer.buildWithScope(tempGlobalLayer, yield* Effect.scope)
   const llmContext = yield* Layer.buildWithScope(
-    TestLLM.testLayer({ fallback: TestLLM.text("parent ack", "parent-ack") }),
+    TestLLM.layer({ fallback: TestLLM.text("parent ack", "parent-ack") }),
     yield* Effect.scope,
   )
   const llm = Context.get(llmContext, TestLLM.Test)

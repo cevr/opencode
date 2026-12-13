@@ -3,9 +3,10 @@
 // The plugin is told, pauses the goal once, and does not retry in a loop. The harness is goal.test.ts's.
 import { describe, expect } from "bun:test"
 import { Effect, Layer, Option, Schema } from "effect"
-import { LanguageModel, type LLMRequest } from "@opencode/ai/effect"
+import { type LLMRequest } from "@opencode/ai/effect"
 import { ChatCompletions } from "@opencode/ai/apis"
 import { TestLLM } from "@opencode/ai/testing"
+import { languageModel } from "../../../ai/test/lib/model"
 import { Agent } from "@opencode/core/agent"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
@@ -30,7 +31,7 @@ import { tmpdirScoped } from "../fixture/tmpdir"
 import { database } from "../fixture/test-database"
 import { testEffect } from "../lib/effect"
 
-const llmLayer = TestLLM.testLayer({ fallback: TestLLM.text("Working on it", "work") })
+const llmLayer = TestLLM.layer({ fallback: TestLLM.text("Working on it", "work") })
 const it = testEffect(
   Layer.merge(
     llmLayer,
@@ -46,7 +47,7 @@ const it = testEffect(
           resolve: () =>
             Effect.succeed(
               SessionRunnerModel.resolved(
-                LanguageModel.make({
+                languageModel({
                   id: "goal",
                   provider: "test",
                   api: ChatCompletions.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }),

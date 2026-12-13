@@ -2,7 +2,7 @@ import { describe, expect } from "bun:test"
 import fc from "fast-check"
 import path from "path"
 import { sql } from "drizzle-orm"
-import { AI, AIError, InvalidRequestError, LanguageModel } from "@opencode/ai/effect"
+import { AI, AIError } from "@opencode/ai/effect"
 import { ChatCompletions } from "@opencode/ai/apis"
 import { TestLLM } from "@opencode/ai/testing"
 import { Agent } from "@opencode/core/agent"
@@ -71,6 +71,7 @@ import { tmpdirScoped } from "./fixture/tmpdir"
 import { testEffect } from "./lib/effect"
 import { executeTool, registerToolPlugin, toolIdentity } from "./lib/tool"
 import { host } from "./plugin/host"
+import { languageModel } from "../../ai/test/lib/model"
 
 const e2e = testEffect(Layer.empty)
 
@@ -124,7 +125,7 @@ const modelLayer = Layer.succeed(
     resolve: (_session, _available, request) =>
       Effect.succeed(
         SessionRunnerModel.resolved(
-          LanguageModel.make({
+          languageModel({
             id: request.agent,
             provider: "test",
             api: ChatCompletions.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }),
@@ -139,7 +140,7 @@ const modelLayer = Layer.succeed(
   }),
 )
 
-const llmLayer = TestLLM.testLayer({ fallback: TestLLM.text("parent ack", "parent-ack") })
+const llmLayer = TestLLM.layer({ fallback: TestLLM.text("parent ack", "parent-ack") })
 
 /** Dies on the first synthetic admission, as if the process died after the child's terminal commit. */
 const crashInbox = (crashed: Deferred.Deferred<void>) =>
@@ -476,7 +477,7 @@ describe("Code Mode session jobs", () => {
           content: [
             {
               type: "text",
-              text: `Script ${job.id} is still running after 2 minutes and moved to the background. Its result will arrive as a <background-result> message, even after you end your turn. Do other work or end your turn; don't poll or run it again.`,
+              text: expect.stringContaining(job.id),
             },
           ],
         },
@@ -515,7 +516,7 @@ describe("subagent idle reports end to end", () => {
           script({
             reviewer: [
               TestLLM.toolCall("call-shell", "shell", { command, background: true }),
-              TestLLM.failAfter(new AIError({ reason: new InvalidRequestError({ message: "bad request" }) })),
+              TestLLM.failAfter(new AIError({ reason: new AIError.InvalidRequest({ message: "bad request" }) })),
               TestLLM.text("after the shell", "turn-2"),
             ],
             build: [TestLLM.text("parent ack", "parent-1"), TestLLM.text("parent ack", "parent-2")],

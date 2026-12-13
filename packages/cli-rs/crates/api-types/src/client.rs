@@ -150,6 +150,9 @@ pub fn session_create(input: &SessionCreateInput) -> Call<SessionCreateOutput> {
     if let Some(value) = &input.model {
         call.field("model", value);
     }
+    if let Some(value) = &input.model_origin {
+        call.field("modelOrigin", value);
+    }
     if let Some(value) = &input.location {
         call.field("location", value);
     }
@@ -207,6 +210,9 @@ pub fn session_switch_model(input: &SessionSwitchModelInput) -> Call<()> {
     call.path = format!("/api/session/{}/model", call.param(&input.session_id));
     call.object();
     call.field("model", &input.model);
+    if let Some(value) = &input.origin {
+        call.field("origin", value);
+    }
     call
 }
 
@@ -341,6 +347,9 @@ pub fn session_compact(input: &SessionCompactInput) -> Call<SessionCompactOutput
     if let Some(value) = &input.delivery {
         call.field("delivery", value);
     }
+    if let Some(value) = &input.reason {
+        call.field("reason", value);
+    }
     call
 }
 
@@ -456,6 +465,13 @@ pub fn session_form_list(input: &SessionFormListInput) -> Call<SessionFormListOu
     call
 }
 
+/// `GET /api/session/:sessionID/family/request` (`family.request.list`)
+pub fn session_family_request_list(input: &SessionFamilyRequestListInput) -> Call<SessionFamilyRequestListOutput> {
+    let mut call = Call::new("GET", String::new(), Reply::Data, 200, &[400, 401, 404]);
+    call.path = format!("/api/session/{}/family/request", call.param(&input.session_id));
+    call
+}
+
 /// `POST /api/session/:sessionID/form` (`form.create`)
 pub fn session_form_create(input: &SessionFormCreateInput) -> Call<SessionFormCreateOutput> {
     let mut call = Call::new("POST", String::new(), Reply::Data, 200, &[400, 401, 404, 409]);
@@ -467,6 +483,9 @@ pub fn session_form_create(input: &SessionFormCreateInput) -> Call<SessionFormCr
     call.field("title", &input.title);
     if let Some(value) = &input.metadata {
         call.field("metadata", value);
+    }
+    if let Some(value) = &input.actions {
+        call.field("actions", value);
     }
     call.field("fields", &input.fields);
     call
@@ -673,6 +692,22 @@ pub fn message_list(input: &MessageListInput) -> Call<MessageListOutput> {
     call
 }
 
+/// `GET /api/session/:sessionID/outline` (`outline`)
+pub fn message_outline(input: &MessageOutlineInput) -> Call<MessageOutlineOutput> {
+    let mut call = Call::new("GET", String::new(), Reply::Data, 200, &[400, 401, 404, 500]);
+    call.path = format!("/api/session/{}/outline", call.param(&input.session_id));
+    if let Some(value) = &input.after {
+        call.query("after", value);
+    }
+    if let Some(value) = &input.before {
+        call.query("before", value);
+    }
+    if let Some(value) = &input.limit {
+        call.query("limit", value);
+    }
+    call
+}
+
 /// `GET /api/model` (`list`)
 pub fn model_list(input: &ModelListInput) -> Call<ModelListOutput> {
     let mut call = Call::new("GET", "/api/model".to_owned(), Reply::Json, 200, &[400, 401, 404, 503]);
@@ -734,6 +769,59 @@ pub fn experimental_generate_image(input: &ExperimentalGenerateImageInput) -> Ca
     }
     if let Some(value) = &input.resolution {
         call.field("resolution", value);
+    }
+    call
+}
+
+/// `POST /api/experimental/generate/speech` (`speech`)
+pub fn experimental_generate_speech(input: &ExperimentalGenerateSpeechInput) -> Call<bytes::Bytes> {
+    let mut call = Call::new(
+        "POST",
+        "/api/experimental/generate/speech".to_owned(),
+        Reply::Binary,
+        200,
+        &[400, 401, 404, 422, 502, 503],
+    );
+    call.object();
+    call.field("model", &input.model);
+    call.field("text", &input.text);
+    if let Some(value) = &input.voice {
+        call.field("voice", value);
+    }
+    if let Some(value) = &input.format {
+        call.field("format", value);
+    }
+    if let Some(value) = &input.speed {
+        call.field("speed", value);
+    }
+    if let Some(value) = &input.language {
+        call.field("language", value);
+    }
+    if let Some(value) = &input.instructions {
+        call.field("instructions", value);
+    }
+    call
+}
+
+/// `POST /api/experimental/generate/transcription` (`transcription`)
+pub fn experimental_generate_transcription(
+    input: &ExperimentalGenerateTranscriptionInput,
+) -> Call<ExperimentalGenerateTranscriptionOutput> {
+    let mut call = Call::new(
+        "POST",
+        "/api/experimental/generate/transcription".to_owned(),
+        Reply::Data,
+        200,
+        &[400, 401, 404, 422, 502, 503],
+    );
+    call.object();
+    call.field("model", &input.model);
+    call.field("audio", &input.audio);
+    if let Some(value) = &input.language {
+        call.field("language", value);
+    }
+    if let Some(value) = &input.prompt {
+        call.field("prompt", value);
     }
     call
 }
@@ -1679,7 +1767,7 @@ pub fn experimental_blob_update(input: &ExperimentalBlobUpdateInput) -> Call<Exp
 
 /// `DELETE /api/experimental/blob/:blobID` (`blob.remove`)
 pub fn experimental_blob_remove(input: &ExperimentalBlobRemoveInput) -> Call<()> {
-    let mut call = Call::new("DELETE", String::new(), Reply::Empty, 204, &[400, 401, 404]);
+    let mut call = Call::new("DELETE", String::new(), Reply::Empty, 204, &[400, 401, 404, 409]);
     call.path = format!("/api/experimental/blob/{}", call.param(&input.blob_id));
     call
 }
@@ -1708,6 +1796,12 @@ pub fn experimental_automation_create(
     if let Some(value) = &input.expires {
         call.field("expires", value);
     }
+    if let Some(value) = &input.timeout {
+        call.field("timeout", value);
+    }
+    if let Some(value) = &input.state {
+        call.field("state", value);
+    }
     call
 }
 
@@ -1727,6 +1821,34 @@ pub fn experimental_automation_list(input: &ExperimentalAutomationListInput) -> 
 pub fn experimental_automation_get(input: &ExperimentalAutomationGetInput) -> Call<ExperimentalAutomationGetOutput> {
     let mut call = Call::new("GET", String::new(), Reply::Data, 200, &[400, 401, 403, 404]);
     call.path = format!("/api/experimental/automation/{}", call.param(&input.automation_id));
+    call
+}
+
+/// `PATCH /api/experimental/automation/:automationID` (`automation.update`)
+pub fn experimental_automation_update(
+    input: &ExperimentalAutomationUpdateInput,
+) -> Call<ExperimentalAutomationUpdateOutput> {
+    let mut call = Call::new("PATCH", String::new(), Reply::Data, 200, &[400, 401, 403, 404]);
+    call.path = format!("/api/experimental/automation/{}", call.param(&input.automation_id));
+    call.object();
+    if let Some(value) = &input.name {
+        call.field("name", value);
+    }
+    if let Some(value) = &input.trigger {
+        call.field("trigger", value);
+    }
+    if let Some(value) = &input.action {
+        call.field("action", value);
+    }
+    if let Some(value) = &input.expires {
+        call.field("expires", value);
+    }
+    if let Some(value) = &input.timeout {
+        call.field("timeout", value);
+    }
+    if let Some(value) = &input.state {
+        call.field("state", value);
+    }
     call
 }
 
@@ -2171,6 +2293,9 @@ pub fn shell_list(input: &ShellListInput) -> Call<ShellListOutput> {
     if let Some(value) = &input.location {
         call.query("location", value);
     }
+    if let Some(value) = &input.exited {
+        call.query("exited", value);
+    }
     call
 }
 
@@ -2216,6 +2341,16 @@ pub fn shell_output(input: &ShellOutputInput) -> Call<ShellOutputOutput> {
     }
     if let Some(value) = &input.limit {
         call.query("limit", value);
+    }
+    call
+}
+
+/// `POST /api/shell/:id/kill` (`kill`)
+pub fn shell_kill(input: &ShellKillInput) -> Call<ShellKillOutput> {
+    let mut call = Call::new("POST", String::new(), Reply::Json, 200, &[400, 401, 404]);
+    call.path = format!("/api/shell/{}/kill", call.param(&input.id));
+    if let Some(value) = &input.location {
+        call.query("location", value);
     }
     call
 }
@@ -2512,6 +2647,7 @@ pub fn probe(name: &str, input: &serde_json::Value) -> Option<Result<Call<serde_
                 title: field(input, "title")?,
                 agent: field(input, "agent")?,
                 model: field(input, "model")?,
+                model_origin: field(input, "modelOrigin")?,
                 location: field(input, "location")?,
                 metadata: field(input, "metadata")?,
                 permissions: field(input, "permissions")?,
@@ -2543,6 +2679,7 @@ pub fn probe(name: &str, input: &serde_json::Value) -> Option<Result<Call<serde_
             Ok(session_switch_model(&SessionSwitchModelInput {
                 session_id: field(input, "sessionID")?,
                 model: field(input, "model")?,
+                origin: field(input, "origin")?,
             })
             .cast())
         })()),
@@ -2615,6 +2752,7 @@ pub fn probe(name: &str, input: &serde_json::Value) -> Option<Result<Call<serde_
                 session_id: field(input, "sessionID")?,
                 id: field(input, "id")?,
                 delivery: field(input, "delivery")?,
+                reason: field(input, "reason")?,
             })
             .cast())
         })()),
@@ -2692,12 +2830,17 @@ pub fn probe(name: &str, input: &serde_json::Value) -> Option<Result<Call<serde_
         "session.form.list" => {
             Some((|| Ok(session_form_list(&SessionFormListInput { session_id: field(input, "sessionID")? }).cast()))())
         }
+        "session.family.request.list" => Some((|| {
+            Ok(session_family_request_list(&SessionFamilyRequestListInput { session_id: field(input, "sessionID")? })
+                .cast())
+        })()),
         "session.form.create" => Some((|| {
             Ok(session_form_create(&SessionFormCreateInput {
                 session_id: field(input, "sessionID")?,
                 id: field(input, "id")?,
                 title: field(input, "title")?,
                 metadata: field(input, "metadata")?,
+                actions: field(input, "actions")?,
                 fields: field(input, "fields")?,
             })
             .cast())
@@ -2827,6 +2970,15 @@ pub fn probe(name: &str, input: &serde_json::Value) -> Option<Result<Call<serde_
             })
             .cast())
         })()),
+        "message.outline" => Some((|| {
+            Ok(message_outline(&MessageOutlineInput {
+                session_id: field(input, "sessionID")?,
+                after: field(input, "after")?,
+                before: field(input, "before")?,
+                limit: field(input, "limit")?,
+            })
+            .cast())
+        })()),
         "model.list" => Some((|| {
             Ok(model_list(&ModelListInput { location: field(input, "location")?, types: field(input, "types")? })
                 .cast())
@@ -2849,6 +3001,27 @@ pub fn probe(name: &str, input: &serde_json::Value) -> Option<Result<Call<serde_
                 n: field(input, "n")?,
                 aspect: field(input, "aspect")?,
                 resolution: field(input, "resolution")?,
+            })
+            .cast())
+        })()),
+        "experimental.generate.speech" => Some((|| {
+            Ok(experimental_generate_speech(&ExperimentalGenerateSpeechInput {
+                model: field(input, "model")?,
+                text: field(input, "text")?,
+                voice: field(input, "voice")?,
+                format: field(input, "format")?,
+                speed: field(input, "speed")?,
+                language: field(input, "language")?,
+                instructions: field(input, "instructions")?,
+            })
+            .cast())
+        })()),
+        "experimental.generate.transcription" => Some((|| {
+            Ok(experimental_generate_transcription(&ExperimentalGenerateTranscriptionInput {
+                model: field(input, "model")?,
+                audio: field(input, "audio")?,
+                language: field(input, "language")?,
+                prompt: field(input, "prompt")?,
             })
             .cast())
         })()),
@@ -3331,6 +3504,8 @@ pub fn probe(name: &str, input: &serde_json::Value) -> Option<Result<Call<serde_
                 trigger: field(input, "trigger")?,
                 action: field(input, "action")?,
                 expires: field(input, "expires")?,
+                timeout: field(input, "timeout")?,
+                state: field(input, "state")?,
             })
             .cast())
         })()),
@@ -3344,6 +3519,18 @@ pub fn probe(name: &str, input: &serde_json::Value) -> Option<Result<Call<serde_
         "experimental.automation.get" => Some((|| {
             Ok(experimental_automation_get(&ExperimentalAutomationGetInput {
                 automation_id: field(input, "automationID")?,
+            })
+            .cast())
+        })()),
+        "experimental.automation.update" => Some((|| {
+            Ok(experimental_automation_update(&ExperimentalAutomationUpdateInput {
+                automation_id: field(input, "automationID")?,
+                name: field(input, "name")?,
+                trigger: field(input, "trigger")?,
+                action: field(input, "action")?,
+                expires: field(input, "expires")?,
+                timeout: field(input, "timeout")?,
+                state: field(input, "state")?,
             })
             .cast())
         })()),
@@ -3585,7 +3772,10 @@ pub fn probe(name: &str, input: &serde_json::Value) -> Option<Result<Call<serde_
             .cast())
         })()),
         "experimental.space.reset" => Some((|| Ok(experimental_space_reset().cast()))()),
-        "shell.list" => Some((|| Ok(shell_list(&ShellListInput { location: field(input, "location")? }).cast()))()),
+        "shell.list" => Some((|| {
+            Ok(shell_list(&ShellListInput { location: field(input, "location")?, exited: field(input, "exited")? })
+                .cast())
+        })()),
         "shell.create" => Some((|| {
             Ok(shell_create(&ShellCreateInput {
                 location: field(input, "location")?,
@@ -3607,6 +3797,9 @@ pub fn probe(name: &str, input: &serde_json::Value) -> Option<Result<Call<serde_
                 limit: field(input, "limit")?,
             })
             .cast())
+        })()),
+        "shell.kill" => Some((|| {
+            Ok(shell_kill(&ShellKillInput { id: field(input, "id")?, location: field(input, "location")? }).cast())
         })()),
         "shell.remove" => Some((|| {
             Ok(shell_remove(&ShellRemoveInput { id: field(input, "id")?, location: field(input, "location")? }).cast())

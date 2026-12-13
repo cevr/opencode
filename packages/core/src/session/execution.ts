@@ -164,7 +164,7 @@ export const layer = Layer.effect(
     // A stopped Session keeps a notice for its next task instead of running on it (stop).
     const wakeUnlessStopped = (sessionID: SessionSchema.ID) =>
       stopped(sessionID).pipe(Effect.flatMap((held) => (held ? Effect.void : wake(sessionID))))
-    const background = CodeModeJob.make(jobs, SessionSynthetic.make(store, inbox, wakeUnlessStopped, db), scope)
+    const background = CodeModeJob.make(jobs, yield* SessionSynthetic.make(wakeUnlessStopped), scope)
     const subagentReport = SubagentReport.make({
       store,
       jobs,

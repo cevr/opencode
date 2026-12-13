@@ -81,7 +81,7 @@ pub const DEFINITIONS: &[Definition] = &[
     Definition { name: "session.tab.previous_unread", default: "\"alt+shift+up\"", description: "Switch to previous unread session tab" },
     Definition { name: "session.tab.close", default: "\"<leader>w\"", description: "Close current session tab" },
     Definition { name: "session.tab.reopen", default: "\"ctrl+shift+t\"", description: "Reopen last closed session tab" },
-    Definition { name: "session.timeline", default: "\"<leader>g\"", description: "Show session timeline" },
+    Definition { name: "session.timeline", default: "\"<leader>g\"", description: "Show the transcript map" },
     Definition { name: "session.find", default: "\"<leader>f,super+f\"", description: "Find in session" },
     Definition { name: "session.media.view", default: "\"<leader>i\"", description: "View session media" },
     Definition { name: "session.fork", default: "\"none\"", description: "Fork session from message" },

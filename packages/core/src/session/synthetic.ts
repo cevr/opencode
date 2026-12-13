@@ -1,21 +1,21 @@
 export * as SessionSynthetic from "./synthetic.js"
 
+import { and, eq } from "drizzle-orm"
 import { Effect } from "effect"
-import type { Database } from "../database/database.js"
+import { Database } from "../database/database.js"
 import { SessionAdmission } from "./admission.js"
 import { NotFoundError, SyntheticConflictError } from "./error.js"
 import { SessionInbox } from "./inbox.js"
 import { SessionMessage } from "./message.js"
 import type { SessionSchema } from "./schema.js"
-import type { SessionStore } from "./store.js"
+import { SessionInboxTable } from "./sql.js"
+import { SessionStore } from "./store.js"
 
-export const make = (
-  store: SessionStore.Interface,
-  inbox: SessionInbox.Interface,
-  wake: (id: SessionSchema.ID) => Effect.Effect<void>,
-  db: Database.Interface["db"],
-) =>
-  Effect.fn("Session.synthetic")(function* (input: {
+export const make = Effect.fnUntraced(function* (wake: (id: SessionSchema.ID) => Effect.Effect<void>) {
+  const db = (yield* Database.Service).db
+  const store = yield* SessionStore.Service
+  const inbox = yield* SessionInbox.Service
+  return Effect.fn("Session.synthetic")(function* (input: {
     sessionID: SessionSchema.ID
     id?: SessionMessage.ID
     text: string
@@ -37,6 +37,19 @@ export const make = (
       return yield* Effect.die(new SessionAdmission.Refused(sessionID, "archived"))
     const id = input.id ?? SessionMessage.ID.create()
     const resume = input.resume !== false
+    const markWake = (sessionID: SessionSchema.ID) =>
+      db
+        .update(SessionInboxTable)
+        .set({ wake_on_restart: true })
+        .where(
+          and(
+            eq(SessionInboxTable.id, id),
+            eq(SessionInboxTable.session_id, sessionID),
+            eq(SessionInboxTable.type, "synthetic"),
+          ),
+        )
+        .run()
+        .pipe(Effect.orDie)
     const decide = SessionAdmission.commit({ db, store, sessionID, inputID: id, rule })
     const admitted = yield* SessionAdmission.refused(
       store,
@@ -68,8 +81,11 @@ export const make = (
         sessionID,
         inputID: id,
         rule,
-        wake: resume ? wake : undefined,
+        // Marked inside the ring's transaction, only when it wakes: a wake lost to a shutdown or crash is replayed by
+        // the next boot until a turn delivers the notice; a held or quiet input is never marked.
+        wake: resume ? (id) => markWake(id).pipe(Effect.andThen(wake(id))) : undefined,
         decided: input.decided,
       })
     return admitted
   }, Effect.uninterruptible)
+})
