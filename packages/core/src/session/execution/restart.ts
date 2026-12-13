@@ -946,8 +946,8 @@ export const layer = (options?: Options) =>
 
       // Fork (shell-lost-at-restart): the foreground calls the restart cut, each by the mark its command left
       // (ShellInflight). A mark is the cut call's only while its session was mid-turn at the restart (claimed) and its
-      // call's message is still the session's newest; any other mark is an earlier turn's, cut by its own interrupt. A
-      // command the sweep already watches or whose job row it recovered is left to that. One still in the process
+      // call's message is still the session's newest; any other mark is an earlier turn's, cut by its own interrupt, but
+      // that of a call that outlived its turn to an idle owner (below). A command the sweep already watches or whose job row it recovered is left to that. One still in the process
       // daemon (a handoff kept it) is watched as a background job of its session, which its end then tells; one the
       // restart ended is told as such, once: either way its session is never left waiting on it.
       const recoverInflightShells = Effect.fnUntraced(function* (input: {
@@ -981,16 +981,45 @@ export const layer = (options?: Options) =>
         if (input.reattached.has(shellID) || input.rows.has(shellID)) return
         const mark = found.value
         const sessionID = SessionSchema.ID.make(mark.sessionID)
-        if (!input.claimed.has(sessionID)) return
-        const newest = yield* db
-          .select({ id: SessionMessageTable.id })
-          .from(SessionMessageTable)
-          .where(and(eq(SessionMessageTable.session_id, sessionID), eq(SessionMessageTable.type, "assistant")))
-          .orderBy(desc(SessionMessageTable.seq))
-          .limit(1)
-          .get()
-          .pipe(Effect.orDie)
-        if (newest?.id !== mark.messageID) return
+        if (!input.claimed.has(sessionID)) {
+          // Fork (restart-cancelled shell wakes owner): a call that outlived its turn (a kernel cell's `tools.shell` the
+          // cell left running as its continuation) is cut by the restart alone when no turn of its session was
+          // interrupted since: its idle owner is told, and woken by the notice's owed wake. An archived owner and a
+          // Code Mode worker get nothing, as for a job row.
+          const session = yield* store.get(sessionID)
+          if (!session || session.time.archived !== undefined) return
+          if (CodeModeAgents.sessionMarker(sessionID, session.metadata) !== undefined) return
+          const call = yield* db
+            .select({ seq: SessionMessageTable.seq })
+            .from(SessionMessageTable)
+            .where(and(eq(SessionMessageTable.session_id, sessionID), eq(SessionMessageTable.id, SessionMessage.ID.make(mark.messageID))))
+            .get()
+            .pipe(Effect.orDie)
+          if (call === undefined) return
+          const ends = yield* db
+            .select({ data: SessionMessageTable.data })
+            .from(SessionMessageTable)
+            .where(
+              and(
+                eq(SessionMessageTable.session_id, sessionID),
+                eq(SessionMessageTable.type, "idle"),
+                sql`${SessionMessageTable.seq} > ${call.seq}`,
+              ),
+            )
+            .all()
+            .pipe(Effect.orDie)
+          if (ends.length === 0 || ends.some((end) => "outcome" in end.data && end.data.outcome === "interrupted")) return
+        } else {
+          const newest = yield* db
+            .select({ id: SessionMessageTable.id })
+            .from(SessionMessageTable)
+            .where(and(eq(SessionMessageTable.session_id, sessionID), eq(SessionMessageTable.type, "assistant")))
+            .orderBy(desc(SessionMessageTable.seq))
+            .limit(1)
+            .get()
+            .pipe(Effect.orDie)
+          if (newest?.id !== mark.messageID) return
+        }
         const shell = yield* shellOf(sessionID)
         const info = shell ? yield* shell.get(shellID).pipe(Effect.option) : Option.none()
         if (shell && Option.isSome(info)) {
