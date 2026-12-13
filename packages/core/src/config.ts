@@ -7,6 +7,7 @@ import { isRecord } from "@opencode/util/record"
 import { applyEdits, modify, type ParseError, parse } from "jsonc-parser"
 import { Context, Effect, FiberHandle, FiberMap, Layer, Option, PubSub, Ref, Schema, Semaphore, Stream } from "effect"
 import { Directory, Document, Info, type Patch, type Entry, Event } from "@opencode/schema/config"
+import { ConfigExperimental } from "@opencode/schema/config/experimental"
 import { App } from "./app.js"
 import { Credential } from "./credential.js"
 import { FlagResolve } from "./flag/resolve.js"
@@ -32,8 +33,22 @@ const decodeOptions = { errors: "all", onExcessProperty: "ignore" } as const
 const decodeInfo = Schema.decodeUnknownOption(Info, decodeOptions)
 
 export function latest<K extends keyof Info>(entries: readonly Entry[], key: K): Info[K] | undefined {
+  if (key === "experimental") return latestExperimental(entries) as Info[K] | undefined
   return entries.findLast((entry): entry is Document => entry.type === "document" && entry.info[key] !== undefined)
     ?.info[key]
+}
+
+// Experimental settings are independent switches, so each key comes from the highest-priority document that sets it:
+// a project's own `experimental` block does not hide the global ones.
+function latestExperimental(entries: readonly Entry[]): Info["experimental"] | undefined {
+  const blocks = entries.flatMap((entry) =>
+    entry.type === "document" && entry.info.experimental !== undefined ? [entry.info.experimental] : [],
+  )
+  if (blocks.length <= 1) return blocks[0]
+  const merged: Record<string, unknown> = {}
+  for (const block of blocks)
+    for (const [key, value] of Object.entries(block)) if (value !== undefined) merged[key] = value
+  return new ConfigExperimental.Info(merged as ConstructorParameters<typeof ConfigExperimental.Info>[0])
 }
 
 /** Parses an inline JSON/JSONC config string into a Document without filesystem or Location services. */

@@ -1,13 +1,27 @@
 import path from "path"
 import fs from "fs/promises"
 import { describe, expect, test } from "bun:test"
-import { Duration, Arbitrary, Clock, Context, Effect, Fiber, Layer, Logger, Schema, Stream, Tracer } from "effect"
+import {
+  Duration,
+  Arbitrary,
+  Clock,
+  Context,
+  Effect,
+  Fiber,
+  Layer,
+  Logger,
+  Option,
+  Schema,
+  Stream,
+  Tracer,
+} from "effect"
 import { TestClock } from "effect/testing"
 import { Config } from "@opencode/core/config"
 import { ConfigDiscovery } from "@opencode/core/config/discovery"
 import { ConfigHost } from "@opencode/core/config/host"
 import { ConfigIntegration } from "@opencode/core/config/integration"
 import { Directory, Document, type Entry, Event, Info } from "@opencode/schema/config"
+import { ConfigExperimental } from "@opencode/schema/config/experimental"
 import { ConfigModel } from "@opencode/schema/config/model"
 import { ConfigProvider } from "@opencode/schema/config/provider"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
@@ -781,6 +795,99 @@ describe("Config", () => {
       }),
     ),
   )
+
+  it.live("merges experimental settings key by key across global and project configuration", () =>
+    Effect.acquireDisposable(Effect.promise(() => tmpdir())).pipe(
+      Effect.flatMap((tmp) => {
+        const global = path.join(tmp.path, "global")
+        const project = path.join(tmp.path, "project")
+        const write = (dir: string, experimental: object) =>
+          fs.writeFile(path.join(dir, "opencode.json"), JSON.stringify({ shell: dir, experimental }))
+        const read = Effect.gen(function* () {
+          const config = yield* Config.Service
+          const entries = yield* config.entries()
+          return { shell: Config.latest(entries, "shell"), experimental: Config.latest(entries, "experimental") }
+        }).pipe(Effect.provide(testLayer(project, global, project)))
+        return Effect.promise(async () => {
+          await fs.mkdir(global, { recursive: true })
+          await fs.mkdir(project, { recursive: true })
+          await write(global, { subagent_depth: "unbounded", part_rows: false })
+          await write(project, { shell_background_after: 5 })
+        }).pipe(
+          Effect.andThen(read),
+          Effect.tap((result) =>
+            Effect.sync(() => {
+              expect(result.shell).toBe(project)
+              expect(result.experimental).toMatchObject({
+                subagent_depth: "unbounded",
+                part_rows: false,
+                shell_background_after: 5,
+              })
+            }),
+          ),
+          Effect.andThen(Effect.promise(() => write(project, { subagent_depth: 3 }))),
+          Effect.andThen(read),
+          Effect.tap((result) =>
+            Effect.sync(() => expect(result.experimental).toMatchObject({ subagent_depth: 3, part_rows: false })),
+          ),
+        )
+      }),
+    ),
+  )
+
+  test("each experimental key comes from the highest-priority document that sets it", () => {
+    const Block = Schema.Struct({
+      subagent_depth: Schema.optional(Schema.Union([Schema.Literals([0, 1, 2, 7]), Schema.Literal("unbounded")])),
+      part_rows: Schema.optional(Schema.Boolean),
+      shell_background_after: Schema.optional(Schema.Literals([0, 5, 120000])),
+    })
+    const Layering = Schema.Array(
+      Schema.Struct({ experimental: Schema.optional(Block), shell: Schema.optional(Schema.Literals(["a", "b"])) }),
+    )
+    const keys = ["subagent_depth", "part_rows", "shell_background_after"] as const
+    const result = Effect.runSync(
+      Arbitrary.checkEffect(
+        Arbitrary.schema(Layering),
+        (layers) => {
+          const entries = layers.map(
+            (layer) =>
+              new Document({
+                type: "document",
+                info: new Info({
+                  shell: layer.shell,
+                  experimental: layer.experimental && new ConfigExperimental.Info(layer.experimental),
+                }),
+              }),
+          )
+          const merged = Config.latest(entries, "experimental")
+          if (layers.every((layer) => layer.experimental === undefined)) return merged === undefined
+          if (Config.latest(entries, "shell") !== layers.findLast((layer) => layer.shell !== undefined)?.shell)
+            return false
+          return keys.every(
+            (key) =>
+              merged?.[key] ===
+              layers.findLast((layer) => layer.experimental?.[key] !== undefined)?.experimental?.[key],
+          )
+        },
+        { runs: 200 },
+      ),
+    )
+    expect(Arbitrary.formatCheckFailure(result)).toBeUndefined()
+  })
+
+  test("subagent_depth loads an unbounded literal and keeps every number it accepted before", () => {
+    const depth = (value: unknown) =>
+      Option.getOrUndefined(Config.parseInline(JSON.stringify({ experimental: { subagent_depth: value } })))?.info
+        .experimental?.subagent_depth
+    expect([0, 1, 2, Number.MAX_SAFE_INTEGER, "unbounded"].map(depth)).toEqual([
+      0,
+      1,
+      2,
+      Number.MAX_SAFE_INTEGER,
+      "unbounded",
+    ])
+    expect([-1, 1.5, "infinite"].map(depth)).toEqual([undefined, undefined, undefined])
+  })
 
   it.live("skips project configuration when project discovery is disabled", () =>
     Effect.acquireDisposable(Effect.promise(() => tmpdir())).pipe(
