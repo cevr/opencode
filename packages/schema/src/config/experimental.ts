@@ -62,9 +62,11 @@ export class Info extends Schema.Class<Info>("ConfigExperimental.Info")({
       description:
         "Settings for the generate_image tool, which is offered while a connected provider has an image model.",
     }),
-  subagent_depth: NonNegativeInt.pipe(optional).annotate({
-    description: "Maximum subagent nesting depth. Defaults to 2.",
-  }),
+  subagent_depth: Schema.Union([NonNegativeInt, Schema.Literal("unbounded")])
+    .pipe(optional)
+    .annotate({
+      description: 'Maximum subagent nesting depth, or "unbounded" for no limit. Defaults to 2.',
+    }),
   shell_background_after: NonNegativeInt.pipe(optional).annotate({
     description:
       "Milliseconds a foreground shell command may run before it moves to the background and the call returns with its shell ID. The command keeps running and notifies the session when it ends. A call's own timeout overrides it; 0 never moves a command. Defaults to 120000.",

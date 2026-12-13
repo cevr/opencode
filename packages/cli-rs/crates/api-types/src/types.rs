@@ -14784,6 +14784,33 @@ impl ConfigEntryDocumentInfoExperimentalImageGenerate {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
+pub enum ConfigEntryDocumentInfoExperimentalSubagentDepth {
+    Number(i64),
+    String(String),
+    /// A shape this client does not know, kept as it arrived.
+    Unknown(serde_json::Value),
+}
+
+impl<'de> Deserialize<'de> for ConfigEntryDocumentInfoExperimentalSubagentDepth {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        crate::de::union(deserializer, Self::from_raw)
+    }
+}
+
+impl ConfigEntryDocumentInfoExperimentalSubagentDepth {
+    fn from_raw(raw: &crate::de::Raw) -> Result<Self, serde_json::Error> {
+        if let Ok(member) = raw.decode() {
+            return Ok(Self::Number(member));
+        }
+        if let Ok(member) = raw.decode() {
+            return Ok(Self::String(member));
+        }
+        raw.unknown().map(Self::Unknown)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
 pub enum ConfigEntryDocumentInfoExperimentalLocationIdleTimeout {
     String(String),
     Bool(bool),
@@ -14899,7 +14926,7 @@ pub struct ConfigEntryDocumentInfoExperimental {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_generate: Option<ConfigEntryDocumentInfoExperimentalImageGenerate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subagent_depth: Option<i64>,
+    pub subagent_depth: Option<ConfigEntryDocumentInfoExperimentalSubagentDepth>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell_background_after: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

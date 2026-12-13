@@ -442,6 +442,43 @@ describe("SubagentTool", () => {
     ),
   )
 
+  for (const depth of ["unbounded", Number.MAX_SAFE_INTEGER] as const)
+    it.live(`starts a subagent under a tree 6 deep when the depth is ${depth}`, () =>
+      tmpdirScoped().pipe(
+        Effect.flatMap((dir) =>
+          Effect.gen(function* () {
+            yield* Effect.promise(() =>
+              Bun.write(
+                path.join(dir.path, "opencode.json"),
+                JSON.stringify({ experimental: { subagent_depth: depth } }),
+              ),
+            )
+            const location = Location.Ref.make({ directory: AbsolutePath.make(dir.path) })
+            const sessions = yield* Session.Service
+            let deepest = yield* sessions.create({ location })
+            for (let level = 1; level < 6; level++)
+              deepest = yield* sessions.create({ parentID: deepest.id, title: `level ${level}`, model: parentModel })
+            yield* withSubagent(deepest.location)
+            const locations = yield* LocationServiceMap.Service
+            const registry = yield* Tool.Service.pipe(Effect.provide(locations.get(deepest.location)))
+
+            const settled = yield* executeTool(registry, {
+              sessionID: deepest.id,
+              ...toolIdentity,
+              call: {
+                type: "tool-call",
+                id: "call-deep-subagent",
+                name: SubagentTool.name,
+                input: { agent: "reviewer", description: "deep", prompt: "deep review" },
+              },
+            })
+            expect(settled).toMatchObject({ status: "completed", metadata: { status: "running" } })
+            expect((yield* sessions.get(outputSessionID(settled.metadata))).parentID).toBe(deepest.id)
+          }),
+        ),
+      ),
+    )
+
   productionIt.live("lets a general subagent start one more level of subagents", () =>
     tmpdirScoped().pipe(
       Effect.flatMap((dir) =>

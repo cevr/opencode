@@ -3182,7 +3182,7 @@ export type ConfigEntry =
           image_generate?:
             | boolean
             | { model?: ConfigModelShort | { providerID: string; model: string; variant?: string } }
-          subagent_depth?: number
+          subagent_depth?: number | "unbounded"
           shell_background_after?: number
           location_idle_timeout?: string | false
           machine_relays?: Array<string> | false
