@@ -722,6 +722,15 @@ export interface Layout {
      * every row. A row the reader opened or closed keeps that.
      */
     readonly fold?: () => "collapsed" | "thoughts" | "open"
+    /**
+     * A notice that reads as one more item of the low-verbosity activity row just above it: the words its count
+     * takes, `one` for a count of 1 ("1 shell finished") and `other` for more ("2 shells finished"). The row
+     * counts it in its summary and draws it among its rows when opened. A notice with no activity row just
+     * above it, and one this names nothing for, keeps its own row. Unset, every notice keeps its own row.
+     */
+    readonly activityItem?: (
+      message: SessionMessageInfo,
+    ) => { readonly one: string; readonly other: string } | undefined
   }
 }
 

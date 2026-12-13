@@ -47,6 +47,11 @@ export function groupOpen(stored: boolean | undefined, kind: GroupKind, verbosit
 
 export type SessionRow = SessionEntry | SessionGroup
 
+/** The words a notice that joins the activity row above it counts by: "1 shell finished", "2 shells finished". */
+export type ActivityNoun = { readonly one: string; readonly other: string }
+/** A plugin's rule (the layout's `transcript.activityItem`): the words a notice joins its activity row as, else none. */
+export type ActivityItem = (message: SessionMessageInfo) => ActivityNoun | undefined
+
 export type AppendPart =
   | { type: "text" }
   | { type: "reasoning"; time?: { completed?: number } }
@@ -187,6 +192,17 @@ export function partitionPending(rows: SessionRow[], pending: Set<string>) {
     }
     row.pending = groupRefs(row, true).filter((ref) => pending.has(ref.partID))
   })
+}
+
+/** Whether a message's row is in the rows, standing alone or inside a group (a notice that joined one). */
+export function hasMessage(rows: readonly SessionRow[], messageID: string) {
+  const visit = (nodes: readonly (SessionRow | GroupNode<SessionEntry, GroupKind>)[]): boolean =>
+    nodes.some((node) => {
+      if (node.type === "group") return visit(node.children)
+      const entry = node.type === "entry" ? node.entry : node
+      return entry.type === "message" && entry.messageID === messageID
+    })
+  return visit(rows)
 }
 
 export function hasPart(rows: SessionRow[], ref: PartRef) {
