@@ -3295,6 +3295,7 @@ describe("ShellTool", () => {
         "background",
         "command",
         "description",
+        "detached",
         "id",
         "lines",
         "ms",
@@ -3320,7 +3321,14 @@ describe("ShellTool", () => {
               const run = (input: typeof ShellTool.Input.Type) =>
                 executeTool(registry, call(input, `call-${Permission.ID.create()}`))
               expect(yield* run({ command: helloCommand, id: "sh_x" })).toMatchObject(
-                failure('action "run" takes command, workdir, timeout, description, background, not id.'),
+                failure('action "run" takes command, workdir, timeout, description, background, detached, not id.'),
+              )
+              // Fork (subagent end closes shell jobs): detached is valid only with background: true.
+              expect(yield* run({ command: helloCommand, detached: true })).toMatchObject(
+                failure("detached: true needs background: true."),
+              )
+              expect(yield* run({ command: helloCommand, background: false, detached: true })).toMatchObject(
+                failure("detached: true needs background: true."),
               )
               expect(yield* run({ action: "kill", id: "sh_x", lines: 3 })).toMatchObject(
                 failure('action "kill" takes id, not lines.'),

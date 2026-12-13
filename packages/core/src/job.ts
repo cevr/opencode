@@ -198,8 +198,10 @@ export interface Interface {
   /**
    * Cancels each running job the Session owns, as `cancel` does one: its shells, images and its own subagents' jobs.
    * Its own subagent job is its parent's (`ownerSessionID`), so it is left to settle and report to that parent.
+   * `reap`: only its background shells not started detached, each cancelled as a quiet `cancel` (its row closed, no
+   * notice), for the report that settles the Session.
    */
-  readonly cancelOwned: (sessionID: SessionSchema.ID) => Effect.Effect<Info[]>
+  readonly cancelOwned: (sessionID: SessionSchema.ID, options?: { readonly reap?: boolean }) => Effect.Effect<Info[]>
   readonly pendingBackground: Effect.Effect<readonly Background[]>
   readonly runningBackground: Effect.Effect<readonly Recovery[]>
   readonly backgroundJobs: Effect.Effect<readonly JobList.Item[]>
@@ -720,16 +722,18 @@ export const make = Effect.gen(function* () {
     return cancelled.filter((info): info is Info => info !== undefined)
   })
 
-  const cancelOwned: Interface["cancelOwned"] = Effect.fn("Job.cancelOwned")(function* (sessionID) {
+  const cancelOwned: Interface["cancelOwned"] = Effect.fn("Job.cancelOwned")(function* (sessionID, options) {
+    const reap = options?.reap === true
     const ids = [...(yield* SynchronizedRef.get(state.jobs)).values()]
       .filter(
         (job) =>
           job.info.status === "running" &&
           (job.info.metadata?.sessionID === sessionID ||
-            (job.recovery !== undefined && ownerSessionID(job.recovery) === sessionID)),
+            (job.recovery !== undefined && ownerSessionID(job.recovery) === sessionID)) &&
+          (!reap || (job.isBackgrounded && job.recovery?.kind === "shell" && job.recovery.detached !== true)),
       )
       .map((job) => job.info.id)
-    const cancelled = yield* Effect.forEach(ids, (id) => cancelInternal(id, "caller"))
+    const cancelled = yield* Effect.forEach(ids, (id) => cancelInternal(id, reap ? "quiet" : "caller"))
     return cancelled.filter((info): info is Info => info !== undefined)
   })
 

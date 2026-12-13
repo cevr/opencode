@@ -99,7 +99,7 @@ export interface Recovery {
 /** The KV key prefix of a stopped Session's mark. */
 const STOPPED = "session.stopped:"
 /** Fork (report after cancel): the KV key prefix of a child's report mark (SubagentReport `told`). */
-const TOLD = "subagent.told:"
+export const TOLD = "subagent.told:"
 
 /** Routes execution from a Session ID to its selected instance's runner. */
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionExecution") {}

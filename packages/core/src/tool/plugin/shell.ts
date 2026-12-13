@@ -87,7 +87,7 @@ export type Action = typeof Action.Type
 
 // The fields each action takes; `action` itself goes with all of them.
 const FIELDS = {
-  run: ["command", "workdir", "timeout", "description", "background"],
+  run: ["command", "workdir", "timeout", "description", "background", "detached"],
   check: ["id", "offset", "lines"],
   wait: ["id", "ms", "offset", "lines"],
   kill: ["id"],
@@ -126,6 +126,10 @@ export const Input = Schema.StructWithRest(
     background: Schema.optionalKey(Schema.Boolean).annotate({
       description:
         "Run: run it in the background and return its handle immediately (useful for dev servers and long-running builds). You do not need '&' at the end of the command. You will be notified when it ends. DO NOT poll for completion.",
+    }),
+    detached: Schema.optionalKey(Schema.Boolean).annotate({
+      description:
+        "Run, with background: true: the command outlives your turn, such as a server left running. As a subagent you report without waiting for it to end, and it keeps running after your report; a plain background command is waited for, and ended if you report before it ends.",
     }),
     id: Schema.optionalKey(Schema.String).annotate({
       description: "Check, wait, kill: the shell ID (sh_…) an earlier shell call returned.",
@@ -290,8 +294,10 @@ export const mode = (input: Input): Mode | string => {
   if (extra.length)
     return `action "${action}" takes ${takes.length ? names(takes) : "no other fields"}, not ${names(extra)}.`
   if (action === "list") return { type: "list" }
-  if (action === "run")
+  if (action === "run") {
+    if (input.detached === true && input.background !== true) return "detached: true needs background: true."
     return input.command === undefined ? 'action "run" needs command.' : { type: "run", command: input.command }
+  }
   if (input.id === undefined) return `action "${action}" needs id, the shell ID (sh_…) a shell call returned.`
   if (input.offset !== undefined && input.lines !== undefined) return "Give offset or lines, not both."
   return { type: action, id: input.id }
@@ -355,6 +361,8 @@ const startJob = Effect.fnUntraced(function* (
       sessionID: input.sessionID,
       shellID: info.id,
       command: info.command,
+      // Kept on the command's own metadata, so a server that takes the command over keeps it.
+      ...(info.metadata.detached === true ? { detached: true } : {}),
     },
     ...(input.notificationID ? { notificationID: input.notificationID } : {}),
     background: input.background,
@@ -850,6 +858,7 @@ export const Plugin = {
                   callID: (yield* CodeModeTool.Parent) ?? context.id,
                   ...(input.description ? { description: input.description } : {}),
                   ...(background ? { background: true } : {}),
+                  ...(background && input.detached === true ? { detached: true } : {}),
                 },
                 waited: !background && !automated,
                 toolCall: {

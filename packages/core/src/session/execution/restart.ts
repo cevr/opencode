@@ -4,6 +4,7 @@ import { Cause, Context, Effect, Exit, Layer, Option, Schema } from "effect"
 import { isReadonlyArrayNonEmpty } from "effect/Array"
 import { and, asc, desc, eq, inArray, sql } from "drizzle-orm"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
+import { Automation } from "@opencode/schema/automation"
 import { ID } from "@opencode/schema/shell"
 import { Agent } from "../../agent.js"
 import { BlobStore } from "../../blob-store.js"
@@ -1436,6 +1437,38 @@ export const layer = (options?: Options) =>
                 })
                 .pipe(Effect.catchTag("Session.NotFoundError", () => Effect.void))
           }
+          // Fork (subagent end closes shell jobs): a child whose last turn was already reported to its parent (no Job of
+          // its own runs, and no turn of its came after its report mark) owns no running shell but a detached one. A
+          // row a server left running for it is closed here, its command ended, untold and owed no wake.
+          const settledChild = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
+            if (claimed.has(sessionID) || active.has(sessionID) || children.has(sessionID)) return false
+            const session = yield* store.get(sessionID)
+            if (!session?.parentID || Automation.isRunSession(sessionID)) return false
+            if (CodeModeAgents.sessionMarker(sessionID, session.metadata) !== undefined) return false
+            const mark = yield* kv.get(SessionExecution.TOLD + sessionID)
+            if (typeof mark !== "number") return false
+            // Its last turn's end: one its parent was given, and not a cut (a cut child's shell runs on to drive its
+            // next report: report after cancel).
+            const last = yield* db
+              .select({ seq: SessionMessageTable.seq, data: SessionMessageTable.data })
+              .from(SessionMessageTable)
+              .where(and(eq(SessionMessageTable.session_id, sessionID), eq(SessionMessageTable.type, "idle")))
+              .orderBy(desc(SessionMessageTable.seq))
+              .limit(1)
+              .get()
+              .pipe(Effect.orDie)
+            if (last === undefined || last.seq > mark) return false
+            return !("outcome" in last.data) || last.data.outcome !== "interrupted"
+          })
+          const closeSettledShell = Effect.fnUntraced(function* (background: Job.Background) {
+            const recovery = background.recovery
+            if (recovery.kind !== "shell" || background.status !== "running" || recovery.detached === true) return false
+            if (!(yield* recoverable(background)) || !(yield* settledChild(recovery.sessionID))) return false
+            const shell = yield* shellOf(recovery.sessionID)
+            if (shell && Schema.is(ID)(recovery.shellID)) yield* shell.stop(recovery.shellID, "killed").pipe(Effect.ignore)
+            yield* jobs.completeBackground(background.notificationID)
+            return true
+          })
           // Shell, video and directly durable jobs resume after the Code Mode sweep. Recovered children start later
           // still, so their first resume cannot fail on an unsettled shell call of their own.
           yield* Effect.forEach(
@@ -1444,6 +1477,7 @@ export const layer = (options?: Options) =>
               const recovery = background.recovery
               if (recovery.kind === "subagent" || recovery.kind === "codemode") return
               if (!(yield* recoverable(background))) return
+              if (yield* closeSettledShell(background)) return
               if (recovery.kind === "shell") return yield* recoverShellJob(background, recovery, notices, reattached)
               if (recovery.kind === "video") return yield* recoverVideoJob(background, recovery, notices)
               yield* recoverToolJob(background, recovery)

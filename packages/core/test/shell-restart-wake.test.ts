@@ -26,6 +26,9 @@ import { Session } from "@opencode/core/session"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { Shell } from "@opencode/core/shell"
+import { Job } from "@opencode/core/job"
+import { KV } from "@opencode/core/kv"
+import { SessionExecution } from "@opencode/core/session/execution"
 import { Tool } from "@opencode/core/tool"
 import { Environment } from "@opencode/core/environment/index"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -89,6 +92,8 @@ const world = Effect.gen(function* () {
           Session.node,
           LocationServiceMap.node,
           SessionRestart.node,
+          KV.node,
+          Job.node,
         ]),
         [
           Global.node.replace(global),
@@ -256,6 +261,80 @@ describe("RestartWake through the whole app", () => {
       expect(state.notices).toEqual([])
     }),
   )
+
+  // Fork (subagent end closes shell jobs): the detached flag is kept on the command, so the server that takes it over
+  // keeps it on the job's row.
+  it.live("keeps a detached command's flag across a handoff restart", () =>
+    Effect.gen(function* () {
+      const { daemon, llm, server, open } = yield* world
+      yield* llm.serve((request) =>
+        job(last(request)) && request.tools.some((tool) => tool.name === "shell")
+          ? TestLLM.toolCall("call-detached", "shell", { command: "sleep 600", background: true, detached: true })
+          : TestLLM.text("Started", "started"),
+      )
+      const first = yield* Scope.make()
+      const one = yield* server(first)
+      const session = yield* open(one)
+      yield* Context.get(one, Session.Service).prompt({ sessionID: session.id, text: "run job-0" })
+      yield* until(() => daemon.processes.length === 1)
+      yield* Context.get(one, Session.Service).wait(session.id)
+      expect(yield* Context.get(one, PersistentPty.Service).handoff()).not.toBeNull()
+      yield* Scope.close(first, Exit.void)
+
+      const second = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(second, Exit.void))
+      const two = yield* server(second)
+      yield* Context.get(two, SessionRestart.Service).resumeSuspendedSessions
+      expect(yield* Context.get(two, Job.Service).pendingBackground).toMatchObject([
+        { status: "running", recovery: { kind: "shell", sessionID: session.id, detached: true } },
+      ])
+      daemon.exit(daemon.processes[0]!.id, 0)
+    }),
+  )
+
+  // Fork (subagent end closes shell jobs): a child whose last turn its parent was already given (its report mark is
+  // past its last turn) owns no running shell but a detached one. A row a server left running for it is closed at boot,
+  // untold and owed no wake; a detached one is recovered as any other.
+  for (const detached of [false, true])
+    it.live(`${detached ? "recovers" : "closes"} a ${detached ? "detached" : "plain"} shell row of a child that already reported`, () =>
+      Effect.gen(function* () {
+        const { daemon, llm, server, open } = yield* world
+        const notices: string[] = []
+        yield* llm.serve((request) => {
+          const text = last(request)
+          if (text.includes("background-result") && text.includes('kind=\\"shell\\"')) notices.push(text)
+          return job(text) && request.tools.some((tool) => tool.name === "shell")
+            ? TestLLM.toolCall("call-shell", "shell", { command: "sleep 600", background: true, ...(detached ? { detached } : {}) })
+            : TestLLM.text("Started", "started")
+        })
+        const first = yield* Scope.make()
+        const one = yield* server(first)
+        const sessions = Context.get(one, Session.Service)
+        const parent = yield* open(one)
+        const child = yield* sessions.create({ parentID: parent.id })
+        yield* sessions.prompt({ sessionID: child.id, text: "run job-0" })
+        yield* until(() => daemon.processes.length === 1)
+        yield* sessions.wait(child.id)
+        // Its parent was given its last turn (a report a server before this change sent while the shell ran).
+        yield* Context.get(one, KV.Service).set(SessionExecution.TOLD + child.id, Number.MAX_SAFE_INTEGER)
+        yield* Scope.close(first, Exit.void)
+        daemon.processes.splice(0)
+
+        const second = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(second, Exit.void))
+        const two = yield* server(second)
+        yield* Context.get(two, SessionRestart.Service).resumeSuspendedSessions
+        yield* Effect.sleep(300)
+        yield* Context.get(two, Session.Service).wait(child.id)
+        if (detached) {
+          expect(notices).toHaveLength(1)
+          expect(notices[0]).toContain("server restarted")
+        } else {
+          expect(notices).toEqual([])
+          expect(yield* Context.get(two, Job.Service).pendingBackground).toEqual([])
+        }
+      }),
+    )
 
   it.live("leaves a command that survived by handoff to wake its session at its real end", () =>
     Effect.gen(function* () {

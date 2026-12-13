@@ -43,6 +43,7 @@ import { FileAccess } from "@opencode/core/file-access"
 import { Flag } from "@opencode/core/flag"
 import { Model } from "@opencode/core/model"
 import { Money } from "@opencode/schema/money"
+import { Event as JobEvent } from "@opencode/schema/job"
 import { Permission } from "@opencode/core/permission"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { ShellSelect } from "@opencode/core/shell/select"
@@ -503,15 +504,18 @@ describe("Code Mode session jobs", () => {
 
 describe("subagent idle reports end to end", () => {
   e2e.live(
-    "a failed child reports once, though its own shell's notice wakes it after",
+    "a failed child reports once, and its own background shell ends with the report, untold",
     () =>
       Effect.gen(function* () {
         const h = yield* harness()
-        const release = path.join(h.dir.path, "release")
-        const command =
-          process.platform === "win32"
-            ? `while (!(Test-Path -LiteralPath '${release}')) { Start-Sleep -Milliseconds 25 }; Write-Output done`
-            : `while [ ! -e '${release}' ]; do sleep 0.025; done; printf done`
+        const command = process.platform === "win32" ? "Start-Sleep -Seconds 600" : "sleep 600"
+        const shellJobs = yield* Context.get(h.context, Bus.Service)
+          .subscribe(JobEvent.Updated)
+          .pipe(
+            Stream.filter((event) => event.data.info.kind === "shell" && event.data.info.status !== "running"),
+            Stream.runHead,
+            Effect.forkScoped({ startImmediately: true }),
+          )
         yield* h.llm.serve(
           script({
             reviewer: [
@@ -524,14 +528,54 @@ describe("subagent idle reports end to end", () => {
         )
         const childID = outputSessionID((yield* h.call("call-launch")).metadata)
         yield* waitForReports(h, h.parent.id, 1)
-
-        yield* Effect.promise(() => Bun.write(release, "go"))
-        yield* waitForText(h, childID, "after the shell")
         yield* h.sessions.wait(childID)
         yield* h.sessions.wait(h.parent.id)
         const reports = yield* deliveredReports(h, h.parent.id)
         expect(reports).toHaveLength(1)
         expect(reports[0]?.metadata).toMatchObject({ childID, state: "error" })
+        expect(reports[0]!.text).toContain(`Background work ended with this report:\n- shell (`)
+        expect(reports[0]!.text).toContain(`): ${command}`)
+        // Its row is closed: published cancelled, none reads running, and no notice of it wakes the child.
+        expect(Option.map(yield* Fiber.join(shellJobs), (event) => event.data.info.status)).toEqual(
+          Option.some("cancelled"),
+        )
+        expect(yield* runningShells(h)).toEqual([])
+        yield* Effect.sleep("150 millis")
+        expect(yield* shellNotices(h, childID)).toBe(0)
+        expect((yield* h.llm.requests()).filter((request) => request.model.id === "reviewer")).toHaveLength(2)
+      }),
+    30_000,
+  )
+
+  e2e.live(
+    "a detached shell holds no report back and outlives it",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* harness()
+        const command = process.platform === "win32" ? "Start-Sleep -Seconds 600" : "sleep 600"
+        yield* h.llm.serve(
+          script({
+            reviewer: [
+              TestLLM.toolCall("call-shell", "shell", { command, background: true, detached: true }),
+              TestLLM.text("Server up", "turn-1"),
+            ],
+            build: [TestLLM.text("parent ack", "parent-1"), TestLLM.text("parent ack", "parent-2")],
+          }),
+        )
+        const childID = outputSessionID((yield* h.call("call-launch")).metadata)
+        yield* waitForReports(h, h.parent.id, 1)
+        yield* h.sessions.wait(childID)
+        yield* h.sessions.wait(h.parent.id)
+        const reports = yield* deliveredReports(h, h.parent.id)
+        expect(reports).toHaveLength(1)
+        expect(reports[0]!.text).toContain("Server up\n\nBackground work still running:\n- shell (")
+        expect(reports[0]!.text).toContain(`): ${command}`)
+        const rows = (yield* h.jobs.pendingBackground).filter((row) => row.recovery.kind === "shell")
+        expect(rows).toMatchObject([{ status: "running", recovery: { kind: "shell", sessionID: childID, detached: true } }])
+        expect(yield* runningShells(h)).toHaveLength(2)
+        // A stop still ends everything the child owns, a detached shell included.
+        yield* h.sessions.stop(childID)
+        yield* until(runningShells(h), (running) => running.length === 0, "the detached shell ending at the stop")
       }),
     30_000,
   )
@@ -589,6 +633,8 @@ describe("subagent idle reports end to end", () => {
         expect(reports).toHaveLength(1)
         expect(reports[0]?.metadata).toMatchObject({ childID, state: "cancelled" })
         expect((yield* h.jobs.get(childID))?.status).not.toBe("running")
+        // Fork (subagent end closes shell jobs): its shell's row is closed with the stop.
+        yield* until(runningShells(h), (running) => running.length === 0, "the stopped child's shell rows closing")
       }),
     30_000,
   )
@@ -1246,6 +1292,16 @@ const until = <A, E, R>(read: Effect.Effect<A, E, R>, ok: (value: A) => boolean,
     Effect.flatMap((value) => (ok(value) ? Effect.succeed(value) : Effect.die(new Error(`timed out: ${what}`)))),
   )
 
+/** Background shell rows that read running, durable or live. */
+const runningShells = (app: { readonly jobs: Job.Interface }) =>
+  Effect.gen(function* () {
+    const rows = (yield* app.jobs.pendingBackground).filter(
+      (row) => row.recovery.kind === "shell" && row.status === "running",
+    )
+    const live = (yield* app.jobs.backgroundJobs).filter((job) => job.kind === "shell" && job.status === "running")
+    return [...rows.map((row) => row.id), ...live.map((job) => job.id)]
+  })
+
 const shellNotices = (app: { readonly sessions: Session.Interface }, sessionID: Session.ID) =>
   app.sessions
     .context(sessionID)
@@ -1364,7 +1420,14 @@ const drivePeriods = Effect.fnUntraced(function* (history: ReadonlyArray<PeriodS
   yield* Effect.sleep("150 millis")
   yield* settle()
   const reports = yield* deliveredReports(app, parent.id)
-  return { reports, notices: child ? yield* shellNotices(app, child) : 0 }
+  const notices = child ? yield* shellNotices(app, child) : 0
+  // Fork (subagent end closes shell jobs): a cut child's shell runs on to drive its later report; once every shell has
+  // ended and the child is idle, none of its rows reads running.
+  for (const file of files) yield* Effect.promise(() => Bun.write(file, "go"))
+  const stale = yield* until(runningShells(app), (rows) => rows.length === 0, "the child's shell rows closing").pipe(
+    Effect.catchDefect(() => runningShells(app)),
+  )
+  return { reports, notices, stale }
 })
 
 describe("subagent reports over generated histories (report after cancel)", () => {
@@ -1446,6 +1509,7 @@ describe("subagent reports over generated histories (report after cancel)", () =
           expect(new Set(got.reports.map((report) => report.id)).size).toBe(got.reports.length)
           for (const report of got.reports) expect(report.text).not.toContain(SubagentCompletion.NO_TEXT)
           expect(got.notices).toBe(want.ended)
+          expect(got.stale).toEqual([])
         }),
       30_000,
     )

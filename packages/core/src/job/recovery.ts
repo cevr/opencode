@@ -11,6 +11,8 @@ const Shell = Schema.Struct({
   sessionID: SessionSchema.ID,
   shellID: Schema.String,
   command: Schema.String,
+  /** Started with `detached: true`: it neither holds back its session's report nor ends with it. */
+  detached: Schema.optionalKey(Schema.Boolean),
 })
 const Image = Schema.Struct({
   kind: Schema.Literal("image"),
@@ -62,6 +64,8 @@ export const RecoverySchema = Schema.Union([
     ...subagent,
     parentSessionID: SessionSchema.ID,
     outstanding: Schema.optionalKey(Schema.Array(OutstandingItem)),
+    /** Fork (subagent end closes shell jobs): the child's background shells its failed report ended. */
+    ended: Schema.optionalKey(Schema.Array(OutstandingItem)),
   }),
 ])
 

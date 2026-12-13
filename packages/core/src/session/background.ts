@@ -50,6 +50,7 @@ export const outstanding = Effect.fnUntraced(function* (
         sessionID: recovery.sessionID,
         shellID: recovery.shellID,
         command: recovery.command,
+        ...(recovery.detached === true ? { detached: true } : {}),
       }
     if (recovery.kind === "image")
       return { kind: "image" as const, sessionID: recovery.sessionID, path: recovery.path, model: recovery.model }

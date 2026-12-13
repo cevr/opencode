@@ -317,13 +317,17 @@ export const make = (deps: Deps) => {
     const period = periods.get(sessionID)
     periods.delete(sessionID)
     const initial = yield* deps.store.get(sessionID)
-    const running = initial?.parentID
-      ? yield* SessionBackground.outstanding(deps.jobs, deps.store, sessionID, yield* deps.draining)
-      : []
+    const outstanding = () =>
+      initial?.parentID
+        ? deps.draining.pipe(
+            Effect.flatMap((draining) => SessionBackground.outstanding(deps.jobs, deps.store, sessionID, draining)),
+          )
+        : Effect.succeed([])
+    let running = yield* outstanding()
     // Fork (quiet reports): a period that ends with the child's own background work still running reports nothing.
     // Its Job stays open (SubagentJob waits on `wait`), so the child reports once, when a period ends with nothing
-    // outstanding.
-    if (outcome.type === "succeeded" && running.length > 0) {
+    // outstanding. A shell started detached holds nothing back: the report lists it as still running.
+    if (outcome.type === "succeeded" && running.some((item) => !(item.kind === "shell" && item.detached === true))) {
       if ((yield* deps.jobs.currentGeneration(sessionID))?.running && !waiting.has(sessionID))
         waiting.set(sessionID, yield* Deferred.make<void>())
       return {
@@ -334,6 +338,23 @@ export const make = (deps: Deps) => {
         // the work does.
         deliver: tellWaiting(sessionID, initial, period, running),
       }
+    }
+    let reaped: ReadonlyArray<SessionBackground.OutstandingItem> = []
+    // Fork (subagent end closes shell jobs): a child that reports leaves no background shell of its own running but
+    // one started detached: a failed turn reports while one runs, and is never to report again. Each is ended, its row
+    // closed, untold, and the report names it. (A cut child's shell runs on: its end drives the child's next report.)
+    if (
+      outcome.type === "failed" &&
+      initial?.parentID &&
+      !Automation.isRunSession(sessionID) &&
+      CodeModeAgents.sessionMarker(sessionID, initial.metadata) === undefined &&
+      running.some((item) => item.kind === "shell" && item.sessionID === sessionID && item.detached !== true)
+    ) {
+      yield* deps.jobs.cancelOwned(sessionID, { reap: true })
+      const before = running
+      running = yield* outstanding()
+      const still = new Set(running.flatMap((item) => (item.kind === "shell" ? [item.shellID] : [])))
+      reaped = before.filter((item) => item.kind === "shell" && item.sessionID === sessionID && !still.has(item.shellID))
     }
     const jobState = yield* deps.jobs.prepareSubagentReport(sessionID, period?.boundGeneration)
     // Claimed (or not the Job's to report): the open Job may settle now.
@@ -396,7 +417,7 @@ export const make = (deps: Deps) => {
               }
         const report: Job.SubagentOutboxReport = {
           notificationID: jobState.mode === "background" ? jobState.notificationID : SessionMessage.ID.create(),
-          recovery: { ...recovery, outstanding: running },
+          recovery: { ...recovery, outstanding: running, ...(reaped.length > 0 ? { ended: reaped } : {}) },
           status: resolved.status,
           ...(resolved.status === "completed" ? { output: resolved.body } : { error: resolved.body }),
           ...(jobState.mode === "background" ? { startedAt: jobState.startedAt } : {}),

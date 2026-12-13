@@ -528,7 +528,10 @@ describe("SubagentReport settlement", () => {
       const reports = yield* SessionInbox.list(database.db, parent)
       expect(text(reports[0])).toContain('state="error"')
       expect(text(reports[0])).toContain("Disconnected")
-      expect(text(reports[0])).toContain("Background work still running:\n- shell (sh_fail): bun test")
+      // Fork (subagent end closes shell jobs): a failed child never reports again, so its shell ends with the report.
+      expect(text(reports[0])).toContain("Background work ended with this report:\n- shell (sh_fail): bun test")
+      expect(text(reports[0])).not.toContain("Background work still running:")
+      expect((yield* jobs.get("sh_terminal_failed"))?.status ?? "closed").not.toBe("running")
 
       yield* execution.resume(cancelled).pipe(Effect.forkIn(scope))
       yield* Deferred.await(started)

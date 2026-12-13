@@ -43,14 +43,17 @@ export const truncate = (value: string, max: number) => {
 }
 
 const STILL_RUNNING = "\n\nBackground work still running:\n"
+const ENDED = "\n\nBackground work ended with this report:\n"
 
 export function formatBody(
   body: string,
   childSessionID: SessionSchema.ID,
   background?: ReadonlyArray<RunningBackgroundItem>,
+  ended?: ReadonlyArray<RunningBackgroundItem>,
 ): string {
-  if (!background || background.length === 0) return body
-  return `${body}${STILL_RUNNING}${background.map((item) => line(item, childSessionID)).join("\n")}`
+  const list = (heading: string, items?: ReadonlyArray<RunningBackgroundItem>) =>
+    items && items.length > 0 ? `${heading}${items.map((item) => line(item, childSessionID)).join("\n")}` : ""
+  return `${body}${list(STILL_RUNNING, background)}${list(ENDED, ended)}`
 }
 
 /** One running background item as a list line, naming the session it runs in when that is not `owner`. */
@@ -99,7 +102,7 @@ export const deliver = Effect.fnUntraced(function* <E>(
         : (input.output ?? input.error ?? "Subagent cancelled")
   // Older rows lack the snapshot. Replay their recorded job status and preserve the full report body.
   const state = input.status === "completed" && recovery.outstanding?.length ? "running" : input.status
-  const formatted = formatBody(body, recovery.childSessionID, recovery.outstanding)
+  const formatted = formatBody(body, recovery.childSessionID, recovery.outstanding, recovery.ended)
   yield* sessions.synthetic({
     ...(input.notificationID ? { id: input.notificationID } : {}),
     sessionID: recovery.parentSessionID,
