@@ -177,7 +177,7 @@ test("activity summary counts finished work by category", () => {
     { message, part: tool("r1", "read") },
     { message, part: tool("g1", "grep") },
   ]
-  expect(activitySummary(items, 2)).toEqual({
+  expect(activitySummary(items, 2)).toMatchObject({
     label: "2 commands, 2 edits, 1 thought, 1 read, 1 tool, 2 instructions",
     active: false,
   })
@@ -194,7 +194,7 @@ test("running calls are active and counted, a live thought is not, and failed to
     ],
     0,
   )
-  expect(summary).toEqual({ label: "2 reads, 1 tool", active: true })
+  expect(summary).toMatchObject({ label: "2 reads, 1 tool", active: true })
 })
 
 const kernel = (operations: { tool: string; status: "running" | "completed" | "error" }[]): SessionMessageAssistantTool => ({
@@ -208,14 +208,14 @@ test("a kernel cell running a command after a thought names the command, not jus
     { message: open, part: { type: "reasoning" as const, text: "Thaw it", time: { created: 1, completed: 2 } } },
     { message: open, part: kernel([{ tool: "shell", status: "running" }]) },
   ]
-  expect(activitySummary(items, 0)).toEqual({ label: "1 command, 1 thought", active: true })
+  expect(activitySummary(items, 0)).toMatchObject({ label: "1 command, 1 thought", active: true })
 })
 
 test("a kernel cell that has called nothing yet leaves the row unlabeled", () => {
   const open = { ...assistant("a", [kernel([])]), time: { created: 1 } }
   const activity = reduceSessionRows([open], new Set(), false, "low")[0]
   if (activity.type !== "group") throw new Error("Expected activity")
-  expect(summarizeActivity(activity, () => open, [], false)).toEqual({ label: "", active: true })
+  expect(summarizeActivity(activity, () => open, [], false)).toMatchObject({ label: "", active: true })
 })
 
 test("a lone live thought labels the row Thinking…", () => {
@@ -225,7 +225,7 @@ test("a lone live thought labels the row Thinking…", () => {
   }
   const activity = reduceSessionRows([open], new Set(), false, "low")[0]
   if (activity.type !== "group") throw new Error("Expected activity")
-  expect(summarizeActivity(activity, () => open, [], false)).toEqual({ label: "Thinking…", active: true })
+  expect(summarizeActivity(activity, () => open, [], false)).toMatchObject({ label: "Thinking…", active: true })
 })
 
 test("execute counts its nested calls instead of itself", () => {
@@ -246,7 +246,7 @@ test("execute counts its nested calls instead of itself", () => {
       },
     },
   }
-  expect(activitySummary([{ message, part: execute }], 0)).toEqual({
+  expect(activitySummary([{ message, part: execute }], 0)).toMatchObject({
     label: "2 reads, 2 tools",
     active: false,
   })
@@ -286,8 +286,8 @@ test("a thought still streaming counts as finished once a later row closes its g
     { message: open, part: { type: "reasoning" as const, text: "Planning", time: { created: 1 } } },
     { message: open, part: tool("r1", "read") },
   ]
-  expect(activitySummary(items, 0)).toEqual({ label: "1 read", active: true })
-  expect(activitySummary(items, 0, true)).toEqual({ label: "1 thought, 1 read", active: false })
+  expect(activitySummary(items, 0)).toMatchObject({ label: "1 read", active: true })
+  expect(activitySummary(items, 0, true)).toMatchObject({ label: "1 thought, 1 read", active: false })
 })
 
 test("before anything finishes, the label counts the running calls", () => {
@@ -297,7 +297,7 @@ test("before anything finishes, the label counts the running calls", () => {
   }
   const activity = reduceSessionRows([open], new Set(), false, "low")[0]
   if (activity.type !== "group") throw new Error("Expected activity")
-  expect(summarizeActivity(activity, () => open, [], false)).toEqual({
+  expect(summarizeActivity(activity, () => open, [], false)).toMatchObject({
     label: "1 command, 1 edit",
     active: true,
   })

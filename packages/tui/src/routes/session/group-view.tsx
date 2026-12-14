@@ -1,4 +1,4 @@
-import { createMemo, createSignal, For, Match, Show, splitProps, Switch } from "solid-js"
+import { createContext, createMemo, createSignal, For, Match, Show, splitProps, Switch } from "solid-js"
 import { RGBA, type Renderable } from "@opentui/core"
 import { useRenderer, type JSX } from "@opentui/solid"
 import type { SessionMessageAssistantTool, SessionMessageInfo } from "@opencode/client"
@@ -16,6 +16,9 @@ import { resolvePart } from "./rows"
 import { useRichMedia } from "../../config/flag"
 
 export type ToolRef = { messageID: string; part: SessionMessageAssistantTool }
+
+/** Whether a row draws among the rows of an opened activity row: a notice it counts tells its slot so. */
+export const InActivity = createContext(false)
 
 /** A row as the transcript's row gap rule sees it: an entry, or a group of any kind. */
 export type GapRow = SessionEntry | { readonly type: "group" }
@@ -215,8 +218,17 @@ function ActivityGroup(props: GroupProps) {
   )
   const [hover, setHover] = createSignal(false)
   const entries = createMemo(() => descendants(props.node))
+  const gutter = useRowGutter()
+  // The label's room: the row's width past its gutter and icon.
   const summary = createMemo(() =>
-    summarizeActivity(props.node, props.message, props.pending, props.completed, ctx.activityItem),
+    summarizeActivity(
+      props.node,
+      props.message,
+      props.pending,
+      props.completed,
+      ctx.activityItem,
+      ctx.width - gutter() - 2,
+    ),
   )
   const richMedia = useRichMedia()
   // A collapsed summary shows its tools' media; once expanded, each tool shows its own.
@@ -228,22 +240,34 @@ function ActivityGroup(props: GroupProps) {
   )
   return (
     <GroupAnchor groupID={disclosure.id()} active={summary().label !== ""}>
-      <Show when={split()}>{(nodes) => <Children {...props} nodes={nodes()} mode="normal" />}</Show>
+      <InActivity.Provider value={true}>
+        <Show when={split()}>{(nodes) => <Children {...props} nodes={nodes()} mode="normal" />}</Show>
+      </InActivity.Provider>
       <Show when={!split() && summary().label}>
         <InlineToolRow
           icon={disclosure.expanded() ? "−" : "+"}
           color={hover() ? theme.text.base : theme.text.muted}
           complete={true}
           pending={summary().label}
-          spinner={!disclosure.expanded() && summary().active}
+          spinner={!disclosure.expanded() && summary().spinner}
           onMouseOver={() => setHover(true)}
           onMouseOut={() => setHover(false)}
           onMouseUp={(event) => disclosure.toggle(event.currentTarget)}
         >
-          {summary().label}
+          {/* A failure or a cancel keeps its tone. */}
+          <For each={summary().pieces}>
+            {(piece, index) => (
+              <>
+                {index() > 0 ? ", " : ""}
+                <span style={{ fg: piece.tone ? theme.text.feedback[piece.tone].base : undefined }}>{piece.text}</span>
+              </>
+            )}
+          </For>
         </InlineToolRow>
         <Show when={disclosure.expanded()}>
-          <Children {...props} nodes={props.node.children} mode="normal" spaced />
+          <InActivity.Provider value={true}>
+            <Children {...props} nodes={props.node.children} mode="normal" spaced />
+          </InActivity.Provider>
         </Show>
         <Show when={richMedia() && !disclosure.expanded() && !props.imagesOutside && tools().length > 0}>
           {props.images(tools)}

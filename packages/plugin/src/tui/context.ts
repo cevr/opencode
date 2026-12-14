@@ -171,6 +171,16 @@ type PromptFooterInput = {
 export interface SessionMessageInput {
   readonly sessionID: string
   readonly messageID: string
+  /** Set on a notice drawn among the rows of an opened activity row it counts in (the layout's `activityItem`). */
+  readonly activity?: boolean
+}
+
+/** The words a notice counts by in an activity row (the layout's `transcript.activityItem`). */
+export interface ActivityNoun {
+  readonly one: string
+  readonly other: string
+  readonly count?: number
+  readonly tone?: "error" | "warning"
 }
 
 /** One part of an assistant message; read it with data.session.message.get. */
@@ -723,14 +733,16 @@ export interface Layout {
      */
     readonly fold?: () => "collapsed" | "thoughts" | "open"
     /**
-     * A notice that reads as one more item of the low-verbosity activity row just above it: the words its count
-     * takes, `one` for a count of 1 ("1 shell finished") and `other` for more ("2 shells finished"). The row
-     * counts it in its summary and draws it among its rows when opened. A notice with no activity row just
-     * above it, and one this names nothing for, keeps its own row. Unset, every notice keeps its own row.
+     * A notice that reads as one more item of a low-verbosity activity row: the words its count takes, `one` for a
+     * count of 1 ("1 shell finished") and `other` for more ("2 shells finished"), `count` what it adds (1 unless
+     * named), `tone` a failure's or a cancel's; a list when one notice counts several kinds. Each stretch of work
+     * between two drawn rows that are not work (a prompt, answer text, a question, a step that failed or was
+     * interrupted) is one row: every call, thought and named notice of it counts in that row, and a step's footer
+     * that ended well draws after it. The row draws a named notice among its rows when opened, its slot input
+     * `activity` set. A stretch with no call or thought, and a notice this names nothing for, keep their own rows.
+     * Unset, every notice keeps its own row.
      */
-    readonly activityItem?: (
-      message: SessionMessageInfo,
-    ) => { readonly one: string; readonly other: string } | undefined
+    readonly activityItem?: (message: SessionMessageInfo) => ActivityNoun | ReadonlyArray<ActivityNoun> | undefined
   }
 }
 

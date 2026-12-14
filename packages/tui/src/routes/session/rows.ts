@@ -14,6 +14,7 @@ import {
   partitionPending,
   partPath,
   projectEntries,
+  activityNouns,
   type ActivityItem,
   type AppendPart,
   type CacheUsage,
@@ -206,7 +207,18 @@ export function createSessionRows(
       }),
     )
 
-  const appendPart = (ref: PartRef, part: AppendPart) =>
+  // A part that starts a row of work where a stretch's row is already drawn above (past its notices or a step's
+  // footer, reduceSessionRows `joinStretches`) draws at once, then joins that row once the store holds it, as a full
+  // reduce places it.
+  const startsStretchRow = (ref: PartRef, part: AppendPart) => {
+    if (verbosity() !== "low" || !activityItem() || hasPart(rows, ref)) return false
+    if (partPath(part, "low")[0] !== "activity") return false
+    const previous = rows[queuedStart(rows) - 1]
+    return !(previous?.type === "group" && previous.kind === "activity")
+  }
+
+  const appendPart = (ref: PartRef, part: AppendPart) => {
+    if (startsStretchRow(ref, part)) queueMicrotask(rebuild)
     setRows(
       produce((draft) => {
         if (!hasPart(draft, ref)) {
@@ -223,6 +235,7 @@ export function createSessionRows(
         if (row?.type === "group" && row.kind === "reasoning") row.completed = true
       }),
     )
+  }
 
   const appendFooter = (messageID: string) =>
     setRows(
@@ -424,15 +437,9 @@ export function reduceSessionRows(
       if (message.type === "compaction" && message.status !== "running")
         shownError = message.status === "failed" ? message.error : undefined
       if (message.type === "compaction" && message.status === "completed" && usage) usage.previousTurnCache = undefined
-      // A notice the plugin names joins the activity row just above it, as one more of its items.
-      const joins =
-        verbosity === "low" &&
-        !pending.has(message.id) &&
-        rows.at(-1)?.path?.[0] === "activity" &&
-        activityItem?.(message) !== undefined
       rows.push({
         entry: { type: "message", messageID: message.id },
-        path: joins ? ["activity"] : messagePath(message, verbosity),
+        path: messagePath(message, verbosity),
         closesPrevious: !pending.has(message.id),
       })
       return rows
@@ -456,7 +463,64 @@ export function reduceSessionRows(
     if (terminal && legacy) flushTurn(rows)
     return rows
   }, [])
-  return projectEntries(entries)
+  if (verbosity !== "low" || !activityItem) return projectEntries(entries)
+  return projectEntries(joinStretches(entries, messages, pending, activityItem))
+}
+
+/**
+ * Low verbosity with a plugin's notice rule (the layout's `transcript.activityItem`): each stretch of work between
+ * two drawn rows that are not work is one activity row. A stretch holds the activity rows (calls, thoughts,
+ * instruction loads), the notices the rule names, and the rows that draw no content of their own: the footer of a
+ * step that ended well and a turn's usage. With a call or thought in it, its notices join the row wherever they
+ * stand, its usage rows draw after the row, and of its footers only the last does, after them, unless work came after
+ * it (a turn still runs: its own footer will say when it ended). Anything else
+ * ends a stretch: a prompt, answer text, a question, a delegation, a step that failed, was interrupted or retries.
+ */
+function joinStretches(
+  entries: ProjectionEntry[],
+  messages: SessionMessageInfo[],
+  pending: Set<string>,
+  activityItem: ActivityItem,
+): ProjectionEntry[] {
+  const byID = new Map(messages.map((message) => [message.id, message]))
+  const work = (item: ProjectionEntry) => item.path?.[0] === "activity"
+  const notice = (item: ProjectionEntry) => {
+    if (item.entry.type !== "message" || pending.has(item.entry.messageID)) return false
+    const message = byID.get(item.entry.messageID)
+    return message !== undefined && activityNouns(activityItem, message).length > 0
+  }
+  const footer = (item: ProjectionEntry) => {
+    if (item.entry.type !== "assistant-footer") return false
+    const message = byID.get(item.entry.messageID)
+    return message?.type === "assistant" && !message.error && !message.retry
+  }
+  const quiet = (item: ProjectionEntry) => footer(item) || item.entry.type === "turn-usage"
+  const out: ProjectionEntry[] = []
+  let stretch: ProjectionEntry[] = []
+  const flush = () => {
+    if (!stretch.some(work)) out.push(...stretch)
+    else {
+      // The last footer says when the stretch's last turn ended; work after it means a turn still runs: none then.
+      const end = stretch.findLastIndex(footer)
+      const last = stretch.slice(end + 1).some(work) ? undefined : stretch[end]
+      out.push(
+        ...stretch.flatMap((item): ProjectionEntry[] =>
+          work(item) ? [item] : notice(item) ? [{ ...item, path: ["activity"] }] : [],
+        ),
+        ...stretch.filter((item) => item.entry.type === "turn-usage" || item === last),
+      )
+    }
+    stretch = []
+  }
+  for (const item of entries) {
+    if (work(item) || notice(item) || quiet(item)) stretch.push(item)
+    else {
+      flush()
+      out.push(item)
+    }
+  }
+  flush()
+  return out
 }
 
 export function cacheReuseDrop(previous: CacheUsage | undefined, current: CacheUsage) {

@@ -4,7 +4,7 @@ import type { SessionOutlineEntry } from "@opencode/client"
 import type { SessionEntry, SessionNode, SessionRow } from "./grouping/session"
 
 /**
- * The transcript map: a session read as one collapsed line per turn (a prompt, an agent's run of steps, a notice) from
+ * The transcript map: a session read as one collapsed line per turn (a prompt, an agent's run of steps, a run of notices) from
  * its outline, which carries each message's kind, time, one-line summary and a step's counts but never its body.
  */
 
@@ -26,6 +26,8 @@ export type Turn = {
   readonly thoughts: number
   /** A notice's sender as the server names it (`subagent`, `shell`, `mail`, `wake`, …). */
   readonly source?: string
+  /** A run of notices with nothing drawn between, folded to one line as the transcript folds it: each one's title. */
+  readonly notices?: readonly string[]
 }
 
 /**
@@ -68,6 +70,8 @@ function noticeWho(entry: SessionOutlineEntry) {
 /** Builds the turns of a session's outline, oldest first. */
 export function turns(entries: readonly SessionOutlineEntry[]): Turn[] {
   const result: Turn[] = []
+  // The run of notices the last turn began, until anything but a notice or an idle marker ends it.
+  let notices: { index: number; turns: Turn[] } | undefined
   // The agent run still collecting steps, until an input or an idle marker ends it.
   let run: { index: number; summary?: string; tools: number; thoughts: number; end: number } | undefined
   const close = () => {
@@ -83,6 +87,7 @@ export function turns(entries: readonly SessionOutlineEntry[]): Turn[] {
   }
   for (const entry of entries) {
     if (entry.type === "assistant") {
+      notices = undefined
       if (!run) {
         run = { index: result.length, tools: 0, thoughts: 0, end: entry.time }
         result.push({ id: entry.id, kind: "agent", time: entry.time, who: "agent", gist: "", tools: 0, thoughts: 0 })
@@ -101,6 +106,12 @@ export function turns(entries: readonly SessionOutlineEntry[]): Turn[] {
     const turn = inputTurn(entry)
     if (!turn) continue
     close()
+    if (turn.kind === "notice" && notices) {
+      notices.turns.push(turn)
+      result[notices.index] = noticeRun(notices.turns)
+      continue
+    }
+    notices = turn.kind === "notice" ? { index: result.length, turns: [turn] } : undefined
     result.push(turn)
   }
   close()
@@ -117,6 +128,28 @@ export function holding(list: readonly Turn[], entries: readonly SessionOutlineE
   const at = position.get(messageID)
   if (at === undefined) return -1
   return list.findLastIndex((turn) => (position.get(turn.id) ?? Infinity) <= at)
+}
+
+/**
+ * Notices next to each other as one line, the transcript's notice run: the first one's place, the last one's time,
+ * and a tally of who sent them (`11 notices, 2 monitors`), largest first.
+ */
+function noticeRun(list: readonly Turn[]): Turn {
+  const counts = new Map<string, number>()
+  list.forEach((turn) => counts.set(turn.who, (counts.get(turn.who) ?? 0) + 1))
+  const gist = [...counts]
+    .sort((a, b) => b[1] - a[1])
+    .map(([who, count]) => `${count} ${who}${count === 1 ? "" : "s"}`)
+    .join(", ")
+  const sources = new Set(list.map((turn) => turn.source))
+  return {
+    ...list[0]!,
+    time: list.at(-1)!.time,
+    who: counts.size === 1 ? list[0]!.who : "notice",
+    gist,
+    source: sources.size === 1 ? list[0]!.source : undefined,
+    notices: list.map((turn) => turn.gist),
+  }
 }
 
 function inputTurn(entry: SessionOutlineEntry): Turn | undefined {
@@ -217,7 +250,7 @@ export function completion(turn: Pick<Turn, "kind" | "source" | "gist">) {
 
 /** What a filter matches a turn by: its time (`03:`, `14:05`, `2:05 PM`), its day (`Nov 17`, `Tue`), who, its gist. */
 export function searchText(turn: Turn) {
-  return `${clock24(turn.time)} ${clock(turn.time)} ${day(turn.time)} ${turn.who} ${turn.gist}`.toLowerCase()
+  return `${clock24(turn.time)} ${clock(turn.time)} ${day(turn.time)} ${turn.who} ${turn.gist} ${(turn.notices ?? []).join(" ")}`.toLowerCase()
 }
 
 function entryMessage(entry: SessionEntry) {

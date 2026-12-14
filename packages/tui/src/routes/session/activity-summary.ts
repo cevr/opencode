@@ -8,6 +8,7 @@ import { canonicalToolName, executeCalls } from "../../util/tool-display"
 import { visitEntries } from "./anchor-view"
 import {
   instructionPaths,
+  activityNouns,
   type ActivityItem,
   type ActivityNoun,
   type PartRef,
@@ -25,7 +26,9 @@ type Item = {
 /**
  * Summary for an activity group's subtree; permission-blocked tools are left out.
  * With nothing to count yet, a live thought labels it "Thinking…"; a code cell that has called nothing yet leaves it
- * unlabeled, so no row shows and the turn's own loader speaks for it.
+ * unlabeled, so no row shows and the turn's own loader speaks for it. With a plugin's notice rule (`activityItem`), whose
+ * row holds a whole stretch of work, a live thought counts and the row neither spins nor says "Thinking…": the turn's
+ * loader speaks for work in flight. `width`, the cells the label may take, folds a long label (`fitActivity`).
  */
 export function summarizeActivity(
   node: Extract<SessionNode, { type: "group" }>,
@@ -33,6 +36,7 @@ export function summarizeActivity(
   pending: readonly PartRef[],
   closed: boolean,
   activityItem?: ActivityItem,
+  width?: number,
 ) {
   const entries: SessionEntry[] = []
   visitEntries(node.children, (entry) => entries.push(entry))
@@ -51,12 +55,20 @@ export function summarizeActivity(
   const notices = entries.flatMap((entry) => {
     if (entry.type !== "message") return []
     const item = message(entry.messageID)
-    const noun = item && instructionPaths(item).length === 0 ? activityItem?.(item) : undefined
-    return noun ? [noun] : []
+    const nouns = item && instructionPaths(item).length === 0 ? activityNouns(activityItem, item) : []
+    return nouns.length > 0 ? [nouns] : []
   })
-  const summary = activitySummary(items, files.size, closed, notices)
+  const stretch = activityItem !== undefined
+  const summary = activitySummary(items, files.size, closed, notices, width, stretch)
   const thinking = items.find((item) => item.part.type === "reasoning" && isActive(item, closed))
-  return { ...summary, label: summary.label || (thinking ? busyLabel(thinking.part) : "") }
+  if (stretch) return { ...summary, spinner: false }
+  const label = summary.label || (thinking ? busyLabel(thinking.part) : "")
+  return {
+    ...summary,
+    label,
+    pieces: summary.label ? summary.pieces : [{ text: label, count: 0 }],
+    spinner: summary.active,
+  }
 }
 
 /** Status for a running item, independent of its details, so it doesn't flicker as they arrive. */
@@ -67,20 +79,25 @@ export function busyLabel(part: Item["part"]) {
   return `${part.state.status === "streaming" ? "Preparing" : "Running"} ${noun}…`
 }
 
+/** One count of an activity row's label, painted in a failure's or a cancel's tone when it has one. */
+export type ActivityPiece = { readonly text: string; readonly count: number; readonly tone?: "error" | "warning" }
+
 /**
  * Low verbosity's activity summary, e.g. "3 commands, 1 edit, 2 thoughts, 4 reads".
- * The label counts calls, running ones too, so a command still running is named; a thought counts once finished,
- * and `active` reports anything still running.
+ * The label counts calls, running ones too, so a command still running is named; a thought counts once finished (any
+ * with words when `live`), and `active` reports anything still running.
  * A code cell (code-mode `execute`, Prime's `kernel`) counts its nested calls rather than itself.
  * Instructions count distinct loaded files, matching the instruction subgroup.
- * Once a later row closes the group, its thoughts count as finished, as in Medium.
- * Notices that joined the group count last, each by its own words.
+ * Notices that joined the group count after the calls, each kind once by its own words: the largest count first,
+ * then the cancelled, the failures last. `notices` holds each notice's words; a notice may count several kinds.
  */
 export function activitySummary(
   items: readonly Item[],
   instructions: number,
   closed = false,
-  notices: readonly ActivityNoun[] = [],
+  notices: readonly (ActivityNoun | readonly ActivityNoun[])[] = [],
+  width?: number,
+  live = false,
 ) {
   const counts = { command: 0, edit: 0, thought: 0, read: 0, tool: 0, instruction: instructions }
   const count = (tool: string) => {
@@ -93,7 +110,7 @@ export function activitySummary(
   items.forEach((item) => {
     if (item.part.type === "reasoning") {
       // Redacted-only reasoning renders nothing, so it isn't a visible thought.
-      if (!isActive(item, closed) && reasoningContent(item.part)) counts.thought++
+      if ((live || !isActive(item, closed)) && reasoningContent(item.part)) counts.thought++
       return
     }
     const calls = cellCalls(item.part)
@@ -105,16 +122,59 @@ export function activitySummary(
     }
     count(item.part.name)
   })
-  const joined = new Map<string, ActivityNoun[]>()
-  notices.forEach((noun) => joined.set(noun.one, [...(joined.get(noun.one) ?? []), noun]))
+  const plural = (count: number, one: string, other: string) => `${count} ${count === 1 ? one : other}`
+  const calls = Object.entries(counts)
+    .filter(([, count]) => count > 0)
+    .map(([name, count]): ActivityPiece => ({ text: plural(count, name, `${name}s`), count }))
+  const kinds = new Map<string, { noun: ActivityNoun; count: number }>()
+  const lists = notices.map((nouns) => ("one" in nouns ? [nouns] : nouns))
+  lists.flat().forEach((noun) => {
+    const key = `${noun.tone ?? ""} ${noun.one}`
+    kinds.set(key, { noun, count: (kinds.get(key)?.count ?? 0) + (noun.count ?? 1) })
+  })
+  const rank = (tone?: string) => (tone === "error" ? 2 : tone === "warning" ? 1 : 0)
+  const joined = [...kinds.values()]
+    .sort((a, b) => rank(a.noun.tone) - rank(b.noun.tone) || b.count - a.count)
+    .map(({ noun, count }): ActivityPiece => ({ text: plural(count, noun.one, noun.other), count, tone: noun.tone }))
+  const plainNotices = lists.filter((nouns) => nouns.some((noun) => !noun.tone)).length
+  const pieces = fitActivity(calls, joined, plainNotices, width)
   return {
-    label: Object.entries(counts)
-      .filter(([, count]) => count > 0)
-      .map(([name, count]) => `${count} ${name}${count === 1 ? "" : "s"}`)
-      .concat([...joined.values()].map((same) => `${same.length} ${same.length === 1 ? same[0]!.one : same[0]!.other}`))
-      .join(", "),
+    label: pieces.map((piece) => piece.text).join(", "),
+    pieces,
     active: items.some((item) => isActive(item, closed)),
   }
+}
+
+/**
+ * A label that fits `width` cells: as it is; else the notices that neither failed nor were cancelled counted as one
+ * ("3 notices"); else, past that, the smallest call counts dropped for "…", the largest kept longest. A failure or a
+ * cancel is never dropped. Without a width, as it is.
+ */
+export function fitActivity(
+  calls: readonly ActivityPiece[],
+  notices: readonly ActivityPiece[],
+  plainNotices: number,
+  width?: number,
+): ActivityPiece[] {
+  const wide = (pieces: readonly ActivityPiece[]) =>
+    width !== undefined && pieces.map((piece) => piece.text).join(", ").length > width
+  const whole = [...calls, ...notices]
+  if (!wide(whole)) return whole
+  const flagged = notices.filter((piece) => piece.tone)
+  const counted: ActivityPiece[] =
+    plainNotices > 0
+      ? [{ text: `${plainNotices} ${plainNotices === 1 ? "notice" : "notices"}`, count: plainNotices }]
+      : []
+  const tail = [...counted, ...flagged]
+  if (!wide([...calls, ...tail])) return [...calls, ...tail]
+  const kept = [...calls]
+  const more: ActivityPiece = { text: "…", count: 0 }
+  while (kept.length > 0 && wide([...kept, more, ...tail])) {
+    // Of equal counts the later goes first: commands outlast edits, thoughts, reads and tools.
+    const smallest = kept.reduce((low, piece) => (piece.count <= low.count ? piece : low))
+    kept.splice(kept.lastIndexOf(smallest), 1)
+  }
+  return [...kept, ...(kept.length < calls.length ? [more] : []), ...tail]
 }
 
 /** A code cell's nested calls: code mode's `execute` keeps them in `toolCalls`, Prime's `kernel` in `operations`. */

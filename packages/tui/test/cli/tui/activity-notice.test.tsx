@@ -1,5 +1,6 @@
-// A notice a plugin's layout names (`transcript.activityItem`) joins the low-verbosity activity row just above it: one
-// more item of its count, and one of its rows when opened, at every fold. Without the rule every notice keeps its row.
+// A notice a plugin's layout names (`transcript.activityItem`) joins the low-verbosity activity row of its stretch of
+// work: one more item of its count, and one of its rows when opened, at every fold. Without the rule every notice keeps
+// its row.
 import { expect, test } from "bun:test"
 import { testRender } from "@opentui/solid"
 import { createSignal, type JSX } from "solid-js"
@@ -82,10 +83,9 @@ test("a named notice joins the activity row above it; without the rule, above no
     "part",
     "message s",
   ])
-  // The first thing in a turn, and a notice under answer text, keep their own row.
+  // A notice before the stretch's first call joins once the call arrives; a notice under answer text keeps its row.
   expect(shape(reduceSessionRows([shellEnd("s", "x"), calls], new Set(), false, "low", shells))).toEqual([
-    "message s",
-    "group activity 3",
+    "group activity 4",
   ])
   expect(
     shape(

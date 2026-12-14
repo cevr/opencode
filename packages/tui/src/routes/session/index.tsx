@@ -10,6 +10,7 @@ import {
   onCleanup,
   Show,
   Switch,
+  useContext,
   type Accessor,
 } from "solid-js"
 import path from "node:path"
@@ -158,7 +159,7 @@ import {
   useRowGutter,
 } from "./message-parts"
 import { defaultVerbosity, groupOpen, type ActivityFold, type GroupKind, type SessionEntry } from "./grouping/session"
-import { SessionGroupView, type GapRow, type ToolRef } from "./group-view"
+import { InActivity, SessionGroupView, type GapRow, type ToolRef } from "./group-view"
 import { createSessionGallery, galleryMessages, inPart } from "./gallery"
 import { useEntryAnchor } from "./anchor-view"
 import { containsAnchor, createTimelineAnchors, groupID } from "./anchors"
@@ -2782,6 +2783,13 @@ function SessionSwitchMessageV2(props: { message: SessionMessageInfo }) {
 function SessionNoticeMessageV2(props: { message: SessionMessageInfo }) {
   const gutter = useRowGutter()
   const ctx = use()
+  // Among an opened activity row's rows, the notice is one it counts (the layout's `activityItem`).
+  const activity = useContext(InActivity)
+  const slot = () => ({
+    sessionID: ctx.sessionID,
+    messageID: props.message.id,
+    ...(activity ? { activity: true } : {}),
+  })
   const theme = useTheme()
   const renderer = useRenderer()
   const { navigate } = useRoute()
@@ -2823,7 +2831,7 @@ function SessionNoticeMessageV2(props: { message: SessionMessageInfo }) {
     <Show
       when={completion()}
       fallback={
-        <Slot path="session.message.notice" input={{ sessionID: ctx.sessionID, messageID: props.message.id }}>
+        <Slot path="session.message.notice" input={slot()}>
           <InlineToolRow
             icon={source() === "goal" ? "◎" : source() === "mail" ? "✉" : "◈"}
             color={theme.text.muted}
@@ -2835,7 +2843,7 @@ function SessionNoticeMessageV2(props: { message: SessionMessageInfo }) {
         </Slot>
       }
     >
-      <Slot path="session.message.completion" input={{ sessionID: ctx.sessionID, messageID: props.message.id }}>
+      <Slot path="session.message.completion" input={slot()}>
         <box
           marginLeft={gutter()}
           onMouseOver={() => childID() && setHover(true)}

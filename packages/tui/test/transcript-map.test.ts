@@ -39,10 +39,16 @@ test("a session's outline reads as one collapsed line per turn", () => {
     ["msg_05", "subagent", "Implementor finished · implementor fix-a r1", ""],
     // A run without text is its work alone.
     ["msg_07", "agent", "", "2 tools"],
-    ["msg_09", "monitor", "monitor w1 matched · CI green", ""],
-    ["msg_10", "message", "from Ergo root · done", ""],
-    ["msg_11", "queue", "Queue check: 2 stale of 5 open", ""],
+    // Notices with nothing drawn between are one line, as the transcript folds their run: a tally of who sent them.
+    ["msg_09", "notice", "1 monitor, 1 message, 1 queue", ""],
   ])
+  expect(list.at(-1)!.notices).toEqual([
+    "monitor w1 matched · CI green",
+    "from Ergo root · done",
+    "Queue check: 2 stale of 5 open",
+  ])
+  // The run reads as when its last notice came.
+  expect(list.at(-1)!.time).toBe(at(17, 6, 0))
   // An agent run reads as when it ended, as the transcript's time under it does.
   expect(list[1]!.time).toBe(at(16, 23, 54))
   expect(work({ thoughts: 1, tools: 1 })).toBe("1 thought, 1 tool")
@@ -75,8 +81,6 @@ test("the map spaces turns as the transcript does, tighter: a blank line above e
     "msg_05",
     "msg_07",
     "msg_09",
-    "msg_10",
-    "msg_11",
     "gap",
     "msg_13",
     "msg_14",
@@ -95,7 +99,7 @@ test("a worker's stop notice reads as who, how it ended and its task; other noti
     state: "failed",
     task: "bun test",
   })
-  expect(completion(list.find((turn) => turn.id === "msg_11")!)).toBeUndefined()
+  expect(completion(list.find((turn) => turn.id === "msg_09")!)).toBeUndefined()
   expect(completion(list.find((turn) => turn.id === "msg_01")!)).toBeUndefined()
 })
 
@@ -129,8 +133,9 @@ test("the turn holding a message is found by its place in the session, not by it
   expect(of("msg_04")).toBe("msg_02")
   // A hidden notice belongs to the turn before it.
   expect(of("msg_06")).toBe("msg_05")
-  expect(of("msg_10")).toBe("msg_10")
-  expect(of("msg_00")).toBe("msg_00")
+  // A notice of a run belongs to the run's line, the late one too: nothing drawn came between.
+  expect(of("msg_10")).toBe("msg_09")
+  expect(of("msg_00")).toBe("msg_09")
   expect(holding(list, late, "msg_unknown")).toBe(-1)
 })
 

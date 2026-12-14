@@ -47,10 +47,25 @@ export function groupOpen(stored: boolean | undefined, kind: GroupKind, verbosit
 
 export type SessionRow = SessionEntry | SessionGroup
 
-/** The words a notice that joins the activity row above it counts by: "1 shell finished", "2 shells finished". */
-export type ActivityNoun = { readonly one: string; readonly other: string }
+/**
+ * The words a notice that joins an activity row counts by: "1 shell finished", "2 shells finished". `count` is how
+ * many it adds (1 unless named); `tone` paints a failure or a cancel, which the row never drops.
+ */
+export type ActivityNoun = {
+  readonly one: string
+  readonly other: string
+  readonly count?: number
+  readonly tone?: "error" | "warning"
+}
 /** A plugin's rule (the layout's `transcript.activityItem`): the words a notice joins its activity row as, else none. */
-export type ActivityItem = (message: SessionMessageInfo) => ActivityNoun | undefined
+export type ActivityItem = (message: SessionMessageInfo) => ActivityNoun | readonly ActivityNoun[] | undefined
+
+/** A notice's words as a list: none, one, or the several kinds one notice counts. */
+export function activityNouns(item: ActivityItem | undefined, message: SessionMessageInfo): readonly ActivityNoun[] {
+  const nouns = item?.(message)
+  if (!nouns) return []
+  return "one" in nouns ? [nouns] : nouns
+}
 
 export type AppendPart =
   | { type: "text" }
