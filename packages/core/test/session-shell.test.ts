@@ -284,7 +284,8 @@ describe("Session.shell", () => {
         expect(completion.payload.metadata).toEqual({
           source: "shell",
           shellID: message.shellID,
-          state: "completed",
+          // A failed exit reads as failed.
+          state: exit === 0 ? "completed" : "error",
           exit,
           truncated: false,
         })
@@ -308,7 +309,7 @@ describe("Session.shell", () => {
     },
     {
       status: "timeout",
-      state: "completed",
+      state: "error",
       text: "\n\nCommand timed out. If it needs longer and isn't waiting for input, rerun with a larger timeout.\nExit code: ",
       output: "timeout started",
     },

@@ -447,7 +447,8 @@ const notify = Effect.fnUntraced(function* (
         jobID: input.id,
         shellID: input.shellID,
         command: input.command,
-        state: info.status,
+        // A command's own end decides it: an exit that is not 0 failed, a kill on request was cancelled.
+        state: info.status === "completed" && ended ? ShellResult.ending(ended.info) : info.status,
         text: body,
         output: final
           ? {

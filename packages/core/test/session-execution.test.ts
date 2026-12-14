@@ -1326,7 +1326,7 @@ describe("SessionRestart background recovery", () => {
       while ((yield* notices).length < 2) yield* Effect.sleep(5)
       expect((yield* notices)[1]).toMatchObject({
         text: expect.stringContaining(`${before.running.id} · exited 2`),
-        metadata: { source: "shell", shellID: before.running.id, state: "completed", exit: 2 },
+        metadata: { source: "shell", shellID: before.running.id, state: "error", exit: 2 },
       })
       expect(yield* restarted.pendingBackground).toEqual([])
     }),

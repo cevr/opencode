@@ -49,6 +49,7 @@ import { Session } from "@opencode/core/session"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionMessage } from "@opencode/core/session/message"
+import { SessionOutline } from "@opencode/core/session/outline"
 import { SessionStore } from "@opencode/core/session/store"
 import { Permission } from "@opencode/core/permission"
 import { PermissionSaved } from "@opencode/core/permission/saved"
@@ -1982,7 +1983,7 @@ describe("ShellTool", () => {
           expect(yield* shell.wait(id)).toMatchObject({ status: "exited", exit: 7 })
           expect((yield* Fiber.join(admitted)).valueOrUndefined?.data.item.payload).toMatchObject({
             text: expect.stringContaining("exited 7"),
-            metadata: { source: "shell", shellID: id, state: "completed", exit: 7 },
+            metadata: { source: "shell", shellID: id, state: "error", exit: 7 },
           })
         }),
       )
@@ -2574,7 +2575,8 @@ describe("ShellTool", () => {
               metadata: {
                 source: "shell",
                 shellID,
-                state: "completed",
+                // Running past its timeout is a failure, not a finish.
+                state: "error",
                 timeout: true,
                 truncated: false,
                 handle: { id: shellID, state: "killed", timedOut: true },
@@ -2585,6 +2587,34 @@ describe("ShellTool", () => {
       },
       (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]().then(() => undefined)),
     ),
+  )
+
+  it.live("tells a background command stopped from outside the call as cancelled", () =>
+    withTempDir((tmp) => {
+      reset()
+      return withSession(tmp.path, (registry) =>
+        Effect.gen(function* () {
+          const bus = yield* Bus.Service
+          const admitted = yield* bus.subscribe(SessionEvent.InboxEnqueued).pipe(
+            Stream.filter((event) => event.data.sessionID === sessionID && event.data.item.type === "synthetic"),
+            Stream.runHead,
+            Effect.forkScoped({ startImmediately: true }),
+          )
+          const result = yield* executeTool(
+            registry,
+            call({ command: progressOverflowCommand(0, "release"), background: true }),
+          )
+          const id = ID.make(String(result.metadata?.shellID))
+          const shell = yield* Shell.Service
+          // As the user's kill of a listed shell does (POST /api/shell/:id/kill), not the agent's own call.
+          yield* shell.stop(id, "killed")
+          expect((yield* shell.wait(id)).status).toBe("killed")
+          expect((yield* Fiber.join(admitted)).valueOrUndefined?.data.item.payload).toMatchObject({
+            metadata: { source: "shell", shellID: id, state: "cancelled" },
+          })
+        }),
+      )
+    }),
   )
 
   it.live("preserves a background command's non-zero exit", () =>
@@ -2610,7 +2640,7 @@ describe("ShellTool", () => {
             const text = payload && "text" in payload ? payload.text : undefined
             // The end notice comes in one <background-result> block around the final handle.
             expect(text).toStartWith(
-              `<background-result kind="shell" id="${shellID}" state="completed" command="${bodyExitCommand}">\n`,
+              `<background-result kind="shell" id="${shellID}" state="error" command="${bodyExitCommand}">\n`,
             )
             expect(text).toEndWith("\n</background-result>")
             expect(payload).toMatchObject({
@@ -2620,12 +2650,22 @@ describe("ShellTool", () => {
                 source: "shell",
                 jobID: shellID,
                 shellID,
-                state: "completed",
+                state: "error",
                 exit: 7,
                 truncated: false,
                 handle: { id: shellID, state: "exited", exitCode: 7 },
               },
             })
+            // A transcript (its map, a fold) heads the real notice as failed.
+            const metadata = payload && "metadata" in payload ? payload.metadata : undefined
+            expect(
+              SessionOutline.summary({
+                type: "synthetic",
+                text: bodyExitCommand,
+                source: "shell",
+                state: String(metadata?.state),
+              }),
+            ).toStartWith("Shell failed · ")
           }),
         )
       },

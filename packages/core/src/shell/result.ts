@@ -23,6 +23,17 @@ export const unavailable: Shell.Output = {
   truncated: false,
 }
 
+/**
+ * The state a command's end notice says (`<background-result state>`, which a transcript reads as finished, failed or
+ * cancelled): `completed` for an exit of 0; `error` for any other exit, a signal of its own, or running past its timeout;
+ * `cancelled` for one stopped on request (killed).
+ */
+export function ending(info: Pick<Shell.Info, "status" | "exit" | "signal">): "completed" | "error" | "cancelled" {
+  if (info.status === "killed") return "cancelled"
+  if (info.status === "exited" && info.exit === 0 && info.signal === undefined) return "completed"
+  return "error"
+}
+
 export function output(result: Result): Output {
   return {
     output: result.capture?.output ?? unavailable.output,
@@ -120,7 +131,7 @@ export function userNotification(result: Result) {
   const message = notification({
     shellID: result.info.id,
     command: result.info.command,
-    state: result.info.status === "killed" ? "cancelled" : "completed",
+    state: ending(result.info),
     text: [captured.output || noOutput(captured.exit), status].filter((item) => item !== undefined && item !== "").join("\n\n"),
     output: captured,
   })

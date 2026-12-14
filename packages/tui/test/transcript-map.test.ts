@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test"
 import type { SessionOutlineEntry } from "@opencode/client"
+import type { Shell } from "@opencode/schema/shell"
+import { ShellResult } from "@opencode/core/shell/result"
+import { SessionOutline } from "@opencode/core/session/outline"
 import { clock, completion, filter, holding, rowMessage, rows, turns, work } from "../src/routes/session/transcript-map"
 
 const at = (day: number, hour: number, minute = 0) => new Date(2026, 10, day, hour, minute).getTime()
@@ -147,4 +150,24 @@ test("a filter matches text, a time or a day", () => {
   expect(filter(list, "Nov 16").map((turn) => turn.id)).toEqual(["msg_01", "msg_02"])
   expect(filter(list, "monitor ci").map((turn) => turn.id)).toEqual(["msg_09"])
   expect(filter(list, "")).toBe(list)
+})
+
+test("a shell's real end notice reads failed for an exit that is not 0, finished for 0, cancelled when stopped", () => {
+  // The notice as core makes it, then its outline title, then the map's line: no hand-written state.
+  const mapped = (status: Shell.Status, exit?: number) => {
+    const info = { id: "sh_1", command: "bun test", status, ...(exit === undefined ? {} : { exit }) } as Shell.Info
+    const notice = ShellResult.userNotification({ info, capture: { output: "BAD_4", truncated: false } })
+    const summary = SessionOutline.summary({
+      type: "synthetic",
+      text: "bun test",
+      source: "shell",
+      state: String(notice.metadata.state),
+    })
+    const [turn] = turns([entry("msg_01", "synthetic", at(17, 3, 12), { summary, source: "shell" })])
+    return completion(turn!)?.state
+  }
+  expect(mapped("exited", 3)).toBe("failed")
+  expect(mapped("timeout")).toBe("failed")
+  expect(mapped("exited", 0)).toBe("finished")
+  expect(mapped("killed")).toBe("cancelled")
 })
