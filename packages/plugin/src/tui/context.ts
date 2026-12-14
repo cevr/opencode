@@ -175,6 +175,15 @@ export interface SessionMessageInput {
   readonly activity?: boolean
 }
 
+export interface CompactionInput extends SessionMessageInput {
+  /**
+   * Set when the compaction's summary folds (a finished summary, with the compaction_fold experiment on): whether it
+   * is open, and the toggle a click calls. The palette's "Toggle compaction summary" flips the same state, so a
+   * replacement that draws the summary only while `open` opens and closes with it.
+   */
+  readonly fold?: { readonly open: boolean; readonly toggle: () => void }
+}
+
 /** The words a notice counts by in an activity row (the layout's `transcript.activityItem`). */
 export interface ActivityNoun {
   readonly one: string
@@ -379,7 +388,7 @@ export interface SlotMap {
   /** Any other notice another program put in the session (`◈ …`, a goal's `◎`, mail's `✉`): one row. */
   readonly "session.message.notice": SessionMessageInput
   /** A compaction: its rule, label and usage, then its summary or its error. */
-  readonly "session.message.compaction": SessionMessageInput
+  readonly "session.message.compaction": CompactionInput
   readonly "session.part.text": SessionPartInput
   readonly "session.part.reasoning": SessionPartInput
   /** One tool call; `tool` is the canonical tool name (shell, patch, subagent, read, ...). */

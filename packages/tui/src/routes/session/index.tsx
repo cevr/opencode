@@ -264,7 +264,9 @@ export function Session(props: {
     )
   })
   const promptedPermissions = createMemo(() =>
-    local.permission.mode === "autoaccept" ? permissions().filter((request) => request.metadata?.required === true) : permissions(),
+    local.permission.mode === "autoaccept"
+      ? permissions().filter((request) => request.metadata?.required === true)
+      : permissions(),
   )
   // The shown request stays until it is answered, so a newer one can't take its place under the cursor.
   const promptedPermission = createMemo((previous?: PermissionRequest) => {
@@ -2659,6 +2661,19 @@ function BackgroundToolHint(props: { messages: SessionMessageInfo[] }) {
 
 function SessionMessageView(props: { message: SessionMessageInfo }) {
   const ctx = use()
+  const folds = useCompactionFoldExperiment()
+  // A finished summary that folds: whether it is open, and the toggle a click or the palette uses, so a plugin's
+  // compaction row (the slot's `fold`) opens and closes it as the host's own row does.
+  const compactionFold = () => {
+    const message = props.message
+    if (message.type !== "compaction" || !folds() || !canFold(message)) return {}
+    return {
+      fold: {
+        open: ctx.groupExpanded(message.id, "compaction"),
+        toggle: () => ctx.setGroupExpanded(message.id, !ctx.groupExpanded(message.id, "compaction")),
+      },
+    }
+  }
   return (
     <Switch>
       <Match when={props.message.type === "user"}>
@@ -2687,7 +2702,10 @@ function SessionMessageView(props: { message: SessionMessageInfo }) {
         <SessionMedia match={(item) => item.id === `${props.message.id}:generated`} />
       </Match>
       <Match when={props.message.type === "compaction"}>
-        <Slot path="session.message.compaction" input={{ sessionID: ctx.sessionID, messageID: props.message.id }}>
+        <Slot
+          path="session.message.compaction"
+          input={{ sessionID: ctx.sessionID, messageID: props.message.id, ...compactionFold() }}
+        >
           <CompactionMessage message={props.message as Extract<SessionMessageInfo, { type: "compaction" }>} />
         </Slot>
       </Match>
