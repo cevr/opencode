@@ -194,6 +194,10 @@ export function createSessionRows(
 
   createEffect(on([turnTokens, verbosity, activityItem], rebuild, { defer: true }))
 
+  // At low with a plugin's notice rule a program notice may join the stretch's line (`joinStretches`), the one that
+  // came while a step runs included: a full reduce places it, so it never draws a row of its own for a frame first.
+  const appendNotice = (messageID: string) =>
+    verbosity() === "low" && activityItem() ? rebuild() : appendMessage(messageID)
   const appendMessage = (messageID: string) =>
     setRows(
       produce((draft) => {
@@ -277,7 +281,7 @@ export function createSessionRows(
       (event.data.item.type === "user" ||
         (event.data.item.type === "synthetic" && event.data.item.payload.description?.trim()))
     )
-      appendMessage(event.data.inboxID)
+      (event.data.item.type === "synthetic" ? appendNotice : appendMessage)(event.data.inboxID)
   }
   const subscriptions = [
     data.on("session.inbox.enqueued", input),
@@ -287,7 +291,7 @@ export function createSessionRows(
     data.on("session.instructions.updated", message),
     data.on("session.synthetic", (event) => {
       if (event.data.sessionID === sessionID() && event.data.description?.trim())
-        appendMessage(event.id.replace(/^evt_/, "msg_"))
+        appendNotice(event.id.replace(/^evt_/, "msg_"))
     }),
     data.on("session.shell.started", message),
     data.on("session.agent.selected", message),
@@ -464,13 +468,13 @@ export function reduceSessionRows(
     return rows
   }, [])
   if (verbosity !== "low" || !activityItem) return projectEntries(entries)
-  return projectEntries(joinStretches(entries, messages, pending, activityItem))
+  return projectEntries(joinStretches(entries, messages, activityItem))
 }
 
 /**
  * Low verbosity with a plugin's notice rule (the layout's `transcript.activityItem`): each stretch of work between
  * two drawn rows that are not work is one activity row. A stretch holds the activity rows (calls, thoughts,
- * instruction loads), the notices the rule names, and the rows that draw no content of their own: the footer of a
+ * instruction loads), the notices the rule names (taken or still in the inbox), and the rows that draw no content of their own: the footer of a
  * step that ended well and a turn's usage. With a call or thought in it, its notices join the row wherever they
  * stand, its usage rows draw after the row, and of its footers only the last does, after them, unless work came after
  * it (a turn still runs: its own footer will say when it ended). Anything else
@@ -479,13 +483,14 @@ export function reduceSessionRows(
 function joinStretches(
   entries: ProjectionEntry[],
   messages: SessionMessageInfo[],
-  pending: Set<string>,
   activityItem: ActivityItem,
 ): ProjectionEntry[] {
   const byID = new Map(messages.map((message) => [message.id, message]))
   const work = (item: ProjectionEntry) => item.path?.[0] === "activity"
+  // A notice still in the inbox (it came while a step runs; the next step takes it) joins too: it counts in the line
+  // from the moment it comes, not from the moment the model reads it.
   const notice = (item: ProjectionEntry) => {
-    if (item.entry.type !== "message" || pending.has(item.entry.messageID)) return false
+    if (item.entry.type !== "message") return false
     const message = byID.get(item.entry.messageID)
     return message !== undefined && activityNouns(activityItem, message).length > 0
   }

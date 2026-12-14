@@ -219,3 +219,55 @@ test("medium, and low without a plugin's rule, draw as before", () => {
     "part",
   ])
 })
+
+// Round 3 of the fold built every notice as a message already admitted to the transcript. A notice that comes while a
+// step runs is not: it waits in the session's inbox (an input) until the next step takes it, and the reducer drew it
+// as its own row under the line until then, for as long as the thought or call took. The table: a notice at every
+// moment of a step's life, still waiting while the step is open and taken once it has ended, then each of them
+// both ways.
+const running = (id: string): Part => ({
+  type: "tool",
+  id,
+  name: "shell",
+  time: { created: 0 },
+  state: { status: "running", input: {}, metadata: {} },
+})
+const open = (id: string, content: Part[]): SessionMessageAssistant => ({
+  id,
+  type: "assistant",
+  agent: "build",
+  model: { providerID: "fixture", id: "fixture" },
+  time: { created: 0 },
+  content,
+})
+const MOMENTS: ReadonlyArray<readonly [string, SessionMessageInfo[], boolean]> = [
+  ["before thought start", [open("b", [])], true],
+  ["after thought start (before thought end)", [open("b", [thought("Next.", true)])], true],
+  ["after thought end (before call start)", [open("b", [thought("Next.")])], true],
+  ["after call start (before call end)", [open("b", [thought("Next."), running("c2")])], true],
+  ["after call end (before step end)", [open("b", [thought("Next."), call("c2")])], true],
+  ["after step end (before the next step)", [step("b", [thought("Next."), call("c2")])], false],
+  ["after turn end", [step("b", [thought("Next."), call("c2")], "stop"), idle("i")], false],
+]
+const before = [user("u", "Go"), step("a", [thought("Look."), call("c1")])]
+
+for (const [moment, now, stepOpen] of MOMENTS)
+  for (const waiting of stepOpen ? [true, false] : [false, true])
+    test(`a notice ${moment}, ${waiting ? "still in the inbox" : "taken"}, joins the line at once`, () => {
+      const shell = notice("s", "shell", "Shell finished · sh pair.sh")
+      const messages = [...before, ...now, shell]
+      const rows = reduceSessionRows(messages, new Set(waiting ? ["s"] : []), false, "low", rule)
+      // No row of its own: the notice is in the stretch's one line, counted there.
+      expect(
+        shape(rows)
+          .filter((row) => row !== "assistant-footer")
+          .map((row) => row.replace(/ \d+$/, "")),
+      ).toEqual(["message u", "group activity"])
+      expect(rows.some((row) => row.type === "message" && row.messageID === "s")).toBe(false)
+      const message = (id: string) => messages.find((item) => item.id === id)
+      const group = rows.find((row) => row.type === "group" && row.kind === "activity")
+      expect(group && hasMessage([group], "s")).toBe(true)
+      expect(
+        group?.type === "group" && summarizeActivity(group, message, [], false, rule, WIDTHS[120]).label,
+      ).toEndWith("1 shell finished")
+    })
