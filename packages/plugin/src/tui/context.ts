@@ -309,6 +309,12 @@ export interface TranscriptMapTurnInput {
   /** A run's thoughts and tool calls, summed over its steps. */
   readonly thoughts: number
   readonly tools: number
+  /**
+   * The notices the line counts, as the transcript's line counts them: a run's (they stand in its stretch) or a notice
+   * run's, by who sent them and how a stop notice ended, largest first and what ended badly last (`2 notices`,
+   * `1 shell failed` in the error tone). Absent for a lone notice and a run that counts none.
+   */
+  readonly notices?: ReadonlyArray<{ readonly text: string; readonly tone?: "error" | "warning" }>
   /** When the turn reads as happening, in ms: a prompt or notice when sent, a run when its last step ended. */
   readonly time: number
   /** Under the keyboard's highlight: the host paints the row's background. */

@@ -606,6 +606,7 @@ export function TranscriptMapView(props: {
                             source: turn().source,
                             thoughts: turn().thoughts,
                             tools: turn().tools,
+                            ...(turn().tally ? { notices: TranscriptMap.noticeTones(turn().tally!) } : {}),
                             time: turn().time,
                             get selected() {
                               return lit()

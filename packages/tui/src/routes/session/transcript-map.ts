@@ -2,6 +2,7 @@ export * as TranscriptMap from "./transcript-map"
 
 import type { SessionOutlineEntry } from "@opencode/client"
 import type { SessionEntry, SessionNode, SessionRow } from "./grouping/session"
+import { stretches, type StretchRole } from "./grouping/stretch"
 
 /**
  * The transcript map: a session read as one collapsed line per turn (a prompt, an agent's run of steps, a run of notices) from
@@ -26,14 +27,22 @@ export type Turn = {
   readonly thoughts: number
   /** A notice's sender as the server names it (`subagent`, `shell`, `mail`, `wake`, …). */
   readonly source?: string
-  /** A run of notices with nothing drawn between, folded to one line as the transcript folds it: each one's title. */
+  /**
+   * A run of notices with nothing drawn between, folded to one line as the transcript folds it, or the notices an
+   * agent's line counts (they stand in its stretch): each one's title.
+   */
   readonly notices?: readonly string[]
+  /** The notices a line counts, by who sent them and how a stop notice ended (`2 shells finished`, `1 notice`). */
+  readonly tally?: readonly NoticeCount[]
 }
 
 /**
  * One line of the map: a day's dim label where the day changes, the blank line the transcript keeps above each
  * prompt, or a turn.
  */
+/** One count of a line's notices: its words, and how the stop notices it counts ended. */
+export type NoticeCount = { readonly text: string; readonly state?: NoticeState }
+
 export type MapRow =
   | { readonly type: "day"; readonly label: string }
   | { readonly type: "gap" }
@@ -49,10 +58,17 @@ const NOTICE_SOURCES: Record<string, string> = {
 /** Wake notices name their kind first (`monitor w1 matched · …`, `job j2 done`); others say `wake`. */
 const WAKE_KINDS = new Set(["monitor", "wake", "job", "notice", "latch", "alarm"])
 
-/** The work an agent run collapses to: `2 thoughts, 3 tools`, empty when it did none. */
-export function work(turn: Pick<Turn, "thoughts" | "tools">) {
+/**
+ * The work an agent run collapses to, then the notices its line counts: `2 thoughts, 3 tools, 1 shell failed`, empty
+ * when it did none. A notice run's tally is its gist, not work.
+ */
+export function work(turn: Pick<Turn, "thoughts" | "tools" | "tally"> & { readonly kind?: TurnKind }) {
   const count = (value: number, noun: string) => (value > 0 ? [`${value} ${noun}${value === 1 ? "" : "s"}`] : [])
-  return [...count(turn.thoughts, "thought"), ...count(turn.tools, "tool")].join(", ")
+  return [
+    ...count(turn.thoughts, "thought"),
+    ...count(turn.tools, "tool"),
+    ...(turn.tally && turn.kind !== "notice" ? [tallyText(turn.tally)] : []),
+  ].join(", ")
 }
 
 function noticeWho(entry: SessionOutlineEntry) {
@@ -67,52 +83,112 @@ function noticeWho(entry: SessionOutlineEntry) {
   return "notice"
 }
 
-/** Builds the turns of a session's outline, oldest first. */
+/**
+ * One outline entry as the transcript's stretch rule reads it (grouping/stretch.ts): a step's calls and thoughts are
+ * work and its text, drawn after them, ends the stretch, so a step that did both is read as two items.
+ */
+type Item = { readonly entry: SessionOutlineEntry; readonly as: "work" | "text" | "other" }
+
+function items(entries: readonly SessionOutlineEntry[]): Item[] {
+  return entries.flatMap((entry): Item[] => {
+    if (entry.type !== "assistant") return [{ entry, as: "other" }]
+    const worked = (entry.tools ?? 0) + (entry.thoughts ?? 0) > 0
+    return [
+      ...(worked ? [{ entry, as: "work" as const }] : []),
+      ...(entry.summary || !worked ? [{ entry, as: "text" as const }] : []),
+    ]
+  })
+}
+
+function role(item: Item): StretchRole {
+  if (item.as === "work") return "work"
+  const { entry } = item
+  // A step that wrote nothing (an empty reply a notice woke) draws nothing; one that wrote text draws it.
+  if (item.as === "text") return entry.summary ? "end" : "quiet"
+  if (entry.type === "idle") return "quiet"
+  const turn = inputTurn(entry)
+  // A notice without a title, a model switch and the rest the transcript draws no row for.
+  if (!turn) return "quiet"
+  return turn.kind === "notice" ? "notice" : "end"
+}
+
+/**
+ * Builds the turns of a session's outline, oldest first, on the transcript's stretch rule (grouping/stretch.ts): a
+ * stretch with work is one agent line, its notices counted in it wherever they stand, past the end of a turn and the
+ * empty replies a notice woke; a stretch of notices alone is one notice line. An agent's run of steps stays one turn
+ * across the text between its steps, until an idle marker or an input ends it.
+ */
 export function turns(entries: readonly SessionOutlineEntry[]): Turn[] {
   const result: Turn[] = []
-  // The run of notices the last turn began, until anything but a notice or an idle marker ends it.
-  let notices: { index: number; turns: Turn[] } | undefined
-  // The agent run still collecting steps, until an input or an idle marker ends it.
-  let run: { index: number; summary?: string; tools: number; thoughts: number; end: number } | undefined
+  // The agent run still collecting steps: an idle marker or an input ends it.
+  let run:
+    | { index: number; summary?: string; tools: number; thoughts: number; end: number; notices: Turn[] }
+    | undefined
+  let open = false
   const close = () => {
     if (!run) return
+    const notices = run.notices
     result[run.index] = {
       ...result[run.index]!,
       time: run.end,
       gist: run.summary ?? "",
       tools: run.tools,
       thoughts: run.thoughts,
+      ...(notices.length > 0 ? { notices: notices.map((turn) => turn.gist), tally: tally(notices) } : {}),
     }
-    run = undefined
   }
-  for (const entry of entries) {
-    if (entry.type === "assistant") {
-      notices = undefined
-      if (!run) {
-        run = { index: result.length, tools: 0, thoughts: 0, end: entry.time }
-        result.push({ id: entry.id, kind: "agent", time: entry.time, who: "agent", gist: "", tools: 0, thoughts: 0 })
-      }
-      run.tools += entry.tools ?? 0
-      run.thoughts += entry.thoughts ?? 0
-      run.end = entry.completed ?? entry.time
-      // The run is named by its final text: the last step that wrote any.
-      if (entry.summary) run.summary = entry.summary
-      continue
-    }
-    if (entry.type === "idle") {
-      close()
-      continue
-    }
-    const turn = inputTurn(entry)
-    if (!turn) continue
+  const agent = (id: string, time: number) => {
+    if (run && open) return run
     close()
-    if (turn.kind === "notice" && notices) {
-      notices.turns.push(turn)
-      result[notices.index] = noticeRun(notices.turns)
+    run = { index: result.length, tools: 0, thoughts: 0, end: time, notices: [] }
+    open = true
+    result.push({ id, kind: "agent", time, who: "agent", gist: "", tools: 0, thoughts: 0 })
+    return run
+  }
+  for (const segment of stretches(items(entries), role)) {
+    if (segment.type === "end") {
+      const { entry } = segment.item
+      if (segment.item.as === "text") {
+        const current = agent(entry.id, entry.time)
+        current.summary = entry.summary
+        current.end = entry.completed ?? entry.time
+        continue
+      }
+      close()
+      run = undefined
+      open = false
+      const turn = inputTurn(entry)
+      if (turn) result.push(turn)
       continue
     }
-    notices = turn.kind === "notice" ? { index: result.length, turns: [turn] } : undefined
-    result.push(turn)
+    const notices = segment.items.flatMap((item) => {
+      if (item.as !== "other" || item.entry.type === "idle") return []
+      const turn = inputTurn(item.entry)
+      return turn?.kind === "notice" ? [turn] : []
+    })
+    if (!segment.work) {
+      // Notices alone: one line, as the transcript's notice run; the run they follow is over.
+      close()
+      run = undefined
+      open = false
+      if (notices.length > 0) result.push(notices.length === 1 ? notices[0]! : noticeRun(notices))
+      continue
+    }
+    // The line starts at the stretch's first row that counts in it; a turn that ended before its first work (an idle
+    // marker) is over, so the work starts a line of its own, the notices before it on it.
+    const shown = segment.items.find((item) => item.as === "work" || role(item) === "notice")!.entry
+    let current: typeof run
+    for (const item of segment.items) {
+      if (item.entry.type === "idle") open = false
+      if (item.as !== "work") continue
+      current ??= agent(shown.id, shown.time)
+      open = true
+      current.tools += item.entry.tools ?? 0
+      current.thoughts += item.entry.thoughts ?? 0
+      current.end = item.entry.completed ?? item.entry.time
+    }
+    current!.notices.push(...notices)
+    current!.end = Math.max(current!.end, ...notices.map((turn) => turn.time))
   }
   close()
   return result
@@ -132,15 +208,49 @@ export function holding(list: readonly Turn[], entries: readonly SessionOutlineE
 
 /**
  * Notices next to each other as one line, the transcript's notice run: the first one's place, the last one's time,
- * and a tally of who sent them (`11 notices, 2 monitors`), largest first.
+ * and a tally of who sent them (`11 notices, 2 monitors`), largest first, a failure last.
  */
+const RANK: Record<string, number> = { cancelled: 1, failed: 2 }
+
+/**
+ * Who sent `list`, counted, largest first, a stop notice by how it ended (`11 notices, 2 monitors, 1 shell failed`):
+ * what ended badly last, so a failure keeps its count where the line reads it.
+ */
+function tally(list: readonly Turn[]): NoticeCount[] {
+  const counts = new Map<string, { noun: string; state?: NoticeState; count: number }>()
+  for (const turn of list) {
+    const stop = completion(turn)
+    const noun = stop ? stop.actor.toLowerCase() : turn.who
+    const key = `${noun}|${stop?.state ?? ""}`
+    const found = counts.get(key) ?? { noun, ...(stop ? { state: stop.state } : {}), count: 0 }
+    counts.set(key, { ...found, count: found.count + 1 })
+  }
+  return [...counts.values()]
+    .sort((a, b) => (RANK[a.state ?? ""] ?? 0) - (RANK[b.state ?? ""] ?? 0) || b.count - a.count)
+    .map(({ noun, state, count }) => ({
+      text: `${count} ${noun}${count === 1 ? "" : "s"}${state ? ` ${state}` : ""}`,
+      ...(state ? { state } : {}),
+    }))
+}
+
+/** A tally's counts with the tone each reads in: a failure's the error tone, a cancel's the warning tone. */
+export const noticeTones = (counts: readonly NoticeCount[]) =>
+  counts.map((count) => ({
+    text: count.text,
+    ...(count.state === "failed"
+      ? { tone: "error" as const }
+      : count.state === "cancelled"
+        ? { tone: "warning" as const }
+        : {}),
+  }))
+
+/** A tally as the line words it. */
+export const tallyText = (counts: readonly NoticeCount[]) => counts.map((count) => count.text).join(", ")
+
 function noticeRun(list: readonly Turn[]): Turn {
-  const counts = new Map<string, number>()
-  list.forEach((turn) => counts.set(turn.who, (counts.get(turn.who) ?? 0) + 1))
-  const gist = [...counts]
-    .sort((a, b) => b[1] - a[1])
-    .map(([who, count]) => `${count} ${who}${count === 1 ? "" : "s"}`)
-    .join(", ")
+  const counts = new Set(list.map((turn) => turn.who))
+  const tallied = tally(list)
+  const gist = tallyText(tallied)
   const sources = new Set(list.map((turn) => turn.source))
   return {
     ...list[0]!,
@@ -149,6 +259,7 @@ function noticeRun(list: readonly Turn[]): Turn {
     gist,
     source: sources.size === 1 ? list[0]!.source : undefined,
     notices: list.map((turn) => turn.gist),
+    tally: tallied,
   }
 }
 

@@ -25,6 +25,7 @@ import {
   defaultVerbosity,
 } from "./grouping/session"
 import { groupID } from "./anchors"
+import { stretches, type StretchRole } from "./grouping/stretch"
 export type { CacheUsage, PartRef, SessionRow } from "./grouping/session"
 
 /**
@@ -500,32 +501,22 @@ function joinStretches(
     return message?.type === "assistant" && !message.error && !message.retry
   }
   const quiet = (item: ProjectionEntry) => footer(item) || item.entry.type === "turn-usage"
-  const out: ProjectionEntry[] = []
-  let stretch: ProjectionEntry[] = []
-  const flush = () => {
-    if (!stretch.some(work)) out.push(...stretch)
-    else {
-      // The last footer says when the stretch's last turn ended; work after it means a turn still runs: none then.
-      const end = stretch.findLastIndex(footer)
-      const last = stretch.slice(end + 1).some(work) ? undefined : stretch[end]
-      out.push(
-        ...stretch.flatMap((item): ProjectionEntry[] =>
-          work(item) ? [item] : notice(item) ? [{ ...item, path: ["activity"] }] : [],
-        ),
-        ...stretch.filter((item) => item.entry.type === "turn-usage" || item === last),
-      )
-    }
-    stretch = []
-  }
-  for (const item of entries) {
-    if (work(item) || notice(item) || quiet(item)) stretch.push(item)
-    else {
-      flush()
-      out.push(item)
-    }
-  }
-  flush()
-  return out
+  const role = (item: ProjectionEntry): StretchRole =>
+    work(item) ? "work" : notice(item) ? "notice" : quiet(item) ? "quiet" : "end"
+  return stretches(entries, role).flatMap((segment): ProjectionEntry[] => {
+    if (segment.type === "end") return [segment.item]
+    const stretch = segment.items
+    if (!segment.work) return [...stretch]
+    // The last footer says when the stretch's last turn ended; work after it means a turn still runs: none then.
+    const end = stretch.findLastIndex(footer)
+    const last = stretch.slice(end + 1).some(work) ? undefined : stretch[end]
+    return [
+      ...stretch.flatMap((item): ProjectionEntry[] =>
+        work(item) ? [item] : notice(item) ? [{ ...item, path: ["activity"] }] : [],
+      ),
+      ...stretch.filter((item) => item.entry.type === "turn-usage" || item === last),
+    ]
+  })
 }
 
 export function cacheReuseDrop(previous: CacheUsage | undefined, current: CacheUsage) {

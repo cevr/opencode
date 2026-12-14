@@ -3,7 +3,17 @@ import type { SessionOutlineEntry } from "@opencode/client"
 import type { Shell } from "@opencode/schema/shell"
 import { ShellResult } from "@opencode/core/shell/result"
 import { SessionOutline } from "@opencode/core/session/outline"
-import { clock, completion, filter, holding, rowMessage, rows, turns, work } from "../src/routes/session/transcript-map"
+import {
+  clock,
+  completion,
+  type Turn,
+  filter,
+  holding,
+  rowMessage,
+  rows,
+  turns,
+  work,
+} from "../src/routes/session/transcript-map"
 
 const at = (day: number, hour: number, minute = 0) => new Date(2026, 10, day, hour, minute).getTime()
 const entry = (id: string, type: SessionOutlineEntry["type"], time: number, rest: Partial<SessionOutlineEntry> = {}) =>
@@ -39,18 +49,18 @@ test("a session's outline reads as one collapsed line per turn", () => {
     ["msg_01", "you", "Ship the release tonight", ""],
     // An agent run is one turn from its first step, named by its final text, its work counted across its steps.
     ["msg_02", "agent", "Shipped it.", "2 thoughts, 4 tools"],
-    ["msg_05", "subagent", "Implementor finished · implementor fix-a r1", ""],
-    // A run without text is its work alone.
-    ["msg_07", "agent", "", "2 tools"],
-    // Notices with nothing drawn between are one line, as the transcript folds their run: a tally of who sent them.
-    ["msg_09", "notice", "1 monitor, 1 message, 1 queue", ""],
+    // The transcript's stretch rule (grouping/stretch.ts): a worker's notice before the calls it woke, the calls, and
+    // the notices past that turn's end are one line, as the transcript's activity line counts them; a run without text
+    // is its work alone, and its notices are counted by who sent them.
+    ["msg_05", "agent", "", "2 tools, 1 implementor finished, 1 monitor, 1 message, 1 queue"],
   ])
   expect(list.at(-1)!.notices).toEqual([
+    "Implementor finished · implementor fix-a r1",
     "monitor w1 matched · CI green",
     "from Ergo root · done",
     "Queue check: 2 stale of 5 open",
   ])
-  // The run reads as when its last notice came.
+  // The line reads as when its last notice came.
   expect(list.at(-1)!.time).toBe(at(17, 6, 0))
   // An agent run reads as when it ended, as the transcript's time under it does.
   expect(list[1]!.time).toBe(at(16, 23, 54))
@@ -75,23 +85,16 @@ test("the map spaces turns as the transcript does, tighter: a blank line above e
     entry("msg_14", "assistant", at(17, 6, 3), { summary: "Done." }),
   ]
   const shape = rows(turns(extra)).map((row) => (row.type === "turn" ? row.turn.id : row.type))
-  expect(shape).toEqual([
-    "day",
-    "msg_01",
-    "msg_02",
-    "gap",
-    "day",
-    "msg_05",
-    "msg_07",
-    "msg_09",
-    "gap",
-    "msg_13",
-    "msg_14",
-  ])
+  expect(shape).toEqual(["day", "msg_01", "msg_02", "gap", "day", "msg_05", "gap", "msg_13", "msg_14"])
 })
 
 test("a worker's stop notice reads as who, how it ended and its task; other notices are not one", () => {
-  const list = turns(outline)
+  // A notice in a stretch with no work keeps its own line.
+  const list = turns([
+    outline[0]!,
+    entry("msg_02", "assistant", at(16, 23, 51), { summary: "Done." }),
+    ...outline.slice(3, 5),
+  ])
   expect(completion(list.find((turn) => turn.id === "msg_05")!)).toEqual({
     actor: "Implementor",
     state: "finished",
@@ -102,7 +105,7 @@ test("a worker's stop notice reads as who, how it ended and its task; other noti
     state: "failed",
     task: "bun test",
   })
-  expect(completion(list.find((turn) => turn.id === "msg_09")!)).toBeUndefined()
+  expect(completion(turns(outline).find((turn) => turn.id === "msg_05")!)).toBeUndefined()
   expect(completion(list.find((turn) => turn.id === "msg_01")!)).toBeUndefined()
 })
 
@@ -136,19 +139,20 @@ test("the turn holding a message is found by its place in the session, not by it
   expect(of("msg_04")).toBe("msg_02")
   // A hidden notice belongs to the turn before it.
   expect(of("msg_06")).toBe("msg_05")
-  // A notice of a run belongs to the run's line, the late one too: nothing drawn came between.
-  expect(of("msg_10")).toBe("msg_09")
-  expect(of("msg_00")).toBe("msg_09")
+  // A notice of a stretch belongs to its line, the late one too: nothing drawn came between.
+  expect(of("msg_10")).toBe("msg_05")
+  expect(of("msg_00")).toBe("msg_05")
   expect(holding(list, late, "msg_unknown")).toBe(-1)
 })
 
 test("a filter matches text, a time or a day", () => {
   const list = turns(outline)
   expect(filter(list, "release").map((turn) => turn.id)).toEqual(["msg_01"])
-  expect(filter(list, "03:").map((turn) => turn.id)).toEqual(["msg_05", "msg_07"])
-  expect(filter(list, "3:12 am").map((turn) => turn.id)).toEqual(["msg_05"])
+  expect(filter(list, "06:").map((turn) => turn.id)).toEqual(["msg_05"])
+  expect(filter(list, "6:00 am").map((turn) => turn.id)).toEqual(["msg_05"])
   expect(filter(list, "Nov 16").map((turn) => turn.id)).toEqual(["msg_01", "msg_02"])
-  expect(filter(list, "monitor ci").map((turn) => turn.id)).toEqual(["msg_09"])
+  // A notice the line counts is found by its title.
+  expect(filter(list, "monitor ci").map((turn) => turn.id)).toEqual(["msg_05"])
   expect(filter(list, "")).toBe(list)
 })
 
@@ -170,4 +174,42 @@ test("a shell's real end notice reads failed for an exit that is not 0, finished
   expect(mapped("timeout")).toBe("failed")
   expect(mapped("exited", 0)).toBe("finished")
   expect(mapped("killed")).toBe("cancelled")
+})
+
+test("notices that each woke an empty reply are one line, as the transcript's line folds them", () => {
+  // The verifier's run: a turn that armed work and ended, then notices, each waking a reply that wrote nothing.
+  const armed: SessionOutlineEntry[] = [
+    entry("msg_01", "user", at(17, 9, 0), { summary: "Arm it" }),
+    entry("msg_02", "assistant", at(17, 9, 1), { summary: "Armed.", tools: 1, thoughts: 1 }),
+    entry("msg_03", "idle", at(17, 9, 2)),
+    entry("msg_04", "synthetic", at(17, 9, 3), { summary: "1 handle settled", source: "handles" }),
+    entry("msg_05", "assistant", at(17, 9, 4)),
+    entry("msg_06", "idle", at(17, 9, 5)),
+    entry("msg_07", "synthetic", at(17, 9, 6), { summary: "Shell finished · sh a.sh", source: "shell" }),
+    entry("msg_08", "assistant", at(17, 9, 7)),
+    entry("msg_09", "idle", at(17, 9, 8)),
+    entry("msg_10", "synthetic", at(17, 9, 9), { summary: "Shell failed · sh b.sh", source: "shell" }),
+    entry("msg_11", "assistant", at(17, 9, 10)),
+    entry("msg_12", "idle", at(17, 9, 11)),
+  ]
+  const line = (list: Turn[]) => list.map((turn) => [turn.id, turn.kind, turn.gist, work(turn)])
+  // Was: "1 handle settled", "Shell finished · sh a.sh", "Shell failed · sh b.sh", an empty agent line after each.
+  expect(line(turns(armed))).toEqual([
+    ["msg_01", "user", "Arm it", ""],
+    ["msg_02", "agent", "Armed.", "1 thought, 1 tool"],
+    // A failure keeps its words, last.
+    ["msg_04", "notice", "1 notice, 1 shell finished, 1 shell failed", ""],
+  ])
+  expect(turns(armed).at(-1)!.notices).toEqual([
+    "1 handle settled",
+    "Shell finished · sh a.sh",
+    "Shell failed · sh b.sh",
+  ])
+  // A woken reply that worked puts the notices on its line: the transcript counts them in its activity line.
+  const woke = [...armed.slice(0, 7), entry("msg_08", "assistant", at(17, 9, 7), { tools: 2 }), ...armed.slice(8)]
+  expect(line(turns(woke))).toEqual([
+    ["msg_01", "user", "Arm it", ""],
+    ["msg_02", "agent", "Armed.", "1 thought, 1 tool"],
+    ["msg_04", "agent", "", "2 tools, 1 notice, 1 shell finished, 1 shell failed"],
+  ])
 })
