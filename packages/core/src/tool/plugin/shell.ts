@@ -407,11 +407,13 @@ const notify = Effect.fnUntraced(function* (
   if (!info || info.status === "running") return
   // Worker teardown (`cancelSession`) cancels jobs without emitting cancel notices.
   if (input.worker && info.status === "cancelled" && !(yield* jobs.isCancelled(input.id))) return
+  // Teardown, the agent's own call, or `wait` already returning this result inline skips the notice.
   if (
     input.answered?.() ||
     CodeModeAgents.isStopping(input.sessionID) ||
     (input.worker && !CodeModeAgents.isOpenWorker(input.sessionID)) ||
-    (input.isClosed !== undefined && (yield* input.isClosed()))
+    (input.isClosed !== undefined && (yield* input.isClosed())) ||
+    !(yield* jobs.deliver(input.id))
   ) {
     if (info.notificationID) yield* jobs.completeBackground(info.notificationID)
     return

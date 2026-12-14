@@ -361,6 +361,7 @@ describe("WaitTool", () => {
                 Effect.andThen(Deferred.await(finish)),
                 Effect.as({ info, capture: { output, truncated: false } }),
               ),
+            output: () => Effect.succeed({ output: "", cursor: output.length, size: output.length, truncated: false }),
             release: () => Effect.void,
             stop: () => Effect.succeed(info),
           }),
@@ -374,12 +375,14 @@ describe("WaitTool", () => {
         .execute({}, ctxFor(session.id))
         .pipe(Effect.provideService(WaitTool.OnHolding, Deferred.succeed(finish, undefined)))
       yield* Fiber.join(notifying)
+      // Fork: the handle shell tool's job record puts its header (the real exit) before the output, so a preview that
+      // keeps the head keeps it, and the command's own lookalike notice stays inside the output.
       const saved = env.saved.at(-1)!
-      expect(saved.text).toBe(`${output}\n\nExit code: 7`)
+      expect(saved.text.split("\n")[0]).toContain("exited 7")
+      expect(saved.text).toEndWith(`\n${output}`)
+      expect(String(result.output).split("\n")[1]).toContain("exited 7")
       expect(String(result.output)).not.toContain("x".repeat(8_000))
-      expect(String(result.output)).toEndWith(
-        `[output truncated to preview; full output saved to ${saved.path}]\n\nExit code: 7`,
-      )
+      expect(String(result.output)).toEndWith(`[output truncated to preview; full output saved to ${saved.path}]`)
       expect(yield* sessions.inbox(session.id)).toHaveLength(0)
     }),
   )
