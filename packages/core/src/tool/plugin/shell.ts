@@ -350,12 +350,13 @@ const startJob = Effect.fnUntraced(function* (
 ) {
   const info = input.info
   const settled = yield* Deferred.make<Settled>()
+  const metadata = { sessionID: input.sessionID, shellID: info.id }
   const job = yield* jobs.start({
     // CodeMode children share a tool-call ID, but each shell must own its job.
     id: info.id,
     type: name,
     title: info.command,
-    metadata: { sessionID: input.sessionID, shellID: info.id },
+    metadata,
     recovery: {
       kind: "shell",
       sessionID: input.sessionID,

@@ -345,7 +345,7 @@ pub(super) fn poll_maintenance(s: &mut App, tx: &mut rune::Tx, now: f64, input_w
                 };
                 std::mem::take(&mut sl.maint_slice.borrow_mut().state)
             };
-            let (next, wake) = execute_slice(s, current, now);
+            let (next, wake) = execute_slice(s, tx, current, now);
             let done = !next.is_active();
             if let Some(sl) = s.kernel.slots.try_untracked(&SWEEP) {
                 let mut runner = sl.maint_slice.borrow_mut();
@@ -423,7 +423,12 @@ fn refresh_complete_holds(
     }
 }
 
-fn execute_slice(s: &mut App, current: MaintenanceSlice, now: f64) -> (MaintenanceSlice, Option<f64>) {
+fn execute_slice(
+    s: &mut App,
+    tx: &mut rune::Tx,
+    current: MaintenanceSlice,
+    now: f64,
+) -> (MaintenanceSlice, Option<f64>) {
     match current {
         MaintenanceSlice::Idle => (MaintenanceSlice::Idle, None),
         MaintenanceSlice::SweepingServers { keys, mut idx, mut acc, .. } => {
@@ -510,7 +515,7 @@ fn execute_slice(s: &mut App, current: MaintenanceSlice, now: f64) -> (Maintenan
             (MaintenanceSlice::QuietTailCleanups { pace: next_pace(now) }, Some(due))
         }
         MaintenanceSlice::QuietTailCleanups { .. } => {
-            run_maintenance_quiet_tail(s);
+            run_maintenance_quiet_tail(s, tx);
             let due = now + SLICE_GAP_SECS;
             (MaintenanceSlice::PluginGcAndHeap { pace: next_pace(now) }, Some(due))
         }
@@ -547,14 +552,19 @@ pub(super) fn prune_window_tables(
         if full_rest || !review_gone.is_empty() || review_plan.check {
             trim::prune_review(s, &review_gone, &acc.kept_ids, &acc.keep_dirs, mode, review_plan);
         }
-        if full_rest || !files_gone.is_empty() {
-            s.kernel.slots.get_mut(&files::FILES).retain_reply_links(|id| acc.kept_ids.contains(id));
+        if full_keep || !files_gone.is_empty() {
+            if let Some(files) = s.kernel.slots.try_untracked(&files::FILES) {
+                files.retain_reply_links(|id| acc.kept_ids.contains(id));
+            }
             for id in &files_gone { forget_files_session_all(s, id); }
         }
         if full_keep || acc.removed_any { soak::prune_side_tables(s, &acc.kept_ids); }
     }
     trim::prune_files(s, mode);
     trim::trim_turn_diffs(s, mode);
+    if let Some(age_regions) = s.kernel.slots.try_untracked(&crate::shell::view::inbox::AGE_REGIONS) {
+        age_regions.trim();
+    }
     opencode_code_view::sweep_syntax_pool(full_rest);
 }
 
@@ -664,9 +674,13 @@ pub(super) fn sweep_current_server(
     soak::prune_server_inboxes(s, &active_server, other_unreported, &other_shown, |id| {
         kept_inboxes.iter().any(|k| k == id)
     });
-    if mode.is_rest_or_maintenance() && !other_unreported {
-        let parked_zero_tab = !is_initial && !any_tab_here && !route_here && !opening_here && other_shown.is_empty();
-        let _ = s.prune_sessions_on_reclaim(parked_zero_tab);
+    if !other_unreported {
+        if mode.is_rest_or_maintenance() {
+            let parked_zero_tab = !is_initial && !any_tab_here && !route_here && !opening_here && other_shown.is_empty();
+            let _ = s.prune_sessions_on_reclaim(parked_zero_tab);
+        } else {
+            let _ = s.trim_sessions_on_active_sweep();
+        }
     }
     if acc.rest_search { s.rest_session_search(); }
     sweep_media_store(s, mode, is_initial, any_tab_here || route_here || draft_route_here, &other_shown);

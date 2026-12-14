@@ -58,11 +58,10 @@ describe("SubagentReport settlement", () => {
       const child = sessionID("ses_direct_child")
       yield* seedSessions(database, [parent])
       yield* seedSessions(database, [child], { parent_id: parent, agent: "explore", title: "Direct audit" })
-      yield* seedAssistant(database, child, 100, "Investigation complete")
 
       const scope = yield* Scope.make()
       yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
-      const context = yield* buildExecution(scope, () => Effect.void)
+      const context = yield* buildExecution(scope, replies(database, child, "Investigation complete"))
       const execution = Context.get(context, SessionExecution.Service)
 
       yield* execution.wake(child)
@@ -95,11 +94,10 @@ describe("SubagentReport settlement", () => {
       const child = Automation.runSessionID(Automation.ID.make("aut_quiet"), 1)
       yield* seedSessions(database, [parent])
       yield* seedSessions(database, [child], { parent_id: parent, agent: "explore", title: "Morning triage" })
-      yield* seedAssistant(database, child, 100, "Triage done")
 
       const scope = yield* Scope.make()
       yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
-      const context = yield* buildExecution(scope, () => Effect.void)
+      const context = yield* buildExecution(scope, replies(database, child, "Triage done", "Follow-up done"))
       const execution = Context.get(context, SessionExecution.Service)
 
       yield* execution.wake(child)
@@ -109,7 +107,6 @@ describe("SubagentReport settlement", () => {
       expect(yield* SessionInbox.list(database.db, parent)).toEqual([])
 
       // A follow-up the parent sends with the subagent tool runs as a Job, and that reports as usual.
-      yield* seedAssistant(database, child, 200, "Follow-up done")
       const job = yield* jobs.start({
         id: child,
         type: "subagent",
@@ -143,11 +140,10 @@ describe("SubagentReport settlement", () => {
         title: "Code Mode worker",
         metadata: { [CodeModeAgents.METADATA_KEY]: { childID: child, structured: false } },
       })
-      yield* seedAssistant(database, child, 100, "Worker done")
 
       const scope = yield* Scope.make()
       yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
-      const context = yield* buildExecution(scope, () => Effect.void)
+      const context = yield* buildExecution(scope, replies(database, child, "Worker done", "Follow-up done"))
       const execution = Context.get(context, SessionExecution.Service)
 
       yield* execution.wake(child)
@@ -156,7 +152,6 @@ describe("SubagentReport settlement", () => {
       expect(yield* claims(database)).toEqual({ [parent]: false, [child]: false })
       expect(yield* SessionInbox.list(database.db, parent)).toEqual([])
 
-      yield* seedAssistant(database, child, 200, "Follow-up done")
       const job = yield* jobs.start({
         id: child,
         type: "subagent",
@@ -266,14 +261,15 @@ describe("SubagentReport settlement", () => {
       const gate = Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(released)))
       const scope = yield* Scope.make()
       yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
-      const context = yield* buildExecution(scope, ({ sessionID }) => {
-        if (sessionID === active || sessionID === cancelled) return gate
-        if (sessionID === stopping)
+      const reply = replies(database, child, "Started tests")
+      const context = yield* buildExecution(scope, (input) => {
+        if (input.sessionID === active || input.sessionID === cancelled) return gate
+        if (input.sessionID === stopping)
           return Deferred.succeed(stoppingStarted, undefined).pipe(
             Effect.andThen(Effect.never),
             Effect.onInterrupt(() => Deferred.await(cleanup)),
           )
-        return Effect.void
+        return reply(input)
       })
       const execution = Context.get(context, SessionExecution.Service)
       yield* execution.resume(active).pipe(Effect.forkIn(scope))
@@ -285,7 +281,6 @@ describe("SubagentReport settlement", () => {
       expect(yield* execution.interrupt(stopping)).toBe(true)
       expect(yield* execution.isActive(stopping)).toBe(true)
 
-      yield* seedAssistant(database, child, 200, "Started tests")
       yield* execution.wake(child)
       yield* execution.awaitIdle(child)
 
@@ -324,10 +319,9 @@ describe("SubagentReport settlement", () => {
       })
       const scope = yield* Scope.make()
       yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
-      const context = yield* buildExecution(scope, () => Effect.void)
+      const context = yield* buildExecution(scope, replies(database, child, "Started the suite", "Suite green"))
       const execution = Context.get(context, SessionExecution.Service)
 
-      yield* seedAssistant(database, child, 100, "Started the suite")
       yield* execution.wake(child)
       yield* execution.awaitIdle(child)
 
@@ -355,7 +349,6 @@ describe("SubagentReport settlement", () => {
       const marker = (yield* jobs.pendingBackground)[0]
       if (!marker) return yield* Effect.die("shell marker missing")
       yield* jobs.completeBackground(marker.notificationID)
-      yield* seedAssistant(database, child, 200, "Suite green")
       yield* execution.wake(child)
       yield* execution.awaitIdle(child)
       const after = yield* SessionInbox.list(database.db, parent)
@@ -384,10 +377,12 @@ describe("SubagentReport settlement", () => {
       })
       const scope = yield* Scope.make()
       yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
-      const context = yield* buildExecution(scope, () => Effect.void)
+      const context = yield* buildExecution(
+        scope,
+        replies(database, child, "Started tests", "Tests green", "Follow-up answer"),
+      )
       const execution = Context.get(context, SessionExecution.Service)
 
-      yield* seedAssistant(database, child, 100, "Started tests")
       yield* execution.wake(child)
       yield* execution.awaitIdle(child)
       // Fork (quiet reports): the shell still runs, so the first period reports nothing: one notice that the child waits.
@@ -402,7 +397,6 @@ describe("SubagentReport settlement", () => {
       const marker = (yield* jobs.pendingBackground)[0]
       if (!marker) return yield* Effect.die("shell marker missing")
       yield* jobs.completeBackground(marker.notificationID)
-      yield* seedAssistant(database, child, 200, "Tests green")
       yield* execution.wake(child)
       yield* execution.awaitIdle(child)
 
@@ -412,9 +406,9 @@ describe("SubagentReport settlement", () => {
       expect(text(second[1])).not.toContain("Started tests")
       expect(text(second[1])).not.toContain("Background work still running:")
 
-      // A human or parent follow-up prompt is another period with its own answer.
-      yield* seedUser(database, child, 299, "Follow up")
-      yield* seedAssistant(database, child, 300, "Follow-up answer")
+      // A human or parent follow-up prompt is another period with its own answer. Fork: a child that already reported
+      // reports again only after a prompt, delivered here as the drain stand-in delivers none.
+      yield* seedUser(database, child, (yield* Bus.latestSequence(database.db, child)) + 1, "Follow up")
       const inbox = yield* SessionInbox.Service
       yield* inbox.admit({
         id: SessionMessage.ID.create(),
@@ -439,6 +433,7 @@ describe("SubagentReport settlement", () => {
       const jobChild = sessionID("ses_quiet_job_child")
       yield* seedSessions(database, [parent])
       yield* seedSessions(database, [child, jobChild], { parent_id: parent })
+      yield* seedAssistant(database, child, 100, "Answer from an earlier run")
 
       const scope = yield* Scope.make()
       yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
@@ -579,10 +574,13 @@ describe("SubagentReport settlement", () => {
         })
         const started = yield* Deferred.make<void>()
         const drains: SessionID[] = []
+        const late = replies(database, grandchild, "Late result")
         const scope = yield* Scope.make()
         yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
-        const context = yield* buildExecution(scope, ({ sessionID }) => {
+        const context = yield* buildExecution(scope, (input) => {
+          const { sessionID } = input
           drains.push(sessionID)
+          if (sessionID === grandchild) return late(input)
           // The child's first period holds until the stop interrupts it.
           if (sessionID === child && drains.filter((id) => id === child).length === 1)
             return Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never))
@@ -610,7 +608,6 @@ describe("SubagentReport settlement", () => {
         expect(text(once[0])).toContain(`<background-result kind="subagent" sessionID="${child}" state="cancelled"`)
 
         // A subagent of the stopped child reports to it but does not wake it.
-        yield* seedAssistant(database, grandchild, 100, "Late result")
         yield* subagent(grandchild, child, "Late helper")
         yield* execution.awaitIdle(grandchild)
         yield* Effect.yieldNow
@@ -1044,6 +1041,18 @@ function seedUser(database: Database.Service["Service"], sessionID: SessionID, s
     .values({ id, session_id: sessionID, type, seq, time_created: 0, data })
     .run()
     .pipe(Effect.orDie)
+}
+
+// A reply belongs to the busy period that produced it, after its execution-started event.
+function replies(database: Database.Service["Service"], child: SessionID, ...texts: string[]): Drain {
+  return ({ sessionID }) =>
+    Effect.gen(function* () {
+      if (sessionID !== child) return
+      const text = texts.shift()
+      if (text === undefined) return
+      const seq = yield* Bus.latestSequence(database.db, child)
+      yield* seedAssistant(database, child, seq + 1, text)
+    })
 }
 
 function seedAssistant(database: Database.Service["Service"], sessionID: SessionID, seq: number, text: string) {

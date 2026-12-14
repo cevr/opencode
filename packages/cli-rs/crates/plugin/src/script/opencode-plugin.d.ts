@@ -1492,6 +1492,7 @@ declare module "opencode:plugin" {
       session_tools?: boolean
       sqlite_fts?: boolean
       portkey?: boolean
+      bifrost?: boolean
       browser_stream_tunnel?: boolean
       rich_media?: boolean
       mcp_apps?: boolean
@@ -1513,7 +1514,7 @@ declare module "opencode:plugin" {
           variant?: string
         }
       }
-      subagent_depth?: number
+      subagent_depth?: number | "unbounded"
       shell_background_after?: number
       location_idle_timeout?: string | false
       machine_relays?: string[] | false

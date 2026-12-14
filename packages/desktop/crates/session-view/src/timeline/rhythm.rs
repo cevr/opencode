@@ -346,7 +346,8 @@ fn edges_of(t: &Transcript, tiles: bool, row: &RowContent) -> Option<Edges> {
                 part.with_flag(FLAG_REPORTS)
             }
         }
-        RowContent::Error { .. } => edges(Who::Agent, Item::Line, 0.0),
+        // Changed files owns its top padding, but the next turn still needs its full gap.
+        RowContent::Error { .. } | RowContent::TurnDiff { .. } => edges(Who::Agent, Item::Line, 0.0),
         RowContent::TurnText { message, part, .. } => match &t.messages[*message] {
             Message::Assistant(a) => match a.parts.get(*part) {
                 Some(Part::Text { text }) => prose_edges(text),
@@ -494,7 +495,7 @@ pub(super) fn space_at(t: &Transcript, tiles: bool, out: &mut [RowSpec], at: std
         let gap_slot = i.checked_sub(1).filter(|&g| matches!(out[g].content, RowContent::Gap { .. }));
         let here_divider = is_divider(t, &out[i].content);
         let up_divider = is_divider(t, &out[up].content);
-        let after_active_tail = matches!(out[up].content, RowContent::TurnTail { .. } | RowContent::TurnFooter { reply: None, interrupted: true, .. });
+        let after_active_tail = matches!(out[up].content, RowContent::TurnTail { .. } | RowContent::TurnFooter { reply: None, .. });
         if here_divider {
             if let RowContent::Notice { pt, .. } = &mut out[i].content {
                 *pt = 0.0;

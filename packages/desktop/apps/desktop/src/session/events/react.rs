@@ -25,6 +25,7 @@ impl App {
             promoted = self.note_start_event(ty, id, tx);
         }
         if tx.window_visible()
+            && !crate::incoming::alerts_held(self)
             && !matches!(self.kernel.slots.untracked(&TAIL_CHANGE), TailChange::Page)
             && let Some(id) = e.data["sessionID"].as_str()
             && self.showing_here(id)
@@ -77,9 +78,8 @@ impl App {
                     &face.id,
                 );
                 tx.motion(opencode_ui::roll::SLIDE);
-                let gate = session_view::TimelineHost::working_state(self)
-                    .fades
-                    .launch(&face.id);
+                let gate = session_view::TimelineHost::working_state(self).fades.launch(&face.id);
+                crate::queue::QueueHost::prepare_file_delivery(self, &key, &face.face, &face.id, tx);
                 tx.launch_gated(key, face.face.clone(), gate);
                 Some(face.row.clone())
             } else {
@@ -232,13 +232,15 @@ impl App {
         if ty.starts_with("pty.") || ty.starts_with("persistent-pty.") {
             changed |= self.apply_pty_event(ty, data);
         }
-        if matches!(
-            ty,
-            "session.execution.succeeded"
-                | "session.execution.failed"
-                | "permission.asked"
-                | "form.created"
-        ) {
+        if !crate::incoming::alerts_held(self)
+            && matches!(
+                ty,
+                "session.execution.succeeded"
+                    | "session.execution.failed"
+                    | "permission.asked"
+                    | "form.created"
+            )
+        {
             crate::notifications::event(self, e, sid);
             crate::sounds::event(self, e, sid);
         }
@@ -377,8 +379,10 @@ impl App {
         #[cfg(not(target_arch = "wasm32"))]
         match ty {
             "plugin.updated" => {
+                // `active(self)` also resolves to the parked server during `servers::runtime::poll_background`.
                 let srv = servers::runtime::active(self).clone();
                 crate::surfaces::browser::rpc::on_plugin_updated(self, &srv);
+                crate::plugin_host::on_sidecar_plugins_updated(self, &srv);
             }
             t if t == opencode_kit::browser_rpc::CONTROL_EVENT => {
                 let srv = servers::runtime::active(self).clone();

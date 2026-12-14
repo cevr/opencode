@@ -199,11 +199,7 @@ pub(crate) fn hash_dep_scoped(app: &App, plugins: &crate::plugin_host::PluginHos
 fn hash_dep_unprobed(app: &App, plugins: &crate::plugin_host::PluginHost, dep: &cx::Dep, h: &mut impl Hasher) {
     match dep {
         cx::Dep::Resource(plugin, path) => plugins.half(plugin).and_then(|half| half.resources.borrow().get(path).map(|r| r.ticket.generation())).hash(h),
-        cx::Dep::Editor(plugin, index) => {
-            let mut eh = std::hash::DefaultHasher::new();
-            plugins.editors.borrow().iter().find(|((p, idx), _)| p.as_str() == plugin.as_ref() && *idx == *index).map(|(_, e)| e).hash(&mut eh);
-            (eh.finish() >> 11).hash(h);
-        }
+        cx::Dep::Editor(plugin, index) => plugins.editors.borrow().version(plugin, *index).hash(h),
         cx::Dep::Popover(plugin, id) => plugins.overlay.popover_open(plugin, id).hash(h),
         cx::Dep::Flyout(plugin) => plugins.overlay.flyout_row(plugin).hash(h),
         cx::Dep::Dialog(plugin, id) => plugins.dialog.as_ref().is_some_and(|o| *o.plugin == **plugin && o.id == *id).hash(h),
@@ -360,8 +356,8 @@ fn take<S: Clone>(list: &[Contrib<S>], f: &str) -> Vec<(&'static str, S, Option<
 pub use super::slots::{
     draft_composer_after_slots, has_running_slot, has_slot, home_main_slots,
     message_footer_slots, message_footer_version, message_menu_slots, pill_views,
-    sidebar_header_slots, sidebar_items, sidebar_section_slots, slot_with_orders, titlebar_items,
-    window_overlay_slots,
+    sidebar_footer_slots, sidebar_header_slots, sidebar_items, sidebar_section_slots,
+    slot_with_orders, titlebar_items, window_overlay_slots,
 };
 
 pub(in crate::plugin_host) fn composer_pill_view(
@@ -424,7 +420,9 @@ fn with_join3<R>(a: &str, b: &str, c: &str, f: impl FnOnce(&str) -> R) -> R {
 
 // ---- Popovers and dialogs ----------------------------------------------------------------------
 
-pub use super::overlays::{dialog_card, dialog_view_in, popover_view};
+#[cfg(not(target_arch = "wasm32"))]
+pub use super::overlays::dialog_card;
+pub use super::overlays::{dialog_view_in, popover_view};
 
 /// A server source's entry `rec` (key `key`), as its window half's `row` draws it in
 /// Settings › Servers, with its latest health check.

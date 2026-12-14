@@ -118,6 +118,33 @@ impl States {
         })
     }
 
+    /// Approximate heap bytes retained by per-server session resolution and parent-lineage maps.
+    #[cfg(feature = "perf-monitor")]
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        fn map_bytes<K, V>(cap: usize) -> usize {
+            if cap == 0 {
+                return 0;
+            }
+            let raw = cap.saturating_mul(8).saturating_add(6).saturating_div(7).max(4);
+            raw.checked_next_power_of_two()
+                .unwrap_or(raw)
+                .saturating_mul(size_of::<(K, V)>().saturating_add(1))
+                .saturating_add(16)
+        }
+        let mut total = map_bytes::<ServerId, FxHashMap<String, Entry>>(self.0.capacity());
+        for (srv, inner) in &self.0 {
+            total = total
+                .saturating_add(srv.capacity())
+                .saturating_add(map_bytes::<String, Entry>(inner.capacity()));
+            for (sid, entry) in inner {
+                total = total
+                    .saturating_add(sid.capacity())
+                    .saturating_add(entry.parent.as_deref().map_or(0, str::len));
+            }
+        }
+        total
+    }
+
     pub(crate) fn extend_descendants(&self, server: &str, ids: &mut Vec<String>) {
         let Some(entries) = self.0.get(server) else { return };
         loop {
@@ -478,7 +505,7 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
 /// out or incompatible panel, and an unreachable one whose info it hadn't listed.
 pub fn view(s: &App, id: &str) -> View {
     let key = crate::servers::runtime::active(s);
-    let resolution = s.services.session_states.get(&server(s), id);
+    let resolution = s.services.session_states.get(key.as_str(), id);
     if resolution == Some(Resolution::NotFound) {
         return View::NotFound;
     }

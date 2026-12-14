@@ -135,6 +135,8 @@ const layer = Layer.effect(
         at._tag === "Fresh" ? yield* SessionInbox.boundary(db, sessionID, reach(at, entering, promotable)) : undefined
       if (at._tag === "Fresh" && !at.forced && (pending?._tag === "Empty" || pending?._tag === "Parked"))
         return DrainResult.Complete()
+      // A control can take over a boundary after its step hook ran; the rerun isn't the first step again.
+      let hooked = false
       yield* plugins.awaitActivation
       // Fork (wake hook): before anything is delivered or loaded, so what a hook changes (the Session's model) holds for
       // the whole turn.
@@ -271,6 +273,12 @@ const layer = Layer.effect(
                 Effect.gen(function* () {
                   const state = yield* begin
                   const selected = yield* prepareContext(sessionID, state.route)
+                  // Before the prompt this step delivers, so taking back an interrupted prompt still finds it unanswered.
+                  yield* recordStep(
+                    sessionID,
+                    !hooked && (at._tag === "Fresh" || (at._tag === "BetweenTurns" && !steered)),
+                  )
+                  hooked = true
                   // Delivery re-plans after preparation; only a fresh turn's entry may take a queued prompt.
                   // Fork (held notices): a boundary outside a running turn starts one; held notices ride with it.
                   const promoted = yield* inbox.promote(
@@ -328,6 +336,7 @@ const layer = Layer.effect(
         })
         const next = yield* advanceToStep(begin)
         if (next._tag !== "Ready") return next
+        hooked = false
         const external = yield* externalOf(next.selection.session, next.selection.agent.id)
         const continuing = external
           ? yield* runExternal(next.selection, external, next.state)
@@ -347,6 +356,20 @@ const layer = Layer.effect(
         Effect.map((selected) => externals.dispatch(agent, selected.ref)),
         Effect.orElseSucceed(() => externals.dispatch(agent, undefined)),
       )
+
+    // Hook output is context, not input: written straight to history, so it never wakes the session or counts as a prompt.
+    const recordStep = Effect.fn("SessionRunner.recordStep")(function* (sessionID: SessionSchema.ID, first: boolean) {
+      const event = yield* hooks.trigger("session", "experimental.step", { sessionID, first, messages: [] })
+      yield* Effect.forEach(event.messages, (item) =>
+        bus.publish(SessionEvent.Synthetic, {
+          sessionID,
+          text: item.text,
+          description: item.description,
+          metadata: item.metadata,
+        }),
+      )
+      return event.messages.length > 0
+    })
 
     const prepareContext = Effect.fn("SessionRunner.prepareContext")(function* (
       sessionID: SessionSchema.ID,
@@ -756,6 +779,7 @@ const layer = Layer.effect(
         yield* persist(held)
         yield* awaitHold(sessionID, { message: assistantMessageID, holds }, held)
       })
+      let compactedSinceStep = false
       while (true) {
         // Reuse boundary preparation once; retries refresh context without delivering more input.
         const selection = initial ?? (yield* prepareContext(sessionID, route))
@@ -777,15 +801,15 @@ const layer = Layer.effect(
           })
           continue
         }
-        const loaded = routed
-        const estimate = SessionCompaction.estimatePrompt(loaded)
+        const checked = routed
+        const checkedEstimate = SessionCompaction.estimatePrompt(checked)
         // A routing hook's ask to compact first is honored once per Step; a later ask in the Step is ignored.
-        const force = loaded.model.compact === true && !forced
+        const force = checked.model.compact === true && !forced
         if (force) forced = true
         const compacted = yield* compaction.compact({
           reason: "auto",
-          context: loaded,
-          estimate,
+          context: checked,
+          estimate: checkedEstimate,
           ...(force ? { force } : {}),
         })
         // A compaction only asked for fails without failing the Step: the request goes on uncompacted.
@@ -799,8 +823,34 @@ const layer = Layer.effect(
           mediaLimits.clearSession(sessionID)
           assistantMessageID = SessionMessage.ID.create()
           reroute()
+          compactedSinceStep = true
           continue
         }
+        // Only once the check has passed, so what the hook records can't start another compaction.
+        let loaded = checked
+        if (compactedSinceStep && (yield* recordStep(sessionID, false))) {
+          compactedSinceStep = false
+          const reloaded = yield* prepareContext(sessionID, route).pipe(
+            Effect.flatMap(context.load),
+            Effect.catchTag("SessionRunnerModel.RouteDeferred", (held) =>
+              Effect.succeed({ _tag: "Held" as const, held }),
+            ),
+          )
+          if ("_tag" in reloaded) {
+            // The recorded context is in history: the next attempt after the hold loads it.
+            reroute()
+            yield* hold({
+              agent: selection.agent.id,
+              model: reloaded.held.model,
+              reason: reloaded.held.reason,
+              until: reloaded.held.until,
+            })
+            continue
+          }
+          loaded = reloaded
+        }
+        compactedSinceStep = false
+        const estimate = loaded === checked ? checkedEstimate : SessionCompaction.estimatePrompt(loaded)
         yield* compaction.precompute(Effect.succeed(loaded), estimate)
         const stepLimitReached = loaded.agent.info.steps !== undefined && step >= loaded.agent.info.steps
         const endsTurnTool =
@@ -987,6 +1037,7 @@ const layer = Layer.effect(
             mediaLimits.clearSession(sessionID)
             assistantMessageID = SessionMessage.ID.create()
             reroute({ model: loaded.model.ref, sent: true })
+            compactedSinceStep = true
           }),
           TrimMedia: Effect.fnUntraced(function* () {
             mediaRecoveries--

@@ -37,10 +37,15 @@ export type ActivityFold = "collapsed" | "thoughts" | "open"
  * Whether a group draws open: as the reader left it, else by default. High opens exploration and instruction
  * groups, the "open" fold activity groups; the rest start collapsed.
  */
-export function groupOpen(stored: boolean | undefined, kind: GroupKind, verbosity: Verbosity, fold: ActivityFold) {
+export function groupOpen(
+  stored: boolean | undefined,
+  kind: GroupKind | "compaction",
+  verbosity: Verbosity,
+  fold: ActivityFold,
+) {
   return (
     stored ??
-    ((verbosity === "high" && (kind === "exploration" || kind === "instructions")) ||
+    ((verbosity === "high" && (kind === "exploration" || kind === "instructions" || kind === "compaction")) ||
       (kind === "activity" && fold === "open"))
   )
 }

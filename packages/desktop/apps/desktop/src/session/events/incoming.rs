@@ -16,7 +16,7 @@ mod resync;
 #[cfg(feature = "perf-monitor")]
 pub(crate) use batch::backlog_bytes;
 pub(crate) use batch::{begin_frame_slice, has_backlog, poll, poll_background, stream_slice_exhausted};
-pub(crate) use resync::{flush_resync_sound, on_focus, on_hidden, on_minimized, on_power, on_visibility};
+pub(crate) use resync::{alerts_held, flush_resync_sound, on_focus, on_hidden, on_minimized, on_power, on_visibility};
 
 fn has_session_tab(s: &App, server: &opencode_kit::servers::ServerKey, id: &str) -> bool {
     Tracked::untracked(&s.tabs).iter().any(|t| !t.is_draft() && t.server == *server && t.id == id)
@@ -118,6 +118,11 @@ fn react_heard(s: &mut App, h: &crate::events::Heard, motion_wanted: bool, need_
                 s.forget_session_queues(&ids);
                 crate::tabs::snooze::forget(s, &server, &ids);
                 moved = s.on_server_inbox_removed(&server, id, &ids, false, tx);
+                let closed_before = s.gestures.closed.entries().count();
+                s.gestures.closed.remove_on(&server, |cid| ids.iter().any(|d| d == cid));
+                if s.gestures.closed.entries().count() != closed_before {
+                    s.save_tabs();
+                }
                 if !moved {
                     let open_here = match &*s.route {
                         Route::Session { id: open, server: on } if *on == server => Some(open.clone()),
@@ -215,7 +220,10 @@ fn message(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             crate::settings::pages::extensions::on_server_reconnected(s, &active_server);
             crate::session::meta::flags::reset_server(s);
             #[cfg(not(target_arch = "wasm32"))]
-            crate::surfaces::browser::rpc::on_sse_connected(s, &active_server);
+            {
+                crate::surfaces::browser::rpc::on_sse_connected(s, &active_server);
+                if crate::servers::runtime::is_local_sidecar(&active_server) { crate::plugin_host::on_sidecar_plugins_updated(s, &active_server); }
+            }
             // A restarted server forgets its file watches (`server.connected` in Desktop), and a
             // change made meanwhile went unreported.
             crate::files::watch::connected(s);
@@ -301,7 +309,7 @@ pub(crate) fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             for info in promoted {
                 s.started(info, tx);
             }
-            resync::on_sessions_landed(s, &pre_list, epoch);
+            resync::on_sessions_landed(s, &pre_list, epoch, tx);
         }
         Incoming::Info(mut info) => {
             let sid = info.id.clone();
@@ -432,7 +440,10 @@ pub(crate) fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
                 || shown_here
                 || (cost_changed && s.shows_session_usage(&sid));
         }
-        Incoming::Children { sessions, .. } => return s.children_listed(sessions) || link_changed,
+        Incoming::Children { parent, sessions } => {
+            let changed = crate::shell::navigation::subagents::note(s, &parent, !sessions.is_empty());
+            return s.children_listed(sessions) || changed || link_changed;
+        }
         Incoming::Messages { session, messages } => {
             s.pages.sync.server_read(&session);
             if s.queue.starts.has(&session) {
@@ -592,7 +603,7 @@ pub(crate) fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             if let Ok(items) = forms {
                 changed |= resync::apply_pending_kind(s, &session, directory.as_deref(), epoch, true, items);
             }
-            resync::on_pending_landed(s, epoch, !perm_failed, !form_failed);
+            resync::on_pending_landed(s, epoch, tx);
             return changed;
         }
         // Only the stream sends this in the app (`windows::peer::heard`); a test's or the fuzz
@@ -634,7 +645,7 @@ pub(crate) fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
                 let old = std::mem::replace(&mut *s.running, next);
                 if !old.is_empty() { opencode_ui::drop_off_ui(old); }
             }
-            resync::on_active_landed(s, epoch);
+            resync::on_active_landed(s, epoch, tx);
         }
         Incoming::Projects(mut projects) => {
             s.stops.active_sync.projects_landed();
@@ -678,7 +689,7 @@ pub(crate) fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             if let Some(changed) = s.created_ack(&mut info, tx) { return changed; }
             let id = info.id.clone();
             // A command sent from a draft started it: the draft's tab becomes its tab.
-            if let Some(draft) = s.promote_draft(&id, &info.directory) {
+            if let Some(draft) = s.promote_draft(&id, &info.directory, tx) {
                 s.composer_ext.pickers.promote_draft(&draft, &id);
                 crate::pickers::saved::save(s, &draft);
                 crate::pickers::saved::save(s, &id);

@@ -22020,6 +22020,9 @@
               "portkey": {
                 "type": "boolean"
               },
+              "bifrost": {
+                "type": "boolean"
+              },
               "browser_stream_tunnel": {
                 "type": "boolean"
               },
@@ -22122,9 +22125,17 @@
                 ]
               },
               "subagent_depth": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 9007199254740991
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  {
+                    "type": "string",
+                    "enum": ["unbounded"]
+                  }
+                ]
               },
               "shell_background_after": {
                 "type": "integer",

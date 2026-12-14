@@ -397,7 +397,7 @@ pub(in crate::shell::view) fn composer_dock_hash(
         _ => (None, false),
     };
     let missing = !is_child && crate::location_missing::replaces_composer(s);
-    let free_limited = !is_child && !missing && crate::free_limit::replaces_composer(s);
+    let free_limited = !is_child && !missing && crate::free_limit::shown(s);
     // Only child/subagent docks (`SubagentBar`) and missing-location cards depend on per-session
     // `session_chrome_stamp` (`id`/`title`/`dir`); normal root sessions feed their visible
     // composer dependencies via `composer_body_hash` so clean-to-clean tab switches hit cache.
@@ -419,7 +419,7 @@ pub(in crate::shell::view) fn composer_dock_hash(
         })
         .flatten();
     let pending_stamp = pending_requests_stamp(s);
-    let chrome_stamp = (!is_child && !missing && !free_limited)
+    let chrome_stamp = (!is_child && !missing)
         .then(|| composer_chrome_stamp_hash(s));
     let body_hash = chrome_stamp.map(|cs| composer_body_hash(s, p, pending_stamp, cs));
     // `composer_body_hash` already reads and hashes `selected.model`, `presets`, and
@@ -501,8 +501,6 @@ pub(in crate::shell::view) fn composer_dock_with(
             };
             let body = if missing {
                 crate::location_missing::panel(s, p)
-            } else if free_limited {
-                crate::free_limit::panel(s, p)
             } else if let Some(slot) = s.kernel.slots.try_untracked(&COMPOSER_EDITOR_REGION) {
                 col()
                     .key("composer-body")
@@ -542,23 +540,20 @@ pub(in crate::shell::view) fn composer_dock_with(
                 .pb(super::super::DOCK_SIDE)
                 .children(queue)
                 .children(go_tray)
+                .children(free_limited.then(|| crate::free_limit::panel(p).mb(8.0)))
                 .child(body)
         };
         col().transition(Transition::none()).w_full().child(inner)
     })
 }
 
-/// The composer. A timeline image dragged onto it attaches, as a file from Finder does; the page
-/// takes every other drop (`dropzone`).
+/// Timeline images dragged out of the page may only reattach on the composer.
 pub(in crate::shell::view) fn composer(s: &App, p: &Pal) -> El {
-    session_view::composer::composer(s, p)
-        .on_drop_files(crate::dropzone::drop)
-        .accepts_files(session_view::images::drag::is_own)
-        .on_drop_hover(crate::dropzone::hover)
+    crate::dropzone::composer(session_view::composer::composer(s, p))
 }
 
 /// The composer, keyed `{scope}-composer` when `scope` isn't empty (copies on one stage).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "stories"))]
 pub(crate) fn composer_in(s: &App, p: &Pal, scope: &str) -> El {
     session_view::composer::composer_in(s, p, scope)
 }
