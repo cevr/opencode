@@ -342,6 +342,8 @@ export const make = Effect.fn("Session.make")(function* () {
             text: `User shell command failed to start:\n${input.command}\n\n${error.message}`,
             description: input.command,
             metadata: { source: "shell", state: "error" },
+            // The user's own command, no background result.
+            delivery: "steer",
             resume: false,
             source: "shell",
           }).pipe(
@@ -368,6 +370,8 @@ export const make = Effect.fn("Session.make")(function* () {
       })
       yield* synthetic(sessionID, {
         ...ShellResult.userNotification(terminal),
+        // The user's own command, no background result.
+        delivery: "steer",
         resume: false,
         source: "shell",
       }).pipe(

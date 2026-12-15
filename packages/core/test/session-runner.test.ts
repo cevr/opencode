@@ -3183,6 +3183,7 @@ describe("SessionRunnerLLM", () => {
     yield* s.llm.push(
       TestLLM.toolCall("call-active", "echo", { text: "active" }),
       TestLLM.text("Steer complete", "text-steer"),
+      TestLLM.text("Completion noted", "text-completion"),
       [StreamEvent.textDelta({ id: "summary", text: "## Objective\n- durable summary" })],
       TestLLM.text("Queue complete", "text-queue"),
     )
@@ -3207,10 +3208,12 @@ describe("SessionRunnerLLM", () => {
 
     yield* active.finish
 
-    expect(s.requests).toHaveLength(4)
+    // Fork (user first): the user's steer goes alone; the completion steered before... follows at the next step.
+    expect(s.requests).toHaveLength(5)
     expect(userTexts(s.requests[1])).toContain("Steer after compaction")
-    expect(userTexts(s.requests[1])).toContain("Completion after compaction")
-    expect(userTexts(s.requests[3])).toContain("Queue after compaction")
+    expect(userTexts(s.requests[1])).not.toContain("Completion after compaction")
+    expect(userTexts(s.requests[2])).toContain("Completion after compaction")
+    expect(userTexts(s.requests[4])).toContain("Queue after compaction")
     expect(yield* SessionInbox.find(s.db, first.id)).toBeUndefined()
     expect((yield* s.messages).find((message) => message.id === first.id)).toMatchObject({
       type: "compaction",
@@ -6166,7 +6169,7 @@ describe("SessionRunnerLLM", () => {
   scenario("promotes steers before the next queued input", function* (s) {
     yield* s.admit("Start working")
 
-    yield* s.llm.push(TestLLM.stop(), TestLLM.stop(), TestLLM.stop(), TestLLM.stop())
+    yield* s.llm.push(TestLLM.stop(), TestLLM.stop(), TestLLM.stop(), TestLLM.stop(), TestLLM.stop())
     const firstStream = yield* s.llm.gate()
 
     const first = yield* s.resume.pipe(Effect.forkChild)
@@ -6185,7 +6188,8 @@ describe("SessionRunnerLLM", () => {
     yield* secondStream.release
     yield* Fiber.join(first)
 
-    expect(s.requests).toHaveLength(4)
+    // Fork (user first): the user's steers go alone; the background completion steered after them follows next.
+    expect(s.requests).toHaveLength(5)
     expect(userTexts(s.requests[0])).toEqual(["Start working"])
     expect(userTexts(s.requests[1])).toEqual(["Start working", "Queue first"])
     expect(userTexts(s.requests[2])).toEqual([
@@ -6193,9 +6197,15 @@ describe("SessionRunnerLLM", () => {
       "Queue first",
       "Steer before next queued input",
       "Also steer before next queued input",
-      "Background completion before next queued input",
     ])
     expect(userTexts(s.requests[3])).toEqual([
+      "Start working",
+      "Queue first",
+      "Steer before next queued input",
+      "Also steer before next queued input",
+      "Background completion before next queued input",
+    ])
+    expect(userTexts(s.requests[4])).toEqual([
       "Start working",
       "Queue first",
       "Steer before next queued input",

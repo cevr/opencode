@@ -586,7 +586,11 @@ export function plan(all: ReadonlyArray<Promotion>, reach: Reach): Boundary {
   // compact before promoting even earlier steers so their text stays verbatim after the checkpoint,
   // not inside its summary.
   if (control && (prompts.length === 0 || control.type === "compaction")) return { _tag: "Control", item: control }
-  if (Array.isReadonlyArrayNonEmpty(prompts)) return { _tag: "Promote", items: prompts }
+  if (Array.isReadonlyArrayNonEmpty(prompts)) {
+    // Fork (user first): the user's steers go alone, ahead of other steers admitted before them; those go next.
+    const users = prompts.filter((item) => item.type === "user")
+    return { _tag: "Promote", items: Array.isReadonlyArrayNonEmpty(users) ? users : prompts }
+  }
   const queued = pending.find((item) => item.delivery === "queue")
   if (!queued) return { _tag: "Empty" }
   if (isPrompt(queued)) return reach === "input" ? { _tag: "Promote", items: [queued] } : { _tag: "Parked" }
@@ -766,8 +770,11 @@ const promotion = (
     : { id: row.id, type: row.type, delivery: row.delivery, child }
 }
 
-/** The queued user prompts from the oldest queued row, oldest first, up to the first queued row that is not one. */
-const queuedUsers = (db: DatabaseService, sessionID: SessionSchema.ID) =>
+/**
+ * The queued prompts of `type` from the oldest queued row, oldest first, up to the first queued row of another type.
+ * Fork (background digest): of synthetic rows, a child's held notice is passed over (it rides with a turn's start).
+ */
+const queuedRun = (db: DatabaseService, sessionID: SessionSchema.ID, type: "user" | "synthetic") =>
   db
     .select()
     .from(SessionInboxTable)
@@ -776,8 +783,9 @@ const queuedUsers = (db: DatabaseService, sessionID: SessionSchema.ID) =>
     .all()
     .pipe(
       Effect.orDie,
-      Effect.map((rows) => {
-        const end = rows.findIndex((row) => row.type !== "user")
+      Effect.map((all) => {
+        const rows = all.filter((row) => !isHeld(promotion(row)))
+        const end = rows.findIndex((row) => row.type !== type)
         return end === -1 ? rows : rows.slice(0, end)
       }),
     )
@@ -826,13 +834,16 @@ const mergeQueued = Effect.fn("SessionInbox.mergeQueued")(function* (
   sessionID: SessionSchema.ID,
   queued: Prompt,
 ) {
-  if (hooks === undefined || queued.type !== "user") return queued
-  const rows = yield* queuedUsers(db, sessionID)
+  if (hooks === undefined) return queued
+  if (queued.type === "synthetic") return yield* digestQueued(db, bus, hooks, sessionID, queued)
+  if (queued.type !== "user") return queued
+  const rows = yield* queuedRun(db, sessionID, "user")
   if (rows.length < 2 || rows[0]?.id !== queued.id) return queued
   const hydrated = (yield* SessionBlob.hydrateInbox(db, rows)).map(fromRow)
   const users = hydrated.filter((item): item is User => item.type === "user")
   const event = yield* hooks.trigger("session", "experimental.queue.deliver", {
     sessionID,
+    kind: "user",
     prompts: users.map((item) => ({ id: item.id, text: item.payload.text })),
     take: 1,
     separator: "\n",
@@ -862,4 +873,88 @@ const mergeQueued = Effect.fn("SessionInbox.mergeQueued")(function* (
     .pipe(Effect.orDie)
   if (merged === undefined) return yield* Effect.die(new LifecycleConflict({ id }))
   return { id, type: "user", delivery: "queue" } satisfies Prompt
+})
+
+/**
+ * Fork (background digest): the queued background results an idle boundary delivers: the queue head alone, or, when the
+ * `experimental.queue.deliver` hook takes two or more of the queued synthetic messages, one new queued synthetic message
+ * (the hook's `text`, else their texts joined by `separator`) that names them in its metadata (`digest`). As with
+ * prompts, the digest is admitted before the messages it replaces are cancelled, inside the session's inbox lock, and
+ * only the rows it names are cancelled: a result admitted meanwhile stays queued. A result the hook leaves out (past
+ * its cap) stays queued for the next turn, and keeps its wake.
+ */
+const digestQueued = Effect.fn("SessionInbox.digestQueued")(function* (
+  db: DatabaseService,
+  bus: Bus.Interface,
+  hooks: Pick<PluginHooks.Interface, "trigger">,
+  sessionID: SessionSchema.ID,
+  queued: Prompt,
+) {
+  const rows = yield* queuedRun(db, sessionID, "synthetic")
+  if (rows.length < 2 || rows[0]?.id !== queued.id) return queued
+  const hydrated = (yield* SessionBlob.hydrateInbox(db, rows)).map(fromRow)
+  const results = hydrated.filter((item): item is Synthetic => item.type === "synthetic")
+  const event = yield* hooks.trigger("session", "experimental.queue.deliver", {
+    sessionID,
+    kind: "synthetic",
+    prompts: results.map((item) => ({
+      id: item.id,
+      text: item.payload.text,
+      description: item.payload.description,
+      metadata: item.payload.metadata,
+    })),
+    take: 1,
+    separator: "\n",
+  })
+  const take = Math.min(Math.floor(event.take), results.length)
+  if (!(take >= 2)) return queued
+  const merging = results.slice(0, take)
+  const id = SessionMessage.ID.create()
+  yield* bus.publish(SessionEvent.InboxEnqueued, {
+    inboxID: id,
+    sessionID,
+    item: {
+      type: "synthetic",
+      payload: SyntheticPayload.make({
+        text: event.text ?? merging.map((item) => item.payload.text).join(event.separator),
+        description: event.description ?? `${take} background results`,
+        metadata: { digest: merging.map((item) => item.id) },
+      }),
+      delivery: "queue",
+    },
+  })
+  const woke = rows.slice(0, take).some((row) => row.wake_on_restart)
+  if (woke) yield* db.update(SessionInboxTable).set({ wake_on_restart: true }).where(eq(SessionInboxTable.id, id)).run().pipe(Effect.orDie)
+  for (const item of merging) yield* bus.publish(SessionEvent.InboxCancelled, { sessionID, inboxID: item.id })
+  const merged = yield* db
+    .select({ id: SessionInboxTable.id })
+    .from(SessionInboxTable)
+    .where(eq(SessionInboxTable.id, id))
+    .get()
+    .pipe(Effect.orDie)
+  if (merged === undefined) return yield* Effect.die(new LifecycleConflict({ id }))
+  return { id, type: "synthetic", delivery: "queue" } satisfies Prompt
+})
+
+/**
+ * Fork (root turn stays short): THE seam that decides root-ness for background results. A background result (a shell's,
+ * a job's or a media request's end, a subagent's report, a watch's events, a plugin's notice marked
+ * `metadata.background`) admitted to a root session (no parent) waits for the running turn to end and starts the next
+ * one (`queue`); admitted to a subagent it steers into its running turn, as before. An answer a session is blocked on
+ * is no background result: its sender steers it.
+ */
+export const backgroundDelivery = (session: { readonly parentID?: unknown }): Delivery =>
+  session.parentID ? "steer" : "queue"
+
+/** Fork (root turn stays short): the sources whose messages are background results, and the plugins' marker. */
+const BACKGROUND_SOURCES: ReadonlySet<string> = new Set(["shell", "job", "media"])
+export const isBackground = (source: string | undefined, metadata: Record<string, unknown> | undefined) =>
+  (source !== undefined && BACKGROUND_SOURCES.has(source)) || metadata?.background === true
+
+/** Fork (user first): how many inputs other than the user's prompts wait, a held notice not counted. */
+export const waitingInputs = Effect.fn("SessionInbox.waitingInputs")(function* (
+  db: DatabaseService,
+  sessionID: SessionSchema.ID,
+) {
+  return (yield* pending(db, sessionID)).filter((item) => !isHeld(item) && isPrompt(item) && item.type !== "user").length
 })

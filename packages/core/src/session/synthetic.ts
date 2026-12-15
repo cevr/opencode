@@ -59,7 +59,10 @@ export const make = Effect.fnUntraced(function* (wake: (id: SessionSchema.ID) =>
         sessionID,
         item: {
           type: "synthetic",
-          delivery: input.delivery ?? "steer",
+          // Fork (root turn stays short): a background result waits for a root's turn to end (SessionInbox.backgroundDelivery).
+          delivery:
+            input.delivery ??
+            (SessionInbox.isBackground(input.source, input.metadata) ? SessionInbox.backgroundDelivery(session) : "steer"),
           payload: SessionInbox.SyntheticPayload.make({
             text: input.text,
             description: input.description,

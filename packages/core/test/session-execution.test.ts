@@ -1222,6 +1222,8 @@ describe("SessionRestart background recovery", () => {
         ({ sessionID }) =>
           Effect.gen(function* () {
             yield* SessionInbox.promote(db.db, bus, sessionID, "steer")
+            // Fork (background waits for the turn): a child's report is queued; a fresh drain takes it.
+            yield* SessionInbox.promote(db.db, bus, sessionID, "input")
             if (sessionID === parent) {
               yield* Deferred.succeed(firstRootDrain, yield* attempts(db, parent))
               return
@@ -2243,6 +2245,8 @@ describe("SessionRestart background recovery", () => {
                 Effect.gen(function* () {
                   drained.push(sessionID)
                   yield* SessionInbox.promote(database.db, bus, sessionID, "steer")
+                  // Fork (background waits for the turn): a child's report is queued; a fresh drain takes it.
+                  yield* SessionInbox.promote(database.db, bus, sessionID, "input")
                   if (sessionID === parent) {
                     yield* Deferred.succeed(parentWoken, undefined)
                     return

@@ -28,8 +28,29 @@ describe("SessionInbox.plan", () => {
   })
 
   test("promotes every steered prompt together, at every reach", () => {
-    const steers = [prompt("a", "steer"), synthetic("b", "steer")] as const
+    const steers = [synthetic("a", "steer"), synthetic("b", "steer")] as const
     for (const reach of reaches) expect(SessionInbox.plan(steers, reach)).toEqual({ _tag: "Promote", items: steers })
+  })
+
+  // Fork (root turn stays short): a background result waits for a root's turn to end and steers a subagent's.
+  test("a background result is queued for a root and steered into a subagent", () => {
+    expect(SessionInbox.backgroundDelivery({})).toBe("queue")
+    expect(SessionInbox.backgroundDelivery({ parentID: "ses_parent" })).toBe("steer")
+    for (const source of ["shell", "job", "media"]) expect(SessionInbox.isBackground(source, undefined)).toBe(true)
+    expect(SessionInbox.isBackground("plugin", { background: true })).toBe(true)
+    expect(SessionInbox.isBackground("plugin", { source: "mail" })).toBe(false)
+    expect(SessionInbox.isBackground(undefined, undefined)).toBe(false)
+  })
+
+  // Fork (user first): the user's steers go alone, ahead of other steers admitted before them; those go next.
+  test("a user's steers go alone, ahead of other steers admitted before them", () => {
+    const pending = [synthetic("b", "steer"), prompt("a", "steer"), synthetic("c", "steer"), prompt("d", "steer")]
+    for (const reach of reaches)
+      expect(SessionInbox.plan(pending, reach)).toEqual({ _tag: "Promote", items: [prompt("a", "steer"), prompt("d", "steer")] })
+    expect(SessionInbox.plan([synthetic("b", "steer"), synthetic("c", "steer")], "steer")).toEqual({
+      _tag: "Promote",
+      items: [synthetic("b", "steer"), synthetic("c", "steer")],
+    })
   })
 
   test("a steered compaction goes ahead of earlier steered prompts", () => {
