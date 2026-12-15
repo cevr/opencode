@@ -41,7 +41,7 @@ export const client: Layer.Layer<SqlClient.SqlClient> = Layer.effect(
 export const layer: Layer.Layer<Database.Service> = Database.layerFromClient.pipe(Layer.provide([client, emptyGlobal]))
 
 /** Called with each statement's SQL and the rows it returned, for tests that count what a read costs. */
-export type Counter = (sql: string, rows: number) => void
+export type Counter = (sql: string, rows: number, params: ReadonlyArray<unknown>) => void
 
 /** {@link layer}, reporting every statement's rows to `count`. */
 export const counted = (count: Counter): Layer.Layer<Database.Service> =>
@@ -87,14 +87,16 @@ function make(database: Sqlite, count?: Counter) {
             }),
         }),
       )
-    const counting = <A extends ReadonlyArray<unknown>>(sql: string, rows: A) => {
-      count?.(sql, rows.length)
+    const counting = <A extends ReadonlyArray<unknown>>(sql: string, params: ReadonlyArray<unknown>, rows: A) => {
+      count?.(sql, rows.length, params)
       return rows
     }
     const all = (sql: string, params: ReadonlyArray<unknown>) =>
-      run("execute", (safe) => counting(sql, prepare(sql, safe).all(...(params as SQLQueryBindings[]))))
+      run("execute", (safe) => counting(sql, params, prepare(sql, safe).all(...(params as SQLQueryBindings[]))))
     const values = (sql: string, params: ReadonlyArray<unknown>) =>
-      run("executeValues", (safe) => counting(sql, prepare(sql, safe).values(...(params as SQLQueryBindings[]))))
+      run("executeValues", (safe) =>
+        counting(sql, params, prepare(sql, safe).values(...(params as SQLQueryBindings[]))),
+      )
     const connection: SqlConnection.Connection = {
       execute: (sql, params, transformRows) =>
         transformRows ? Effect.map(all(sql, params), transformRows) : all(sql, params),

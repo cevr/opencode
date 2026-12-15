@@ -138,8 +138,9 @@ const layer = Layer.effect(
         return DrainResult.Complete()
       // A control can take over a boundary after its step hook ran; the rerun isn't the first step again.
       let hooked = false
-      // Fork (turn ends when the model stops): a root session (no parent) ends its execution with each turn.
-      const root = (yield* store.get(sessionID))?.parentID === undefined
+      // Fork (turn ends when the model stops): a root session (no parent) ends its execution with each turn. Read from
+      // the Session its first Step prepared with (StepReads): it is asked only once a Step ran, and a parent never changes.
+      let root = false
       // Whether this drain ran a step: a move's destination drain, which ran none, still takes what waits.
       let stepped = false
       // Whether an idle hook kept this execution working past its turn's end, until the next step runs.
@@ -314,12 +315,7 @@ const layer = Layer.effect(
                   hooked = true
                   // Delivery re-plans after preparation; only a fresh turn's entry may take a queued prompt.
                   // Fork (held notices): a boundary outside a running turn starts one; held notices ride with it.
-                  const promoted = yield* inbox.promote(
-                    sessionID,
-                    scope,
-                    hooks,
-                    at._tag !== "Continue",
-                  )
+                  const promoted = yield* inbox.promote(sessionID, scope, hooks, at._tag !== "Continue")
                   // A control admitted during context preparation owns this boundary.
                   if (promoted === undefined) return undefined
                   if (promoted > 0 && !selected.session.parentID && SessionTitle.isUntitled(selected.session))
@@ -372,6 +368,7 @@ const layer = Layer.effect(
         })
         const next = yield* advanceToStep(begin)
         if (next._tag !== "Ready") return next
+        root = next.selection.session.parentID === undefined
         hooked = false
         const continuing = yield* Effect.gen(function* () {
           const external = yield* externalOf(next.selection.session, next.selection.agent.id)
@@ -417,7 +414,10 @@ const layer = Layer.effect(
 
     // Fork (user first): what the boundary at `scope` is about to deliver, for the step hook: whether a user's prompt, and
     // how many other inputs stay waiting behind it.
-    const delivers = Effect.fn("SessionRunner.delivers")(function* (sessionID: SessionSchema.ID, scope: SessionInbox.Promotable) {
+    const delivers = Effect.fn("SessionRunner.delivers")(function* (
+      sessionID: SessionSchema.ID,
+      scope: SessionInbox.Promotable,
+    ) {
       const next = yield* SessionInbox.boundary(db, sessionID, scope)
       const taken = next._tag === "Promote" ? next.items : []
       const waiting =

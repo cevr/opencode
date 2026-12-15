@@ -593,7 +593,7 @@ const layer = Layer.unwrap(
         Session.node,
       ]),
       [
-        Database.node.replace(TestDatabase.counted((sql) => observeQuery?.(sql))),
+        Database.node.replace(TestDatabase.counted((sql, _rows, params) => observeQuery?.(sql, params))),
         ...replacements,
         Bus.node.replace(Bus.configured({ persist: true })),
         LocationServiceMap.node.replace(promptLocationNode),
@@ -605,7 +605,7 @@ const layer = Layer.unwrap(
 ).pipe(Layer.provideMerge(Layer.sync(RunnerState, makeRunnerState)), Layer.provideMerge(testLLM))
 const it = testEffect(layer)
 // Every statement the runner's database answers, while a test listens.
-let observeQuery: ((sql: string) => void) | undefined
+let observeQuery: ((sql: string, params: ReadonlyArray<unknown>) => void) | undefined
 const sessionID = Session.ID.make("ses_runner_test")
 const otherSessionID = Session.ID.make("ses_runner_other")
 
@@ -1130,29 +1130,42 @@ describe("SessionRunnerLLM", () => {
     yield* Fiber.interrupt(fiber)
   })
 
-  scenario("a Step reads its Session once while it prepares", function* (s) {
-    // As the plugins do: a step hook reads the Session and its messages, which read the Session again.
-    const hooks = yield* PluginHooks.Service
-    yield* hooks.register("session", "experimental.step", (event) =>
-      Effect.all([s.session.get(event.sessionID), s.session.messages({ sessionID: event.sessionID, limit: 1 })]).pipe(
-        Effect.orDie,
-        Effect.asVoid,
-      ),
-    )
-    yield* s.session.rename({ sessionID, title: "Manual title" })
-    yield* s.admit("Read once")
-    yield* s.llm.push(TestLLM.text("Answer", "text-answer"))
-    const reads: string[] = []
-    // SessionStore.get: the row by id, as the runner, its context and plugin hooks read it. One read comes before the
-    // Step (resuming), one when its attempt settles after the response, which must see what the Step wrote.
-    observeQuery = (sql) => {
-      if (/^select .* from "session_v2" where "session_v2"\."id" = \?$/.test(sql)) reads.push(sql)
-    }
-    yield* s.resume.pipe(Effect.ensuring(Effect.sync(() => (observeQuery = undefined))))
+  for (const kind of ["root", "subagent"] as const)
+    scenario(`a Step reads its Session once while it prepares (${kind})`, function* (s) {
+      if (kind === "subagent") {
+        yield* insertSession(otherSessionID)
+        yield* s.db
+          .update(SessionTable)
+          .set({ parent_id: otherSessionID })
+          .where(eq(SessionTable.id, sessionID))
+          .run()
+          .pipe(Effect.orDie)
+      }
+      // As the plugins do: a step hook reads the Session and its messages, which read the Session again.
+      const hooks = yield* PluginHooks.Service
+      yield* hooks.register("session", "experimental.step", (event) =>
+        Effect.all([s.session.get(event.sessionID), s.session.messages({ sessionID: event.sessionID, limit: 1 })]).pipe(
+          Effect.orDie,
+          Effect.asVoid,
+        ),
+      )
+      yield* s.session.rename({ sessionID, title: "Manual title" })
+      yield* s.admit("Read once")
+      yield* s.llm.push(TestLLM.text("Answer", "text-answer"))
+      const reads: unknown[] = []
+      // SessionStore.get: the row by id, as the runner, its context and plugin hooks read it. One read comes before the
+      // Step (resuming), one when its attempt settles after the response, which must see what the Step wrote. Whether
+      // the Session is a root is taken from the Session the Step prepared with. A subagent's Step also reads its parent
+      // once (SubagentDepth), a row of its own.
+      observeQuery = (sql, params) => {
+        if (/^select .* from "session_v2" where "session_v2"\."id" = \?$/.test(sql)) reads.push(params[0])
+      }
+      yield* s.resume.pipe(Effect.ensuring(Effect.sync(() => (observeQuery = undefined))))
 
-    expect(s.requests).toHaveLength(1)
-    expect(reads).toHaveLength(3)
-  })
+      expect(s.requests).toHaveLength(1)
+      expect(reads.filter((id) => id === sessionID)).toHaveLength(3)
+      expect(reads.filter((id) => id !== sessionID)).toEqual(kind === "subagent" ? [otherSessionID] : [])
+    })
 
   scenario("does not automatically replace an existing session title", function* (s) {
     yield* prepareTitleGeneration
@@ -4739,7 +4752,9 @@ describe("SessionRunnerLLM", () => {
 
     // Fork (turn ends when the model stops): waiting out the turn lets the background summary it started (precompute)
     // send its own requests; the steps are the two.
-    expect(s.requests.filter((request) => !JSON.stringify(request).includes("Update the existing checkpoint"))).toHaveLength(2)
+    expect(
+      s.requests.filter((request) => !JSON.stringify(request).includes("Update the existing checkpoint")),
+    ).toHaveLength(2)
     expect(firsts).toEqual([true, false])
     expect(JSON.stringify(s.requests[1].messages)).toContain("Reminder 2")
     expect((yield* store.context(sessionID)).map((message) => message.type)).toEqual([
@@ -6185,7 +6200,13 @@ describe("SessionRunnerLLM", () => {
   scenario("starts a turn at once for a background result reaching an idle root", function* (s) {
     const execution = yield* SessionExecution.Service
     yield* s.llm.push(TestLLM.text("Read it", "text-read"))
-    yield* s.session.synthetic({ sessionID, text: "RESULT-IDLE", source: "shell", metadata: { source: "shell" }, resume: true })
+    yield* s.session.synthetic({
+      sessionID,
+      text: "RESULT-IDLE",
+      source: "shell",
+      metadata: { source: "shell" },
+      resume: true,
+    })
     yield* execution.awaitIdle(sessionID)
     expect(s.requests).toHaveLength(1)
     expect(JSON.stringify(s.requests[0])).toContain("RESULT-IDLE")
