@@ -56,6 +56,7 @@ import { Plugin } from "../../plugin.js"
 import { PluginHooks } from "../../plugin/hooks.js"
 import { createStreamEventPublisher } from "./publish-stream-event.js"
 import { Money } from "@opencode/schema/money"
+import { StepReads } from "../../step-reads.js"
 
 const MAX_MEDIA_RECOVERIES = 4
 
@@ -269,6 +270,8 @@ const layer = Layer.effect(
                 if (!(yield* SessionInbox.has(db, sessionID, "input"))) return DrainResult.Complete()
                 continue
               }
+              // Fork (Step reads): the Step's preparation reads its Session and credentials once (StepReads).
+              const reads = StepReads.make()
               const ready = yield* restore(
                 Effect.gen(function* () {
                   const state = yield* begin
@@ -295,8 +298,11 @@ const layer = Layer.effect(
                     })
                   if (promoted > 0) step = 1
                   // The Step loads its model and history itself, so a routing hold waits there, after delivery.
-                  return { _tag: "Ready" as const, selection: selected, state }
-                }),
+                  return { _tag: "Ready" as const, selection: selected, state, reads }
+                }).pipe(
+                  Effect.provideService(StepReads.Current, reads),
+                  Effect.onExit((exit) => (Exit.isSuccess(exit) && exit.value ? Effect.void : StepReads.close(reads))),
+                ),
               )
               if (ready) return ready
             }
@@ -337,10 +343,12 @@ const layer = Layer.effect(
         const next = yield* advanceToStep(begin)
         if (next._tag !== "Ready") return next
         hooked = false
-        const external = yield* externalOf(next.selection.session, next.selection.agent.id)
-        const continuing = external
-          ? yield* runExternal(next.selection, external, next.state)
-          : yield* runStep(next.selection, step, next.state, input.interruption, input.stopReason)
+        const continuing = yield* Effect.gen(function* () {
+          const external = yield* externalOf(next.selection.session, next.selection.agent.id)
+          if (!external) return yield* runStep(next.selection, step, next.state, input.interruption, input.stopReason)
+          yield* StepReads.closeCurrent
+          return yield* runExternal(next.selection, external, next.state)
+        }).pipe(Effect.provideService(StepReads.Current, next.reads), Effect.ensuring(StepReads.close(next.reads)))
         // Completed: the next Step routes on its own.
         yield* SessionStepRoute.clear(db, [sessionID])
         step++
@@ -782,6 +790,8 @@ const layer = Layer.effect(
       let compactedSinceStep = false
       while (true) {
         // Reuse boundary preparation once; retries refresh context without delivering more input.
+        // Fork (Step reads): a retry reads the store again.
+        if (initial === undefined) yield* StepReads.closeCurrent
         const selection = initial ?? (yield* prepareContext(sessionID, route))
         initial = undefined
         // A Step's first load may reset the Code Mode REPL; a retry refreshes context without that notice.
@@ -900,6 +910,8 @@ const layer = Layer.effect(
               executeTool: prepared.executeTool,
             })),
           )
+        // Fork (Step reads): prepared; the attempt, its tools and hooks read the store again.
+        yield* StepReads.closeCurrent
         const activeCwd = yield* cwd.current(sessionID)
         // Written ahead: until this attempt is known not sent, a restart treats it as possibly sent and pins its
         // provider for the rest of the Step.

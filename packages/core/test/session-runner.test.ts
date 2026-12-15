@@ -584,7 +584,7 @@ const layer = Layer.unwrap(
         Session.node,
       ]),
       [
-        TestDatabase.replacement,
+        Database.node.replace(TestDatabase.counted((sql) => observeQuery?.(sql))),
         ...replacements,
         Bus.node.replace(Bus.configured({ persist: true })),
         LocationServiceMap.node.replace(promptLocationNode),
@@ -595,6 +595,8 @@ const layer = Layer.unwrap(
   }),
 ).pipe(Layer.provideMerge(Layer.sync(RunnerState, makeRunnerState)), Layer.provideMerge(testLLM))
 const it = testEffect(layer)
+// Every statement the runner's database answers, while a test listens.
+let observeQuery: ((sql: string) => void) | undefined
 const sessionID = Session.ID.make("ses_runner_test")
 const otherSessionID = Session.ID.make("ses_runner_other")
 
@@ -1099,6 +1101,30 @@ describe("SessionRunnerLLM", () => {
 
     expect((yield* s.session.get(sessionID)).title).toBe("Generated title")
     yield* Fiber.interrupt(fiber)
+  })
+
+  scenario("a Step reads its Session once while it prepares", function* (s) {
+    // As the plugins do: a step hook reads the Session and its messages, which read the Session again.
+    const hooks = yield* PluginHooks.Service
+    yield* hooks.register("session", "experimental.step", (event) =>
+      Effect.all([s.session.get(event.sessionID), s.session.messages({ sessionID: event.sessionID, limit: 1 })]).pipe(
+        Effect.orDie,
+        Effect.asVoid,
+      ),
+    )
+    yield* s.session.rename({ sessionID, title: "Manual title" })
+    yield* s.admit("Read once")
+    yield* s.llm.push(TestLLM.text("Answer", "text-answer"))
+    const reads: string[] = []
+    // SessionStore.get: the row by id, as the runner, its context and plugin hooks read it. One read comes before the
+    // Step (resuming), one when its attempt settles after the response, which must see what the Step wrote.
+    observeQuery = (sql) => {
+      if (/^select .* from "session_v2" where "session_v2"\."id" = \?$/.test(sql)) reads.push(sql)
+    }
+    yield* s.resume.pipe(Effect.ensuring(Effect.sync(() => (observeQuery = undefined))))
+
+    expect(s.requests).toHaveLength(1)
+    expect(reads).toHaveLength(3)
   })
 
   scenario("does not automatically replace an existing session title", function* (s) {

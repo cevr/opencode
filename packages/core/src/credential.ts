@@ -11,6 +11,7 @@ import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { EffectFlock } from "@opencode/util/effect-flock"
 import { CredentialTable } from "./credential/sql.js"
 import { ErrorSummary } from "./util/error-summary.js"
+import { StepReads } from "./step-reads.js"
 
 export const ID = Credential.ID
 export type ID = Credential.ID
@@ -114,6 +115,9 @@ const layer = Layer.effect(
         .orderBy(asc(CredentialTable.active), asc(CredentialTable.time_created), asc(CredentialTable.id))
         .all()
         .pipe(Effect.orDie, Effect.map(storedRows))
+    // Fork (Step reads): a Step's preparation reads the saved credentials once; a write here reads them again.
+    const all = () => StepReads.read("credential", rows())
+    const written = <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.ensuring(effect, StepReads.forget("credential"))
     type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0]
     const currentActive = (tx: Transaction, integrationID: Integration.ID) =>
       tx
@@ -182,7 +186,7 @@ const layer = Layer.effect(
           }),
         ),
       ),
-      all: () => rows(),
+      all,
       list: Effect.fn("Credential.list")((integrationID) => rows(eq(CredentialTable.integration_id, integrationID))),
       get: Effect.fn("Credential.get")(function* (id) {
         const row = yield* db.select().from(CredentialTable).where(eq(CredentialTable.id, id)).get().pipe(Effect.orDie)
@@ -241,7 +245,7 @@ const layer = Layer.effect(
             { global: true },
           )
         return credential
-      }),
+      }, written),
       activate: Effect.fn("Credential.activate")(function* (id) {
         const integrationID = yield* db
           .transaction((tx) =>
@@ -259,7 +263,7 @@ const layer = Layer.effect(
           yield* Effect.logInfo("credential activated", { integrationID, credentialID: id })
           yield* bus.publish(Event.Switched, { integrationID, credentialID: id }, { global: true })
         }
-      }),
+      }, written),
       update: Effect.fn("Credential.update")(function* (id, updates) {
         if (updates.label === undefined && updates.value === undefined) return
         const credential = yield* db
@@ -296,7 +300,7 @@ const layer = Layer.effect(
             { integrationID: credential.integrationID, credentialID: id },
             { global: true },
           )
-      }),
+      }, written),
       remove: Effect.fn("Credential.remove")(function* (id) {
         const removed = yield* db
           .transaction((tx) =>
@@ -341,7 +345,7 @@ const layer = Layer.effect(
             { integrationID: removed.integrationID, credentialID: removed.credentialID },
             { global: true },
           )
-      }),
+      }, written),
     })
     return service
   }),

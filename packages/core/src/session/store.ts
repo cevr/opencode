@@ -16,6 +16,7 @@ import { Session } from "@opencode/schema/session"
 import { SessionMessageTable, SessionPartTable, SessionTable } from "./sql.js"
 import { SessionInbox } from "./inbox.js"
 import { fromRow } from "./info.js"
+import { StepReads } from "../step-reads.js"
 import { SessionOutline } from "./outline.js"
 import { LiveText } from "./runner/live-text.js"
 import { LiveToolMetadata } from "./runner/live-tool-metadata.js"
@@ -184,10 +185,20 @@ const layer = Layer.effect(
       db.select().from(SessionMessageTable).where(eq(SessionMessageTable.id, messageID)).get().pipe(Effect.orDie)
 
     return Service.of({
-      get: Effect.fnUntraced(function* (sessionID) {
-        const row = yield* db.select().from(SessionTable).where(eq(SessionTable.id, sessionID)).get().pipe(Effect.orDie)
-        return row ? fromRow(row) : undefined
-      }),
+      // Fork (Step reads): a Step's preparation reads its Session once.
+      get: (sessionID) =>
+        StepReads.read(
+          `session:${sessionID}`,
+          db
+            .select()
+            .from(SessionTable)
+            .where(eq(SessionTable.id, sessionID))
+            .get()
+            .pipe(
+              Effect.orDie,
+              Effect.map((row) => (row ? fromRow(row) : undefined)),
+            ),
+        ),
       list: Effect.fn("SessionStore.list")(function* (input = {}) {
         const direction = input.anchor?.direction ?? "next"
         const requestedOrder = input.order ?? "desc"
