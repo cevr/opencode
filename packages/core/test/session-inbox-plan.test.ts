@@ -42,17 +42,6 @@ describe("SessionInbox.plan", () => {
     expect(SessionInbox.isBackground(undefined, undefined)).toBe(false)
   })
 
-  // Fork (user first): the user's steers go alone, ahead of other steers admitted before them; those go next.
-  test("a user's steers go alone, ahead of other steers admitted before them", () => {
-    const pending = [synthetic("b", "steer"), prompt("a", "steer"), synthetic("c", "steer"), prompt("d", "steer")]
-    for (const reach of reaches)
-      expect(SessionInbox.plan(pending, reach)).toEqual({ _tag: "Promote", items: [prompt("a", "steer"), prompt("d", "steer")] })
-    expect(SessionInbox.plan([synthetic("b", "steer"), synthetic("c", "steer")], "steer")).toEqual({
-      _tag: "Promote",
-      items: [synthetic("b", "steer"), synthetic("c", "steer")],
-    })
-  })
-
   test("a steered compaction goes ahead of earlier steered prompts", () => {
     const pending = [prompt("a", "steer"), compaction("c", "steer"), prompt("b", "steer")]
     for (const reach of reaches)

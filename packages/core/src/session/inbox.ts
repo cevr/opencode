@@ -586,11 +586,7 @@ export function plan(all: ReadonlyArray<Promotion>, reach: Reach): Boundary {
   // compact before promoting even earlier steers so their text stays verbatim after the checkpoint,
   // not inside its summary.
   if (control && (prompts.length === 0 || control.type === "compaction")) return { _tag: "Control", item: control }
-  if (Array.isReadonlyArrayNonEmpty(prompts)) {
-    // Fork (user first): the user's steers go alone, ahead of other steers admitted before them; those go next.
-    const users = prompts.filter((item) => item.type === "user")
-    return { _tag: "Promote", items: Array.isReadonlyArrayNonEmpty(users) ? users : prompts }
-  }
+  if (Array.isReadonlyArrayNonEmpty(prompts)) return { _tag: "Promote", items: prompts }
   const queued = pending.find((item) => item.delivery === "queue")
   if (!queued) return { _tag: "Empty" }
   if (isPrompt(queued)) return reach === "input" ? { _tag: "Promote", items: [queued] } : { _tag: "Parked" }
@@ -924,7 +920,13 @@ const digestQueued = Effect.fn("SessionInbox.digestQueued")(function* (
     },
   })
   const woke = rows.slice(0, take).some((row) => row.wake_on_restart)
-  if (woke) yield* db.update(SessionInboxTable).set({ wake_on_restart: true }).where(eq(SessionInboxTable.id, id)).run().pipe(Effect.orDie)
+  if (woke)
+    yield* db
+      .update(SessionInboxTable)
+      .set({ wake_on_restart: true })
+      .where(eq(SessionInboxTable.id, id))
+      .run()
+      .pipe(Effect.orDie)
   for (const item of merging) yield* bus.publish(SessionEvent.InboxCancelled, { sessionID, inboxID: item.id })
   const merged = yield* db
     .select({ id: SessionInboxTable.id })
@@ -946,15 +948,19 @@ const digestQueued = Effect.fn("SessionInbox.digestQueued")(function* (
 export const backgroundDelivery = (session: { readonly parentID?: unknown }): Delivery =>
   session.parentID ? "steer" : "queue"
 
-/** Fork (root turn stays short): the sources whose messages are background results, and the plugins' marker. */
-const BACKGROUND_SOURCES: ReadonlySet<string> = new Set(["shell", "job", "media"])
+/**
+ * Fork (root turn stays short): whether a message is a background result: a shell's, a job's or a media request's end
+ * (by its source), or a plugin's notice marked `metadata.background`. A predicate, not a module-level collection
+ * (test/session-admission-memory.test.ts).
+ */
 export const isBackground = (source: string | undefined, metadata: Record<string, unknown> | undefined) =>
-  (source !== undefined && BACKGROUND_SOURCES.has(source)) || metadata?.background === true
+  source === "shell" || source === "job" || source === "media" || metadata?.background === true
 
 /** Fork (user first): how many inputs other than the user's prompts wait, a held notice not counted. */
 export const waitingInputs = Effect.fn("SessionInbox.waitingInputs")(function* (
   db: DatabaseService,
   sessionID: SessionSchema.ID,
 ) {
-  return (yield* pending(db, sessionID)).filter((item) => !isHeld(item) && isPrompt(item) && item.type !== "user").length
+  return (yield* pending(db, sessionID)).filter((item) => !isHeld(item) && isPrompt(item) && item.type !== "user")
+    .length
 })

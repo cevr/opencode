@@ -1472,7 +1472,9 @@ describe("Session.prompt", () => {
       expect(yield* SessionInbox.promote(db, bus, sessionID, "input", hooks)).toBe(1)
       expect(offered).toEqual([{ kind: "synthetic", texts: ["result one", "result two", "result three"] }])
       const messages = yield* session.messages({ sessionID, order: "asc" })
-      expect(messages).toMatchObject([{ type: "synthetic", text: "DIGEST of one and two", metadata: { digest: ids.slice(0, 2) } }])
+      expect(messages).toMatchObject([
+        { type: "synthetic", text: "DIGEST of one and two", metadata: { digest: ids.slice(0, 2) } },
+      ])
       // The third waits for the next turn.
       expect(yield* SessionInbox.has(db, sessionID, "queue")).toBe(true)
     }),
@@ -1498,13 +1500,12 @@ describe("Session.prompt", () => {
       })
 
       yield* SessionInbox.promote(db, bus, sessionID, "steer")
-      // Fork (user first): the user's steers go alone, ahead of the synthetic steer between them; it goes next.
-      const texts = Effect.map(session.messages({ sessionID, order: "asc" }), (messages) =>
-        messages.map((message) => (message.type === "user" || message.type === "synthetic" ? message.text : message.type)),
-      )
-      expect(yield* texts).toEqual(["First prompt", "Second prompt"])
-      yield* SessionInbox.promote(db, bus, sessionID, "steer")
-      expect(yield* texts).toEqual(["First prompt", "Second prompt", "Background completion"])
+
+      expect(
+        (yield* session.messages({ sessionID, order: "asc" })).map((message) =>
+          message.type === "user" || message.type === "synthetic" ? message.text : message.type,
+        ),
+      ).toEqual(["First prompt", "Background completion", "Second prompt"])
     }),
   )
 })
