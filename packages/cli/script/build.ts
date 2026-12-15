@@ -218,9 +218,12 @@ export default { path: file, sha256: ${JSON.stringify(ripgrep.sha256)} }`
     ],
     external: ["node-gyp"],
     format: "esm",
-    minify: true,
+    // Identifiers stay unmangled and the source map is embedded (external also writes the .map files beside the
+    // binary), so a CPU profile of the release binary names each frame's function and source file:line
+    // (script/profile-names.ts). Measured within noise on start time and request throughput.
+    minify: { whitespace: true, syntax: true, identifiers: false },
     bytecode: true,
-    sourcemap: Script.channel === "dev" || Script.channel === "local" ? "inline" : "none",
+    sourcemap: Script.channel === "dev" || Script.channel === "local" ? "inline" : "external",
     splitting: true,
     compile: {
       autoloadBunfig: false,
