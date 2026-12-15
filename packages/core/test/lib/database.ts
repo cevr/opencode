@@ -40,12 +40,39 @@ export const client: Layer.Layer<SqlClient.SqlClient> = Layer.effect(
 /** A closed Database.Service over a private copy of the migrated template with production pragmas applied. */
 export const layer: Layer.Layer<Database.Service> = Database.layerFromClient.pipe(Layer.provide([client, emptyGlobal]))
 
+/** Called with each statement's SQL and the rows it returned, for tests that count what a read costs. */
+export type Counter = (sql: string, rows: number) => void
+
+/** {@link layer}, reporting every statement's rows to `count`. */
+export const counted = (count: Counter): Layer.Layer<Database.Service> =>
+  Database.layerFromClient.pipe(
+    Layer.provide([
+      Layer.effect(
+        SqlClient.SqlClient,
+        Effect.flatMap(template, (bytes) => make(Sqlite.deserialize(bytes), count)),
+      ).pipe(Layer.provide(Reactivity.layer)),
+      emptyGlobal,
+    ]),
+  )
+
+/** A Database.Service on its own connection to `filename`, as a second process would open it. */
+export const file = (filename: string): Layer.Layer<Database.Service> =>
+  Database.layerFromClient.pipe(
+    Layer.provide([
+      Layer.effect(
+        SqlClient.SqlClient,
+        Effect.suspend(() => make(new Sqlite(filename))),
+      ).pipe(Layer.provide(Reactivity.layer)),
+      emptyGlobal,
+    ]),
+  )
+
 /** Use the template copy wherever a graph asks for Database.node. */
 export const replacement = Database.node.replace(layer)
 
 // The SqliteClient from @effect/sql-sqlite-bun only opens filenames, so this is its client over a Database we
 // already hold: one connection, serialized through makeSqliteAcquirers, with BEGIN IMMEDIATE transactions.
-function make(database: Sqlite) {
+function make(database: Sqlite, count?: Counter) {
   return Effect.gen(function* () {
     yield* Effect.addFinalizer(() => Effect.sync(() => database.close()))
     const prepare = (sql: string, safe: boolean) =>
@@ -60,10 +87,14 @@ function make(database: Sqlite) {
             }),
         }),
       )
+    const counting = <A extends ReadonlyArray<unknown>>(sql: string, rows: A) => {
+      count?.(sql, rows.length)
+      return rows
+    }
     const all = (sql: string, params: ReadonlyArray<unknown>) =>
-      run("execute", (safe) => prepare(sql, safe).all(...(params as SQLQueryBindings[])))
+      run("execute", (safe) => counting(sql, prepare(sql, safe).all(...(params as SQLQueryBindings[]))))
     const values = (sql: string, params: ReadonlyArray<unknown>) =>
-      run("executeValues", (safe) => prepare(sql, safe).values(...(params as SQLQueryBindings[])))
+      run("executeValues", (safe) => counting(sql, prepare(sql, safe).values(...(params as SQLQueryBindings[]))))
     const connection: SqlConnection.Connection = {
       execute: (sql, params, transformRows) =>
         transformRows ? Effect.map(all(sql, params), transformRows) : all(sql, params),

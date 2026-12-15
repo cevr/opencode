@@ -13,6 +13,7 @@ import type { SessionSchema } from "./schema.js"
 import { Instructions } from "../instructions/index.js"
 import { InstructionState } from "./instruction-state.js"
 import { SessionBlob } from "./blob.js"
+import { SessionHistoryCache } from "./history-cache.js"
 import { SessionRecentText } from "./recent-text.js"
 import { SessionMessageTable, SessionPartTable } from "./sql.js"
 import { SessionStored } from "./stored.js"
@@ -237,30 +238,12 @@ export const decodeMessageRowsWithRefs = Effect.fnUntraced(function* (
   )
 })
 
-const messageEntries = Effect.fnUntraced(function* (
+const decodeEntries = Effect.fnUntraced(function* (
   db: DatabaseService,
-  sessionID: SessionSchema.ID,
-  boundary: Boundary,
-  before?: number,
-): Effect.fn.Return<
-  ReadonlyArray<{ readonly seq: number; readonly message: SessionMessage.Info }>,
-  MessageDecodeError
-> {
-  const compaction = yield* latestCompaction(db, sessionID, boundary, before)
-  const rows = yield* db
-    .select()
-    .from(SessionMessageTable)
-    .where(
-      and(
-        eq(SessionMessageTable.session_id, sessionID),
-        compaction ? gte(SessionMessageTable.seq, compaction.seq) : undefined,
-      ),
-    )
-    .orderBy(asc(SessionMessageTable.seq))
-    .all()
-    .pipe(Effect.orDie)
+  rows: ReadonlyArray<typeof SessionMessageTable.$inferSelect>,
+) {
   const stored = yield* withParts(db, rows)
-  const decoded = yield* Effect.forEach(
+  return yield* Effect.forEach(
     yield* SessionBlob.hydrate(db, stored),
     (row, index) =>
       decodeMessageRow(row).pipe(
@@ -271,6 +254,20 @@ const messageEntries = Effect.fnUntraced(function* (
       ),
     { concurrency: 1 },
   )
+})
+
+const messageEntries = Effect.fnUntraced(function* (
+  db: DatabaseService,
+  sessionID: SessionSchema.ID,
+  boundary: Boundary,
+  before?: number,
+): Effect.fn.Return<
+  ReadonlyArray<{ readonly seq: number; readonly message: SessionMessage.Info }>,
+  MessageDecodeError
+> {
+  const compaction = yield* latestCompaction(db, sessionID, boundary, before)
+  // Fork (history decoded once): only rows written since this connection last read the session are decoded again.
+  const decoded = yield* SessionHistoryCache.entries(db, sessionID, compaction?.seq, (rows) => decodeEntries(db, rows))
   // A window that cannot replay leaves nothing to start from, so read from the compaction before it.
   const start = decoded[0]
   if (compaction && start && !replayable(start.message, boundary))
