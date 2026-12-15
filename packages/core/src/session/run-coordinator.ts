@@ -47,6 +47,12 @@ type Execution<E, Reason> = {
   pendingWake?: Promotable
   stopping: boolean
   interruptionReason?: Reason
+  /** Fork (turn ends when the model stops): a drain ended the turn, so this execution ends there. */
+  ended?: boolean
+  /** Fork (turn ends when the model stops): a successor still asking whether anything wakes it. */
+  probing?: boolean
+  /** Fork (turn ends when the model stops): a `run` joined the probing successor: it drains forced. */
+  forced?: boolean
 }
 
 /**
@@ -61,7 +67,13 @@ type Execution<E, Reason> = {
  * ```
  */
 export const make = <Key, E, Reason = never>(options: {
-  readonly drain: (key: Key, force: boolean, scope: Promotable, continued: boolean) => Effect.Effect<void, E>
+  /**
+   * Fork (turn ends when the model stops): a drain that answers `true` ended a turn, and the execution ends with it,
+   * though its doorbell rang: the next turn is a successor execution, started only when `ready` says input waits that
+   * should start one.
+   */
+  readonly drain: (key: Key, force: boolean, scope: Promotable, continued: boolean) => Effect.Effect<unknown, E>
+  readonly ready?: (key: Key) => Effect.Effect<boolean>
   /** Runs once when a process-local busy period begins, before its first drain. */
   readonly started?: (key: Key) => Effect.Effect<void>
   /**
@@ -81,8 +93,12 @@ export const make = <Key, E, Reason = never>(options: {
       continued: boolean,
     ): Effect.Effect<void, E> =>
       Effect.suspend(() => options.drain(key, force, execution.scope, continued)).pipe(
-        Effect.andThen(
+        Effect.flatMap((ended) =>
           Effect.suspend(() => {
+            if (ended === true) {
+              execution.ended = true
+              return Effect.void
+            }
             if (execution.stopping || execution.pendingWake === undefined) return Effect.void
             execution.scope = execution.pendingWake
             execution.pendingWake = undefined
@@ -92,26 +108,67 @@ export const make = <Key, E, Reason = never>(options: {
         ),
       )
 
-    const start = (key: Key, force: boolean, scope: Promotable, continued = false) => {
+    const start = (key: Key, force: boolean, scope: Promotable, continued = false, probe = false) => {
       const execution: Execution<E, Reason> = {
         done: Deferred.makeUnsafe<void, E>(),
         scope,
         stopping: false,
+        probing: probe,
       }
       executions.set(key, execution)
+      // Fork (turn ends when the model stops): a successor asks whether input waits that should start a turn, again
+      // while a wake rings during the asking; with none it leaves no trace (no started or settled hook).
+      const ask: Effect.Effect<boolean> = Effect.suspend(() => options.ready?.(key) ?? Effect.succeed(true)).pipe(
+        Effect.flatMap((ready) =>
+          Effect.suspend(() => {
+            if (ready || execution.stopping) return Effect.succeed(ready)
+            if (execution.pendingWake === undefined && !execution.forced) return Effect.succeed(false)
+            execution.pendingWake = undefined
+            return execution.forced ? Effect.succeed(true) : ask
+          }),
+        ),
+      )
+      // An execution that begins (not a probe that found nothing) runs the started and settled hooks, as before.
+      let begun = !probe
+      const asked = probe
+        ? ask.pipe(
+            Effect.map((ready) => {
+              execution.probing = false
+              begun = ready && !execution.stopping
+              return begun
+            }),
+          )
+        : Effect.succeed(true)
       // The leading yield lets `owner` be assigned before the drain can settle, and keeps
       // failing self-waking executions from growing the stack across successor starts.
       // Drains start one tick after wake; callers observe progress through events or run.
       execution.owner = fork(
         Effect.yieldNow.pipe(
-          Effect.andThen(Effect.uninterruptible(options.started?.(key) ?? Effect.void)),
-          Effect.andThen(loop(key, execution, force, continued)),
+          Effect.andThen(asked),
+          Effect.flatMap((go) =>
+            go
+              ? Effect.uninterruptible(options.started?.(key) ?? Effect.void).pipe(
+                  Effect.andThen(
+                    Effect.suspend(() => loop(key, execution, force || execution.forced === true, continued)),
+                  ),
+                )
+              : Effect.void,
+          ),
+          Effect.onExit((exit) =>
+            Effect.suspend(() => {
+              execution.owner = undefined
+              if (begun) return options.settled?.(key, exit, execution.interruptionReason) ?? Effect.void
+              return Effect.void
+            }),
+          ),
           Effect.onExit((exit) =>
             Effect.sync(() => {
-              execution.owner = undefined
-            }).pipe(Effect.andThen(options.settled?.(key, exit, execution.interruptionReason) ?? Effect.void)),
+              if (begun) return settle(key, execution, exit)
+              execution.probing = false
+              if (executions.get(key) === execution) executions.delete(key)
+              Deferred.doneUnsafe(execution.done, Exit.void)
+            }),
           ),
-          Effect.onExit((exit) => Effect.sync(() => settle(key, execution, exit))),
           Effect.exit,
           Effect.asVoid,
         ),
@@ -122,7 +179,9 @@ export const make = <Key, E, Reason = never>(options: {
     // A doorbell that survives the execution loop (rung after the loop decided to end, or
     // during failure or interruption cleanup) starts a fresh execution for the remaining work.
     const settle = (key: Key, execution: Execution<E, Reason>, exit: Exit.Exit<void, E>) => {
-      if (execution.pendingWake) start(key, false, execution.pendingWake)
+      if (execution.pendingWake) start(key, false, execution.pendingWake, false, execution.ended === true)
+      // Fork (turn ends when the model stops): input left waiting at the turn's end starts the next turn, rung or not.
+      else if (execution.ended === true && Exit.isSuccess(exit)) start(key, false, "input", false, true)
       else executions.delete(key)
       Deferred.doneUnsafe(execution.done, exit)
     }
@@ -133,6 +192,11 @@ export const make = <Key, E, Reason = never>(options: {
       Effect.suspend(() => {
         const execution = executions.get(key)
         if (execution !== undefined) {
+          // Fork (turn ends when the model stops): a probing successor runs for this caller, forced as `run` is.
+          if (execution.probing) {
+            execution.forced = true
+            return Deferred.await(execution.done)
+          }
           // A stopping execution refuses joiners, and so does one whose drains already ended: its settled hook has
           // decided and reported its outcome without this caller's work. Wait it out, then run fresh, joining the
           // successor a late doorbell starts.

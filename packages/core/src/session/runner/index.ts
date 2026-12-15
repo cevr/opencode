@@ -29,6 +29,8 @@ export type Position =
 
 export type DrainResult = Data.TaggedEnum<{
   Complete: {}
+  /** Fork (turn ends when the model stops): a root's model stopped; its execution ends, the next turn is a new one. */
+  TurnEnded: {}
   Moved: { readonly at: Position }
   Reloaded: { readonly at: Position }
 }>
