@@ -111,7 +111,14 @@ export const deliver = Effect.fnUntraced(function* <E>(
       `kind="subagent" sessionID="${recovery.childSessionID}" state="${state}" description="${recovery.description}"`,
       formatted,
     ),
-    metadata: { source: "subagent", childID: recovery.childSessionID, agent: recovery.agent, state: input.status },
+    // Fork (root turn stays short): a background result (SessionInbox.backgroundDelivery decides its delivery).
+    metadata: {
+      source: "subagent",
+      childID: recovery.childSessionID,
+      agent: recovery.agent,
+      state: input.status,
+      background: true,
+    },
   })
   if (input.notificationID) yield* jobs.completeBackground(input.notificationID, recovery.parentSessionID)
 })

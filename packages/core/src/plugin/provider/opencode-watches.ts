@@ -175,8 +175,8 @@ export const make = Effect.fnUntraced(function* (ctx: Context, http: HttpClient.
         description:
           (events.length === 1 ? title(events[0]) : `${title(events[0])} and ${events.length - 1} more`) +
           (paused ? " (further updates wait for your next prompt)" : ""),
-        metadata: { source: "console.watch", events: ids },
-        delivery: "steer",
+        // Fork (root turn stays short): a background result: the host decides its delivery (waits for a root's turn).
+        metadata: { source: "console.watch", events: ids, background: true },
         resume,
       })
       .pipe(

@@ -138,6 +138,12 @@ const layer = Layer.effect(
         return DrainResult.Complete()
       // A control can take over a boundary after its step hook ran; the rerun isn't the first step again.
       let hooked = false
+      // Fork (turn ends when the model stops): a root session (no parent) ends its execution with each turn.
+      const root = (yield* store.get(sessionID))?.parentID === undefined
+      // Whether this drain ran a step: a move's destination drain, which ran none, still takes what waits.
+      let stepped = false
+      // Whether an idle hook kept this execution working past its turn's end, until the next step runs.
+      let kept = false
       yield* plugins.awaitActivation
       // Fork (wake hook): before anything is delivered or loaded, so what a hook changes (the Session's model) holds for
       // the whole turn.
@@ -256,6 +262,28 @@ const layer = Layer.effect(
                 if (at._tag === "Fresh") at = { _tag: "Fresh", forced: false }
                 continue
               }
+              // Fork (turn ends when the model stops): a root's turn ends when its model stops, whatever waits: the
+              // execution ends (its idle marker), and what waits starts the next turn as a new one (the coordinator's
+              // successor). A subagent's turn takes what waits, as before.
+              // (A drain that ran no step, as a move's destination, still takes what waits: its turn ended before it.)
+              // Queued input (Parked, for a steer-scoped drain) ends it too, rather than the execution's doorbell taking it.
+              if (at._tag === "BetweenTurns" && stepped && root && !kept) {
+                const waited = yield* SessionInbox.has(db, sessionID, "input")
+                yield* restore(
+                  SessionBackground.outstanding(jobs, store, sessionID).pipe(
+                    Effect.flatMap((background) =>
+                      hooks.trigger("session", "experimental.idle", { sessionID, background }),
+                    ),
+                  ),
+                )
+                // Input the idle hook admitted (a plugin keeping the session working, as the goal plugin does) goes on in
+                // this execution, as before: the plugin chose to keep it working.
+                if (!waited && (yield* SessionInbox.has(db, sessionID, "input"))) {
+                  kept = true
+                  continue
+                }
+                return DrainResult.TurnEnded()
+              }
               if ((at._tag === "BetweenTurns" || (at._tag === "Fresh" && !at.forced)) && pending._tag !== "Promote") {
                 // Control-only drains such as a manual compaction never ran the model, so they skip the hook.
                 if (pending._tag === "Parked" || at._tag !== "BetweenTurns") return DrainResult.Complete()
@@ -276,17 +304,19 @@ const layer = Layer.effect(
                 Effect.gen(function* () {
                   const state = yield* begin
                   const selected = yield* prepareContext(sessionID, state.route)
+                  const scope = entering && at._tag !== "Continue" ? promotable : "steer"
                   // Before the prompt this step delivers, so taking back an interrupted prompt still finds it unanswered.
                   yield* recordStep(
                     sessionID,
                     !hooked && (at._tag === "Fresh" || (at._tag === "BetweenTurns" && !steered)),
+                    yield* delivers(sessionID, scope),
                   )
                   hooked = true
                   // Delivery re-plans after preparation; only a fresh turn's entry may take a queued prompt.
                   // Fork (held notices): a boundary outside a running turn starts one; held notices ride with it.
                   const promoted = yield* inbox.promote(
                     sessionID,
-                    entering && at._tag !== "Continue" ? promotable : "steer",
+                    scope,
                     hooks,
                     at._tag !== "Continue",
                   )
@@ -354,6 +384,8 @@ const layer = Layer.effect(
         step++
         at = continuing ? { _tag: "Continue", step } : { _tag: "BetweenTurns" }
         entering = false
+        stepped = true
+        kept = false
       }
     })
 
@@ -366,8 +398,12 @@ const layer = Layer.effect(
       )
 
     // Hook output is context, not input: written straight to history, so it never wakes the session or counts as a prompt.
-    const recordStep = Effect.fn("SessionRunner.recordStep")(function* (sessionID: SessionSchema.ID, first: boolean) {
-      const event = yield* hooks.trigger("session", "experimental.step", { sessionID, first, messages: [] })
+    const recordStep = Effect.fn("SessionRunner.recordStep")(function* (
+      sessionID: SessionSchema.ID,
+      first: boolean,
+      delivers?: { readonly user: boolean; readonly waiting: number },
+    ) {
+      const event = yield* hooks.trigger("session", "experimental.step", { sessionID, first, delivers, messages: [] })
       yield* Effect.forEach(event.messages, (item) =>
         bus.publish(SessionEvent.Synthetic, {
           sessionID,
@@ -377,6 +413,16 @@ const layer = Layer.effect(
         }),
       )
       return event.messages.length > 0
+    })
+
+    // Fork (user first): what the boundary at `scope` is about to deliver, for the step hook: whether a user's prompt, and
+    // how many other inputs stay waiting behind it.
+    const delivers = Effect.fn("SessionRunner.delivers")(function* (sessionID: SessionSchema.ID, scope: SessionInbox.Promotable) {
+      const next = yield* SessionInbox.boundary(db, sessionID, scope)
+      const taken = next._tag === "Promote" ? next.items : []
+      const waiting =
+        (yield* SessionInbox.waitingInputs(db, sessionID)) - taken.filter((item) => item.type !== "user").length
+      return { user: taken.some((item) => item.type === "user"), waiting: Math.max(0, waiting) }
     })
 
     const prepareContext = Effect.fn("SessionRunner.prepareContext")(function* (

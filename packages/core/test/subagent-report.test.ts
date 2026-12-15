@@ -80,7 +80,7 @@ describe("SubagentReport settlement", () => {
             ].join("\n"),
             metadata: { source: "subagent", childID: child, agent: "explore", state: "completed" },
           },
-          delivery: "steer",
+          delivery: "queue",
         },
       ])
     }),

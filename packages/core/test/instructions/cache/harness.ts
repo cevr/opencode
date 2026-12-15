@@ -782,10 +782,18 @@ export class App {
         const drain = (
           sessionID: Session.ID,
           at: SessionRunner.Position,
-        ): Effect.Effect<void, SessionRunner.RunError> =>
+        ): Effect.Effect<boolean, SessionRunner.RunError> =>
           runner
             .drain({ sessionID, at })
-            .pipe(Effect.flatMap((result) => (result._tag === "Complete" ? Effect.void : drain(sessionID, result.at))))
+            .pipe(
+              Effect.flatMap((result) =>
+                result._tag === "Complete"
+                  ? Effect.succeed(false)
+                  : result._tag === "TurnEnded"
+                    ? Effect.succeed(true)
+                    : drain(sessionID, result.at),
+              ),
+            )
         const coordinator = yield* SessionRunCoordinator.make<Session.ID, SessionRunner.RunError, "user">({
           drain: (sessionID, force) => drain(sessionID, { _tag: "Fresh", forced: force }),
           settled: () => Effect.void,

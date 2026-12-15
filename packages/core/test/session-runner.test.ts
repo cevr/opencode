@@ -509,21 +509,29 @@ const layer = Layer.unwrap(
           sessionID: Session.ID,
           at: SessionRunner.Position,
           stopReason: ((reason: "user") => Effect.Effect<void>) | undefined,
-        ): Effect.Effect<void, SessionRunner.RunError> {
+        ): Effect.Effect<boolean, SessionRunner.RunError> {
           return sessionRunner
             .drain({ sessionID, at, stopReason })
             .pipe(
               Effect.flatMap((result) =>
-                result._tag === "Complete" ? Effect.void : drain(sessionID, result.at, stopReason),
+                result._tag === "Complete"
+                  ? Effect.succeed(false)
+                  : result._tag === "TurnEnded"
+                    ? Effect.succeed(true)
+                    : drain(sessionID, result.at, stopReason),
               ),
             )
         }
+        // The graph's one test database (layers are shared by reference within a build).
+        const inboxDb = (yield* Database.Service).db
         let coordinator: SessionRunCoordinator.Coordinator<Session.ID, SessionRunner.RunError, "user">
         coordinator = yield* SessionRunCoordinator.make<Session.ID, SessionRunner.RunError, "user">({
           drain: (sessionID, force) =>
             drain(sessionID, { _tag: "Fresh", forced: force }, (reason) =>
               coordinator.interrupt(sessionID, reason).pipe(Effect.asVoid),
             ),
+          // As the execution's: a root's next turn starts only on input that should start one.
+          ready: (sessionID) => SessionInbox.has(inboxDb, sessionID, "input"),
           settled: (sessionID, exit, reason) =>
             Effect.sync(() => void state.settlements.push({ sessionID, exit, reason })),
         })
@@ -541,6 +549,7 @@ const layer = Layer.unwrap(
       }),
     ).pipe(
       Layer.provide(runnerLayer),
+      Layer.provide(TestDatabase.layer),
       Layer.provide(
         Layer.succeed(
           Tracer.Tracer,
@@ -659,7 +668,9 @@ const setup = Effect.gen(function* () {
   const llm = yield* TestLLM.Test
   const requests = yield* LLMRequests
   const admit = (text: string) => session.prompt({ sessionID, text, resume: false })
-  const resume = session.resume(sessionID)
+  // Fork (turn ends when the model stops): a root's next turns run as successor executions; a resume waits them out.
+  const execution = yield* SessionExecution.Service
+  const resume = session.resume(sessionID).pipe(Effect.andThen(execution.awaitIdle(sessionID)))
   return Object.assign(state, {
     db,
     bus,
@@ -688,6 +699,22 @@ const setup = Effect.gen(function* () {
 })
 
 type Scenario = Effect.Success<typeof setup>
+
+/**
+ * Fork (turn ends when the model stops): a root's drain ends with its turn; the coordinator starts the next turn as a
+ * new execution. A test that drives the runner directly drains on, as that successor would, until no turn ends.
+ */
+const drainTurns = (
+  runner: SessionRunner.Interface,
+  input: Parameters<SessionRunner.Interface["drain"]>[0],
+): Effect.Effect<SessionRunner.DrainResult, SessionRunner.RunError> =>
+  runner
+    .drain(input)
+    .pipe(
+      Effect.flatMap((result) =>
+        result._tag === "TurnEnded" ? drainTurns(runner, { sessionID: input.sessionID }) : Effect.succeed(result),
+      ),
+    )
 const scenario = (
   name: string,
   body: (s: Scenario) => Effect.gen.Return<void, unknown, Layer.Success<typeof layer> | Scope.Scope>,
@@ -3209,6 +3236,7 @@ describe("SessionRunnerLLM", () => {
     yield* s.llm.push(
       TestLLM.toolCall("call-active", "echo", { text: "active" }),
       TestLLM.text("Steer complete", "text-steer"),
+      TestLLM.text("Completion noted", "text-completion"),
       [StreamEvent.textDelta({ id: "summary", text: "## Objective\n- durable summary" })],
       TestLLM.text("Queue complete", "text-queue"),
     )
@@ -3233,10 +3261,12 @@ describe("SessionRunnerLLM", () => {
 
     yield* active.finish
 
-    expect(s.requests).toHaveLength(4)
+    // Fork (user first): the user's steer goes alone; the completion steered before... follows at the next step.
+    expect(s.requests).toHaveLength(5)
     expect(userTexts(s.requests[1])).toContain("Steer after compaction")
-    expect(userTexts(s.requests[1])).toContain("Completion after compaction")
-    expect(userTexts(s.requests[3])).toContain("Queue after compaction")
+    expect(userTexts(s.requests[1])).not.toContain("Completion after compaction")
+    expect(userTexts(s.requests[2])).toContain("Completion after compaction")
+    expect(userTexts(s.requests[4])).toContain("Queue after compaction")
     expect(yield* SessionInbox.find(s.db, first.id)).toBeUndefined()
     expect((yield* s.messages).find((message) => message.id === first.id)).toMatchObject({
       type: "compaction",
@@ -4563,7 +4593,7 @@ describe("SessionRunnerLLM", () => {
     if (moved._tag !== "Moved") throw new Error("Expected a Location handoff")
 
     yield* s.llm.push(TestLLM.text("Moved answer", "text-wake-stepped-after"))
-    yield* runner.drain({ sessionID, at: moved.at })
+    yield* drainTurns(runner, { sessionID, at: moved.at })
 
     expect(s.requests).toHaveLength(2)
     expect(userTexts(s.requests[1]!)).toContain("After moving")
@@ -4707,7 +4737,9 @@ describe("SessionRunnerLLM", () => {
     )
     yield* s.runPrompt("Recent exact request ".repeat(180))
 
-    expect(s.requests).toHaveLength(2)
+    // Fork (turn ends when the model stops): waiting out the turn lets the background summary it started (precompute)
+    // send its own requests; the steps are the two.
+    expect(s.requests.filter((request) => !JSON.stringify(request).includes("Update the existing checkpoint"))).toHaveLength(2)
     expect(firsts).toEqual([true, false])
     expect(JSON.stringify(s.requests[1].messages)).toContain("Reminder 2")
     expect((yield* store.context(sessionID)).map((message) => message.type)).toEqual([
@@ -5949,7 +5981,7 @@ describe("SessionRunnerLLM", () => {
         for (const text of ["A", "B", "C"])
           yield* s.session.prompt({ sessionID, text, delivery: "queue", resume: false })
         yield* s.llm.push(TestLLM.stop(), TestLLM.stop(), TestLLM.stop(), TestLLM.stop())
-        yield* runner.drain({ sessionID, at: { _tag: "Fresh", forced: false } })
+        yield* drainTurns(runner, { sessionID, at: { _tag: "Fresh", forced: false } })
 
         // The transcript lists the newest message first.
         const delivered = (yield* s.messages)
@@ -5996,7 +6028,7 @@ describe("SessionRunnerLLM", () => {
     yield* s.admit("A")
     yield* s.llm.push(TestLLM.stop(), TestLLM.stop(), TestLLM.stop())
     const stream = yield* s.llm.gate()
-    const run = yield* runner.drain({ sessionID }).pipe(Effect.forkChild)
+    const run = yield* drainTurns(runner, { sessionID }).pipe(Effect.forkChild)
     yield* stream.started
 
     yield* s.session.prompt({ sessionID, text: "B", delivery: "queue", resume: false })
@@ -6008,7 +6040,9 @@ describe("SessionRunnerLLM", () => {
     yield* stream.release
     yield* Fiber.join(run)
 
-    expect(s.requests.map(userTexts)).toEqual([["A"], ["A"], ["A", "B"]])
+    // Fork (turn ends when the model stops): the root's turn ends at A's stop; the next turn finds the steer cancelled
+    // and takes B, with no step for the cancelled steer.
+    expect(s.requests.map(userTexts)).toEqual([["A"], ["A", "B"]])
     expect((yield* s.messages).some((message) => message.id === steer.id)).toBe(false)
     expect(yield* s.inbox).toEqual([])
   })
@@ -6020,7 +6054,7 @@ describe("SessionRunnerLLM", () => {
     yield* s.admit("A")
     yield* s.llm.push(TestLLM.stop(), TestLLM.stop())
     const stream = yield* s.llm.gate()
-    const run = yield* runner.drain({ sessionID }).pipe(Effect.forkChild)
+    const run = yield* drainTurns(runner, { sessionID }).pipe(Effect.forkChild)
     yield* stream.started
 
     yield* s.sessionInbox.admit({
@@ -6039,11 +6073,12 @@ describe("SessionRunnerLLM", () => {
     })
     yield* stream.release
 
+    // Fork (turn ends when the model stops): the move is the next turn's, which starts fresh.
     expect({ result: yield* Fiber.join(run), location: (yield* s.session.get(sessionID)).location }).toEqual({
-      result: SessionRunner.DrainResult.Moved({ at: { _tag: "BetweenTurns" } }),
+      result: SessionRunner.DrainResult.Moved({ at: { _tag: "Fresh", forced: false } }),
       location,
     })
-    expect(s.requests.map(userTexts)).toEqual([["A"], ["A"]])
+    expect(s.requests.map(userTexts)).toEqual([["A"]])
     expect(s.closedTransports).toEqual([sessionID])
     expect(yield* recordedEventTypes(sessionID)).toContain(Bus.versionedType(SessionEvent.Moved.type, 1))
     expect(yield* s.inbox).toEqual([])
@@ -6101,6 +6136,60 @@ describe("SessionRunnerLLM", () => {
     expect(s.requests).toHaveLength(2)
     expect(userTexts(s.requests[0])).toEqual(["Interrupt current work"])
     expect(userTexts(s.requests[1])).toEqual(["Interrupt current work", "Steer after interrupt"])
+  })
+
+  // Fork (turn ends when the model stops): a background result reaches a root when its turn ends, as the next turn, and
+  // a subagent mid-turn, at its next step.
+  for (const child of [false, true])
+    scenario(
+      `delivers a background result ${child ? "to a subagent at its next step" : "to a root as its next turn"}`,
+      function* (s) {
+        if (child)
+          yield* s.db
+            .update(SessionTable)
+            .set({ parent_id: Session.ID.make("ses_runner_parent") })
+            .where(eq(SessionTable.id, sessionID))
+            .run()
+            .pipe(Effect.orDie)
+        const hooks = yield* PluginHooks.Service
+        const idles: Array<number> = []
+        yield* hooks.register("session", "experimental.idle", () => Effect.sync(() => idles.push(s.requests.length)))
+        yield* s.admit("Start")
+        yield* s.llm.push(
+          TestLLM.toolCall("call-echo", "echo", { text: "hello" }),
+          TestLLM.text("Done", "text-done"),
+          TestLLM.text("Read it", "text-read"),
+        )
+        const first = yield* s.resumePaused
+        yield* s.session.synthetic({
+          sessionID,
+          text: "RESULT-ONE",
+          source: "shell",
+          metadata: { source: "shell" },
+          resume: true,
+        })
+        yield* first.finish
+        const has = (index: number) => JSON.stringify(s.requests[index] ?? null).includes("RESULT-ONE")
+        if (child) {
+          expect([s.requests.length, has(1)]).toEqual([2, true])
+          expect(idles).toEqual([2])
+          return
+        }
+        expect([s.requests.length, has(1), has(2)]).toEqual([3, false, true])
+        // The first turn ended (its idle) before the result was read; the result started the next turn.
+        expect(idles).toEqual([2, 3])
+      },
+    )
+
+  // Fork (turn ends when the model stops): nothing waits forever: a background result for an idle root starts a turn.
+  scenario("starts a turn at once for a background result reaching an idle root", function* (s) {
+    const execution = yield* SessionExecution.Service
+    yield* s.llm.push(TestLLM.text("Read it", "text-read"))
+    yield* s.session.synthetic({ sessionID, text: "RESULT-IDLE", source: "shell", metadata: { source: "shell" }, resume: true })
+    yield* execution.awaitIdle(sessionID)
+    expect(s.requests).toHaveLength(1)
+    expect(JSON.stringify(s.requests[0])).toContain("RESULT-IDLE")
+    expect(yield* s.inbox).toEqual([])
   })
 
   scenario("promotes queued inputs one at a time in FIFO order", function* (s) {
@@ -6192,7 +6281,7 @@ describe("SessionRunnerLLM", () => {
   scenario("promotes steers before the next queued input", function* (s) {
     yield* s.admit("Start working")
 
-    yield* s.llm.push(TestLLM.stop(), TestLLM.stop(), TestLLM.stop(), TestLLM.stop())
+    yield* s.llm.push(TestLLM.stop(), TestLLM.stop(), TestLLM.stop(), TestLLM.stop(), TestLLM.stop())
     const firstStream = yield* s.llm.gate()
 
     const first = yield* s.resume.pipe(Effect.forkChild)
@@ -6211,7 +6300,8 @@ describe("SessionRunnerLLM", () => {
     yield* secondStream.release
     yield* Fiber.join(first)
 
-    expect(s.requests).toHaveLength(4)
+    // Fork (user first): the user's steers go alone; the background completion steered after them follows next.
+    expect(s.requests).toHaveLength(5)
     expect(userTexts(s.requests[0])).toEqual(["Start working"])
     expect(userTexts(s.requests[1])).toEqual(["Start working", "Queue first"])
     expect(userTexts(s.requests[2])).toEqual([
@@ -6219,9 +6309,15 @@ describe("SessionRunnerLLM", () => {
       "Queue first",
       "Steer before next queued input",
       "Also steer before next queued input",
-      "Background completion before next queued input",
     ])
     expect(userTexts(s.requests[3])).toEqual([
+      "Start working",
+      "Queue first",
+      "Steer before next queued input",
+      "Also steer before next queued input",
+      "Background completion before next queued input",
+    ])
+    expect(userTexts(s.requests[4])).toEqual([
       "Start working",
       "Queue first",
       "Steer before next queued input",

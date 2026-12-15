@@ -287,6 +287,7 @@ describe("SubagentTool", () => {
                 childID: outputSessionID(result.metadata),
                 agent: "reviewer",
                 state: "completed",
+                background: true,
               },
             }),
           ])

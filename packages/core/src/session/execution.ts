@@ -274,7 +274,7 @@ export const layer = Layer.effect(
       sessionID: SessionSchema.ID,
       at: SessionRunner.Position,
       promotable: SessionInbox.Promotable,
-    ): Effect.fn.Return<void, SessionRunner.RunError> {
+    ): Effect.fn.Return<boolean, SessionRunner.RunError> {
       const session = yield* store.get(sessionID)
       if (!session) return yield* Effect.die(new Error(`Session not found: ${sessionID}`))
       const result = yield* SessionRunner.Service.use((runner) =>
@@ -296,7 +296,8 @@ export const layer = Layer.effect(
         ),
       )
       return yield* SessionRunner.DrainResult.$match(result, {
-        Complete: () => Effect.void,
+        Complete: () => Effect.succeed(false),
+        TurnEnded: () => Effect.succeed(true),
         Moved: (result) => drain(sessionID, result.at, promotable),
         Reloaded: (result) => drain(sessionID, result.at, promotable),
       })
@@ -344,6 +345,9 @@ export const layer = Layer.effect(
             }),
           ),
         ),
+      // Fork (turn ends when the model stops): input left at a root's turn end starts its next turn, as the ended
+      // execution would have taken it.
+      ready: (sessionID) => SessionInbox.has(db, sessionID, "input"),
       // One terminal observation per busy period, covering every coalesced drain.
       settled: (sessionID, exit, reason) =>
         reportLifecycle(

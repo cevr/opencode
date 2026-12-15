@@ -289,9 +289,23 @@ export interface SessionIdle {
  */
 export interface SessionQueueDeliver {
   readonly sessionID: Session.ID
-  readonly prompts: ReadonlyArray<{ readonly id: SessionMessage.ID; readonly text: string }>
+  /**
+   * What the queue holds at its head: "user" prompts (as above), or "synthetic" messages, the background results
+   * (a subagent's report, a shell's end, a monitor's match, mail) that waited for the turn to end. For those, a
+   * `take` of n delivers the oldest n as one message: `text` when the hook sets it (a digest), else their texts
+   * joined by `separator`, described by `description`. The rest stay queued for the next turn.
+   */
+  readonly kind?: "user" | "synthetic"
+  readonly prompts: ReadonlyArray<{
+    readonly id: SessionMessage.ID
+    readonly text: string
+    readonly description?: string
+    readonly metadata?: Record<string, unknown>
+  }>
   take: number
   separator: string
+  text?: string
+  description?: string
 }
 
 /**
@@ -329,6 +343,11 @@ export interface SessionStep {
   readonly sessionID: Session.ID
   /** The first step since new input started work after the session went idle. */
   readonly first: boolean
+  /**
+   * What this step's boundary is about to deliver: whether a user's prompt, and how many inputs other than the user's prompts
+   * (background results, notices) stay waiting behind it. Absent where the host does not tell.
+   */
+  readonly delivers?: { readonly user: boolean; readonly waiting: number }
   /**
    * Messages recorded in history before the step, sent to the model as user messages. They skip the inbox, so they
    * never wake the Session or count as a prompt. Hidden from transcripts unless they have a `description`.

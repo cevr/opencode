@@ -177,6 +177,7 @@ export const make = (deps: Deps) => {
     const wakeParent = (id: SessionSchema.ID) =>
       deps.stopped(id).pipe(Effect.flatMap((held) => (held ? Effect.void : deps.wake(id))))
     const db = deps.db
+    const parentSession = yield* deps.store.get(parentID)
     const delivered = yield* SubagentCompletion.deliver(
       {
         synthetic: (notice) => {
@@ -200,7 +201,8 @@ export const make = (deps: Deps) => {
                 description: notice.description,
                 metadata: notice.metadata,
               }),
-              delivery: "steer",
+              // Fork (root turn stays short): a child's report waits for a root parent's turn to end.
+              delivery: parentSession ? SessionInbox.backgroundDelivery(parentSession) : "steer",
             },
             commit: decide,
           })
