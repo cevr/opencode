@@ -1,7 +1,7 @@
 export * as SessionHistoryCache from "./history-cache.js"
 
 import { and, asc, eq, gt, gte, inArray, sql, type SQL } from "drizzle-orm"
-import { Context, Effect } from "effect"
+import { Context, Data, Effect } from "effect"
 import { Database } from "../database/database.js"
 import { DatabaseBatch } from "../database/batch.js"
 import { managesTransactionsNatively } from "../database/drizzle/effect-sqlite/session.js"
@@ -24,6 +24,11 @@ type Decode = (rows: ReadonlyArray<Row>) => Effect.Effect<ReadonlyArray<Entry>, 
  *   and are never stored, so the database file and its schema do not change.
  * - A commit by any other connection (a CLI, another server) moves `PRAGMA data_version`, and the next read of every
  *   session decodes its rows again.
+ * - Only what this connection committed is trusted. Each time a session's rows are kept, a new mark is written to its
+ *   watch row, in the same transaction as the read; a rollback takes the mark back with the rows it saw, and the next
+ *   read finds the mark it holds missing and decodes the session again. TEMP objects created inside a transaction that
+ *   rolls back go with it too, so every read first asks `temp.sqlite_master` whether they are all there.
+ * - A statement of the cache's own that fails leaves the read to the uncached path, and the next read checks again.
  *
  * Bounded: at most {@link MaxSessions} sessions and {@link MaxRows} rows per connection, least recently read first out.
  * A session bigger than {@link MaxRows} is not kept. Durable Object SQLite, which rejects TEMP objects, is not cached.
@@ -42,6 +47,8 @@ interface Kept {
 }
 
 interface Session {
+  /** The mark written to this session's watch row with `rows`: if the row holds another, they were rolled back. */
+  mark: number
   /** Every row at or after this sequence is in `rows`. */
   from: number
   /** The connection's `data_version` before the rows were read. */
@@ -55,16 +62,21 @@ interface Session {
 }
 
 interface Cache {
-  ready: boolean
+  /** The last mark handed out on this connection; marks never repeat. */
+  marks: number
   readonly sessions: Map<SessionSchema.ID, Session>
   rows: number
 }
 
 const caches = new WeakMap<DatabaseService, Cache | false>()
 
-const run = (db: DatabaseService, query: SQL | string) => db.run(query).pipe(Effect.orDie)
-const all = <A>(db: DatabaseService, query: SQL) => db.all<A>(query).pipe(Effect.orDie)
-const get = <A>(db: DatabaseService, query: SQL) => db.get<A>(query).pipe(Effect.orDie)
+/** A statement of the cache's failed: this read takes the uncached path. */
+class Unavailable extends Data.TaggedError("SessionHistoryCache.Unavailable")<{ readonly cause: unknown }> {}
+const unavailable = (cause: unknown) => new Unavailable({ cause })
+
+const run = (db: DatabaseService, query: SQL | string) => db.run(query).pipe(Effect.mapError(unavailable))
+const all = <A>(db: DatabaseService, query: SQL) => db.all<A>(query).pipe(Effect.mapError(unavailable))
+const get = <A>(db: DatabaseService, query: SQL) => db.get<A>(query).pipe(Effect.mapError(unavailable))
 
 const Triggers = {
   history_cache_message_insert: `AFTER INSERT ON main.session_message WHEN NEW.session_id IN (SELECT session_id FROM temp.history_cache_watch) BEGIN INSERT INTO temp.history_cache_dirty (session_id, message_id) VALUES (NEW.session_id, NEW.id); END`,
@@ -74,14 +86,15 @@ const Triggers = {
   history_cache_part_update: `AFTER UPDATE ON main.session_part WHEN NEW.session_id IN (SELECT session_id FROM temp.history_cache_watch) OR OLD.session_id IN (SELECT session_id FROM temp.history_cache_watch) BEGIN INSERT INTO temp.history_cache_dirty (session_id, message_id) VALUES (OLD.session_id, OLD.message_id), (NEW.session_id, NEW.message_id); END`,
   history_cache_part_delete: `AFTER DELETE ON main.session_part WHEN OLD.session_id IN (SELECT session_id FROM temp.history_cache_watch) BEGIN INSERT INTO temp.history_cache_dirty (session_id, message_id) VALUES (OLD.session_id, OLD.message_id); END`,
 }
-const TriggerCount = Object.keys(Triggers).length
+// The two tables, the journal's index and the triggers.
+const ObjectCount = 3 + Object.keys(Triggers).length
 
 // A rolled-back transaction takes TEMP objects created inside it with it, so their presence is checked on every read.
 // AUTOINCREMENT: journal ids never repeat once read rows are deleted, so a cursor never skips a later write.
 const install = Effect.fnUntraced(function* (db: DatabaseService) {
   yield* run(
     db,
-    "CREATE TEMP TABLE IF NOT EXISTS history_cache_watch (session_id TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID",
+    "CREATE TEMP TABLE IF NOT EXISTS history_cache_watch (session_id TEXT PRIMARY KEY NOT NULL, mark INTEGER NOT NULL) WITHOUT ROWID",
   )
   yield* run(
     db,
@@ -96,16 +109,15 @@ const install = Effect.fnUntraced(function* (db: DatabaseService) {
 })
 
 /**
- * The connection's `data_version`, whether every trigger is in place and whether `sessionID` is watched: a rolled-back
- * transaction takes TEMP objects and rows written inside it along.
+ * The connection's `data_version` and whether every TEMP object is in place, read from `temp.sqlite_master` alone:
+ * after a rollback took them, a statement naming them would fail.
  */
-const state = Effect.fnUntraced(function* (db: DatabaseService, sessionID: SessionSchema.ID) {
-  const row = yield* get<{ version: number; triggers: number; watched: number }>(
+const probe = Effect.fnUntraced(function* (db: DatabaseService) {
+  const row = yield* get<{ version: number; objects: number }>(
     db,
-    sql`SELECT (SELECT data_version FROM pragma_data_version) AS version, (SELECT count(*) FROM temp.sqlite_master WHERE type = 'trigger' AND name GLOB 'history_cache_*') AS triggers, (SELECT count(*) FROM temp.history_cache_watch WHERE session_id = ${sessionID}) AS watched`,
+    sql`SELECT (SELECT data_version FROM pragma_data_version) AS version, (SELECT count(*) FROM temp.sqlite_master WHERE name GLOB 'history_cache_*') AS objects`,
   )
-  const installed = row!.triggers === TriggerCount
-  return { version: row!.version, installed, intact: installed && row!.watched === 1 }
+  return { version: row!.version, installed: row!.objects === ObjectCount }
 })
 
 const cacheFor = Effect.fnUntraced(function* (db: DatabaseService) {
@@ -115,7 +127,7 @@ const cacheFor = Effect.fnUntraced(function* (db: DatabaseService) {
     caches.set(db, false)
     return undefined
   }
-  const cache: Cache = { ready: false, sessions: new Map(), rows: 0 }
+  const cache: Cache = { marks: 0, sessions: new Map(), rows: 0 }
   caches.set(db, cache)
   return cache
 })
@@ -134,7 +146,6 @@ const reset = Effect.fnUntraced(function* (db: DatabaseService, cache: Cache) {
   yield* install(db)
   yield* run(db, "DELETE FROM temp.history_cache_watch")
   yield* run(db, "DELETE FROM temp.history_cache_dirty")
-  cache.ready = true
 })
 
 const unwatch = (db: DatabaseService, sessionID: SessionSchema.ID) =>
@@ -143,7 +154,7 @@ const unwatch = (db: DatabaseService, sessionID: SessionSchema.ID) =>
     run(db, sql`DELETE FROM temp.history_cache_dirty WHERE session_id = ${sessionID}`),
   ])
 
-const select = (db: DatabaseService, sessionID: SessionSchema.ID, start: number | undefined, where?: SQL) =>
+const rowsOf = (db: DatabaseService, sessionID: SessionSchema.ID, start: number | undefined, where?: SQL) =>
   db
     .select()
     .from(SessionMessageTable)
@@ -156,7 +167,9 @@ const select = (db: DatabaseService, sessionID: SessionSchema.ID, start: number 
     )
     .orderBy(asc(SessionMessageTable.seq))
     .all()
-    .pipe(Effect.orDie)
+
+const select = (db: DatabaseService, sessionID: SessionSchema.ID, start: number | undefined, where?: SQL) =>
+  rowsOf(db, sessionID, start, where).pipe(Effect.mapError(unavailable))
 
 const ordered = (rows: Iterable<Kept>, start: number | undefined) =>
   Array.from(rows, (kept) => kept.entry)
@@ -173,12 +186,38 @@ export const entries = Effect.fnUntraced(function* (
   start: number | undefined,
   decode: Decode,
 ) {
+  const uncached = Effect.flatMap(rowsOf(db, sessionID, start).pipe(Effect.orDie), decode)
   const cache = (yield* Disabled) ? undefined : yield* cacheFor(db)
-  if (!cache) return yield* decode(yield* select(db, sessionID, start))
-  if (!cache.ready) yield* reset(db, cache)
+  if (!cache) return yield* uncached
+  return yield* cached(db, cache, sessionID, start, decode).pipe(
+    Effect.catchTag("SessionHistoryCache.Unavailable", () =>
+      Effect.suspend(() => {
+        forget(cache, sessionID)
+        return uncached
+      }),
+    ),
+  )
+})
+
+const cached = Effect.fnUntraced(function* (
+  db: DatabaseService,
+  cache: Cache,
+  sessionID: SessionSchema.ID,
+  start: number | undefined,
+  decode: Decode,
+) {
+  const first = yield* probe(db)
+  if (!first.installed) yield* reset(db, cache)
   const from = start ?? Number.NEGATIVE_INFINITY
   const kept = cache.sessions.get(sessionID)
-  if (kept && kept.from <= from) {
+  const mark =
+    kept && kept.from <= from && first.installed && first.version === kept.version
+      ? (yield* get<{ mark: number }>(
+          db,
+          sql`SELECT mark FROM temp.history_cache_watch WHERE session_id = ${sessionID}`,
+        ))?.mark
+      : undefined
+  if (kept && mark === kept.mark) {
     const revision = kept.revision
     const dirty = yield* all<{ id: number; message_id: SessionMessage.ID }>(
       db,
@@ -196,11 +235,17 @@ export const entries = Effect.fnUntraced(function* (
     ]
     for (const batch of DatabaseBatch.batches(ids, 1, 3))
       fresh.push(...(yield* select(db, sessionID, undefined, inArray(SessionMessageTable.id, batch))))
-    const now = yield* state(db, sessionID)
-    if (now.version === kept.version && now.intact) {
+    const now = yield* probe(db)
+    if (now.version === kept.version && now.installed) {
       const unique = [...new Map(fresh.map((row) => [row.id, row])).values()].sort((a, b) => a.seq - b.seq)
       const decoded = yield* decode(unique)
-      // A read that started before another one merged keeps its answer but leaves the newer rows in place.
+      // The store first, in the read's transaction, then memory with no step between: a rollback of the store shows
+      // as a mark this session does not hold.
+      const next = ++cache.marks
+      yield* run(db, sql`DELETE FROM temp.history_cache_dirty WHERE session_id = ${sessionID} AND id <= ${cursor}`)
+      yield* run(db, sql`UPDATE temp.history_cache_watch SET mark = ${next} WHERE session_id = ${sessionID}`)
+      // A read that started before another one merged keeps its answer but leaves the newer rows in place; the mark it
+      // wrote then matches neither, so the next read decodes the session again.
       const owner = kept.revision === revision && cache.sessions.get(sessionID) === kept
       const rows = owner ? kept.rows : new Map(kept.rows)
       const size = rows.size
@@ -211,12 +256,12 @@ export const entries = Effect.fnUntraced(function* (
       }
       if (owner) {
         cache.rows += rows.size - size
+        kept.mark = next
         kept.cursor = cursor
         kept.last = unique.reduce((last, row) => Math.max(last, row.seq), kept.last)
         kept.revision++
         cache.sessions.delete(sessionID)
         cache.sessions.set(sessionID, kept)
-        yield* run(db, sql`DELETE FROM temp.history_cache_dirty WHERE session_id = ${sessionID} AND id <= ${cursor}`)
       }
       return ordered(rows.values(), start)
     }
@@ -225,8 +270,12 @@ export const entries = Effect.fnUntraced(function* (
   // Watched before the read, so a write after it is journaled; the version is taken before it, so a commit by another
   // connection during it shows on the next read.
   forget(cache, sessionID)
-  yield* run(db, sql`INSERT OR IGNORE INTO temp.history_cache_watch (session_id) VALUES (${sessionID})`)
-  const before = yield* state(db, sessionID)
+  const next = ++cache.marks
+  yield* run(
+    db,
+    sql`INSERT INTO temp.history_cache_watch (session_id, mark) VALUES (${sessionID}, ${next}) ON CONFLICT (session_id) DO UPDATE SET mark = excluded.mark`,
+  )
+  const before = yield* probe(db)
   const cursor =
     (yield* get<{ id: number | null }>(db, sql`SELECT max(id) AS id FROM temp.history_cache_dirty`))?.id ?? 0
   const rows = yield* select(db, sessionID, start)
@@ -236,6 +285,7 @@ export const entries = Effect.fnUntraced(function* (
     return decoded
   }
   const session: Session = {
+    mark: next,
     from,
     version: before.version,
     cursor,
@@ -249,10 +299,18 @@ export const entries = Effect.fnUntraced(function* (
   cache.rows += session.rows.size
   for (const [id] of cache.sessions) {
     if (cache.sessions.size <= MaxSessions && cache.rows <= MaxRows) break
-    if (id === sessionID) continue
-    forget(cache, id)
-    yield* unwatch(db, id)
+    if (id !== sessionID) forget(cache, id)
   }
-  yield* run(db, sql`DELETE FROM temp.history_cache_dirty WHERE session_id = ${sessionID} AND id <= ${cursor}`)
+  // Only kept sessions stay watched, and the journal keeps only their rows not yet read: a watch row a rollback put
+  // back, or one an evicted session left, goes here.
+  const watched = JSON.stringify([...cache.sessions.keys()])
+  yield* run(
+    db,
+    sql`DELETE FROM temp.history_cache_watch WHERE session_id NOT IN (SELECT value FROM json_each(${watched}))`,
+  )
+  yield* run(
+    db,
+    sql`DELETE FROM temp.history_cache_dirty WHERE session_id NOT IN (SELECT session_id FROM temp.history_cache_watch) OR (session_id = ${sessionID} AND id <= ${cursor})`,
+  )
   return decoded
 })

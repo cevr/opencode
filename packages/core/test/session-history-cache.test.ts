@@ -1,6 +1,6 @@
 import path from "node:path"
 import { describe, expect, test } from "bun:test"
-import { Context, DateTime, Effect, Layer, Schema } from "effect"
+import { Context, DateTime, Effect, Exit, Layer, Schema } from "effect"
 import { and, eq, gte } from "drizzle-orm"
 import { Database } from "@opencode/core/database/database"
 import { DatabaseBatch } from "@opencode/core/database/batch"
@@ -126,6 +126,127 @@ const decodedRows = (sql: string, rows: number) => {
   return select && select[1]!.includes('"data"') ? rows : 0
 }
 
+/** Seeded writes of every kind a Session's history sees, for the generated laws below. */
+const writes = (initial: number, sessions: ReadonlyArray<Session.ID>) => {
+  // mulberry32: 32-bit integer steps, so no product loses its low bits to floating point.
+  let seed = initial
+  const random = (n: number) => {
+    seed = (seed + 0x6d2b79f5) | 0
+    let mixed = Math.imul(seed ^ (seed >>> 15), seed | 1)
+    mixed ^= mixed + Math.imul(mixed ^ (mixed >>> 7), mixed | 61)
+    return ((mixed ^ (mixed >>> 14)) >>> 0) % n
+  }
+  const pick = <A>(items: ReadonlyArray<A>) => items[random(items.length)]
+  const messages = (db: DB, sessionID: Session.ID) =>
+    db.select().from(SessionMessageTable).where(eq(SessionMessageTable.session_id, sessionID)).all().pipe(Effect.orDie)
+  const nextSeq = (db: DB, sessionID: Session.ID) =>
+    messages(db, sessionID).pipe(Effect.map((rows) => rows.reduce((max, row) => Math.max(max, row.seq), -1) + 1))
+  const operations = {
+    append: (db: DB, sessionID: Session.ID) =>
+      Effect.gen(function* () {
+        const seq = yield* nextSeq(db, sessionID)
+        if (random(2) === 0) return yield* insertRows(db, [synthetic(sessionID, seq, `appended ${seq}`)])
+        const message = assistant(sessionID, seq)
+        yield* insertRows(db, [message])
+        yield* insertParts(
+          db,
+          Array.from({ length: random(3) }, (_, ordinal) => part(sessionID, message.id, ordinal, `part ${ordinal}`)),
+        )
+      }),
+    edit: (db: DB, sessionID: Session.ID) =>
+      Effect.gen(function* () {
+        const target = pick(yield* messages(db, sessionID))
+        if (!target || target.type !== "synthetic") return
+        yield* db
+          .update(SessionMessageTable)
+          .set({ data: { ...target.data, text: `edited ${random(1000)}` } as typeof target.data })
+          .where(eq(SessionMessageTable.id, target.id))
+          .run()
+          .pipe(Effect.orDie)
+      }),
+    part: (db: DB, sessionID: Session.ID) =>
+      Effect.gen(function* () {
+        const target = pick((yield* messages(db, sessionID)).filter((message) => message.type === "assistant"))
+        if (!target) return
+        const parts = yield* db
+          .select()
+          .from(SessionPartTable)
+          .where(eq(SessionPartTable.message_id, target.id))
+          .all()
+          .pipe(Effect.orDie)
+        const existing = pick(parts)
+        if (existing && random(3) === 0)
+          return yield* db
+            .delete(SessionPartTable)
+            .where(and(eq(SessionPartTable.message_id, target.id), eq(SessionPartTable.ordinal, existing.ordinal)))
+            .run()
+            .pipe(Effect.orDie)
+        if (existing && random(2) === 0)
+          return yield* db
+            .update(SessionPartTable)
+            .set({ data: SessionHistory.encodePart({ type: "text", text: `changed ${random(1000)}` }) })
+            .where(and(eq(SessionPartTable.message_id, target.id), eq(SessionPartTable.ordinal, existing.ordinal)))
+            .run()
+            .pipe(Effect.orDie)
+        const ordinal = parts.reduce((max, item) => Math.max(max, item.ordinal), -1) + 1
+        yield* insertParts(db, [part(sessionID, target.id, ordinal, `added ${ordinal}`)])
+      }),
+    revert: (db: DB, sessionID: Session.ID) =>
+      Effect.gen(function* () {
+        const target = pick(yield* messages(db, sessionID))
+        if (!target) return
+        yield* db
+          .delete(SessionMessageTable)
+          .where(and(eq(SessionMessageTable.session_id, sessionID), gte(SessionMessageTable.seq, target.seq)))
+          .run()
+          .pipe(Effect.orDie)
+      }),
+    compact: (db: DB, sessionID: Session.ID) =>
+      Effect.gen(function* () {
+        yield* insertRows(db, [compaction(sessionID, yield* nextSeq(db, sessionID), `summary ${random(1000)}`)])
+      }),
+    remove: (db: DB, sessionID: Session.ID) =>
+      Effect.gen(function* () {
+        // Deleting the session cascades to its messages and parts; it comes back empty to go on.
+        yield* db.delete(SessionTable).where(eq(SessionTable.id, sessionID)).run().pipe(Effect.orDie)
+        yield* createSession(db, sessionID)
+      }),
+    fork: (db: DB, sessionID: Session.ID) =>
+      Effect.gen(function* () {
+        // The other session becomes a copy of this one, as a fork's history is written.
+        const target = sessions.find((id) => id !== sessionID)!
+        yield* db.delete(SessionMessageTable).where(eq(SessionMessageTable.session_id, target)).run().pipe(Effect.orDie)
+        const source = yield* messages(db, sessionID)
+        const copies = source.map((message) => ({ ...message, id: SessionMessage.ID.create(), session_id: target }))
+        yield* insertRows(db, copies)
+        for (const [index, message] of source.entries()) {
+          const parts = yield* db
+            .select()
+            .from(SessionPartTable)
+            .where(eq(SessionPartTable.message_id, message.id))
+            .all()
+            .pipe(Effect.orDie)
+          yield* insertParts(
+            db,
+            parts.map((item) => ({ ...item, message_id: copies[index]!.id, session_id: target })),
+          )
+        }
+      }),
+  }
+  const names = Object.keys(operations) as Array<keyof typeof operations>
+  const weights: Record<keyof typeof operations, number> = {
+    append: 8,
+    edit: 3,
+    part: 4,
+    revert: 1,
+    compact: 1,
+    remove: 1,
+    fork: 1,
+  }
+  const bag = names.flatMap((name) => Array<keyof typeof operations>(weights[name]).fill(name))
+  return { random, pick, operations, bag }
+}
+
 describe("session history cache", () => {
   test("rows read per Step do not grow with the history", async () => {
     const perStep = new Map<number, number>()
@@ -188,130 +309,7 @@ describe("session history cache", () => {
       const other = Context.get(yield* Layer.build(TestDatabase.file(filename)), Database.Service).db
       const sessions = [Session.ID.make("ses_history_model_a"), Session.ID.make("ses_history_model_b")]
       for (const sessionID of sessions) yield* createSession(own, sessionID)
-      let seed = 20261214
-      const random = (n: number) => {
-        seed = (seed * 1103515245 + 12345) % 2147483648
-        return seed % n
-      }
-      const pick = <A>(items: ReadonlyArray<A>) => items[random(items.length)]
-      const messages = (db: DB, sessionID: Session.ID) =>
-        db
-          .select()
-          .from(SessionMessageTable)
-          .where(eq(SessionMessageTable.session_id, sessionID))
-          .all()
-          .pipe(Effect.orDie)
-      const nextSeq = (db: DB, sessionID: Session.ID) =>
-        messages(db, sessionID).pipe(Effect.map((rows) => rows.reduce((max, row) => Math.max(max, row.seq), -1) + 1))
-      const operations = {
-        append: (db: DB, sessionID: Session.ID) =>
-          Effect.gen(function* () {
-            const seq = yield* nextSeq(db, sessionID)
-            if (random(2) === 0) return yield* insertRows(db, [synthetic(sessionID, seq, `appended ${seq}`)])
-            const message = assistant(sessionID, seq)
-            yield* insertRows(db, [message])
-            yield* insertParts(
-              db,
-              Array.from({ length: random(3) }, (_, ordinal) =>
-                part(sessionID, message.id, ordinal, `part ${ordinal}`),
-              ),
-            )
-          }),
-        edit: (db: DB, sessionID: Session.ID) =>
-          Effect.gen(function* () {
-            const target = pick(yield* messages(db, sessionID))
-            if (!target || target.type !== "synthetic") return
-            yield* db
-              .update(SessionMessageTable)
-              .set({ data: { ...target.data, text: `edited ${random(1000)}` } as typeof target.data })
-              .where(eq(SessionMessageTable.id, target.id))
-              .run()
-              .pipe(Effect.orDie)
-          }),
-        part: (db: DB, sessionID: Session.ID) =>
-          Effect.gen(function* () {
-            const target = pick((yield* messages(db, sessionID)).filter((message) => message.type === "assistant"))
-            if (!target) return
-            const parts = yield* db
-              .select()
-              .from(SessionPartTable)
-              .where(eq(SessionPartTable.message_id, target.id))
-              .all()
-              .pipe(Effect.orDie)
-            const existing = pick(parts)
-            if (existing && random(3) === 0)
-              return yield* db
-                .delete(SessionPartTable)
-                .where(and(eq(SessionPartTable.message_id, target.id), eq(SessionPartTable.ordinal, existing.ordinal)))
-                .run()
-                .pipe(Effect.orDie)
-            if (existing && random(2) === 0)
-              return yield* db
-                .update(SessionPartTable)
-                .set({ data: SessionHistory.encodePart({ type: "text", text: `changed ${random(1000)}` }) })
-                .where(and(eq(SessionPartTable.message_id, target.id), eq(SessionPartTable.ordinal, existing.ordinal)))
-                .run()
-                .pipe(Effect.orDie)
-            const ordinal = parts.reduce((max, item) => Math.max(max, item.ordinal), -1) + 1
-            yield* insertParts(db, [part(sessionID, target.id, ordinal, `added ${ordinal}`)])
-          }),
-        revert: (db: DB, sessionID: Session.ID) =>
-          Effect.gen(function* () {
-            const target = pick(yield* messages(db, sessionID))
-            if (!target) return
-            yield* db
-              .delete(SessionMessageTable)
-              .where(and(eq(SessionMessageTable.session_id, sessionID), gte(SessionMessageTable.seq, target.seq)))
-              .run()
-              .pipe(Effect.orDie)
-          }),
-        compact: (db: DB, sessionID: Session.ID) =>
-          Effect.gen(function* () {
-            yield* insertRows(db, [compaction(sessionID, yield* nextSeq(db, sessionID), `summary ${random(1000)}`)])
-          }),
-        remove: (db: DB, sessionID: Session.ID) =>
-          Effect.gen(function* () {
-            // Deleting the session cascades to its messages and parts; it comes back empty to go on.
-            yield* db.delete(SessionTable).where(eq(SessionTable.id, sessionID)).run().pipe(Effect.orDie)
-            yield* createSession(db, sessionID)
-          }),
-        fork: (db: DB, sessionID: Session.ID) =>
-          Effect.gen(function* () {
-            // The other session becomes a copy of this one, as a fork's history is written.
-            const target = sessions.find((id) => id !== sessionID)!
-            yield* db
-              .delete(SessionMessageTable)
-              .where(eq(SessionMessageTable.session_id, target))
-              .run()
-              .pipe(Effect.orDie)
-            const source = yield* messages(db, sessionID)
-            const copies = source.map((message) => ({ ...message, id: SessionMessage.ID.create(), session_id: target }))
-            yield* insertRows(db, copies)
-            for (const [index, message] of source.entries()) {
-              const parts = yield* db
-                .select()
-                .from(SessionPartTable)
-                .where(eq(SessionPartTable.message_id, message.id))
-                .all()
-                .pipe(Effect.orDie)
-              yield* insertParts(
-                db,
-                parts.map((item) => ({ ...item, message_id: copies[index]!.id, session_id: target })),
-              )
-            }
-          }),
-      }
-      const names = Object.keys(operations) as Array<keyof typeof operations>
-      const weights: Record<keyof typeof operations, number> = {
-        append: 8,
-        edit: 3,
-        part: 4,
-        revert: 1,
-        compact: 1,
-        remove: 1,
-        fork: 1,
-      }
-      const bag = names.flatMap((name) => Array<keyof typeof operations>(weights[name]).fill(name))
+      const { random, pick, operations, bag } = writes(20261214, sessions)
       for (let step = 0; step < 400; step++) {
         const name = pick(bag)!
         // Most writes are this connection's; one in four is another process's.
@@ -329,5 +327,128 @@ describe("session history cache", () => {
           }
       }
     }).pipe(Effect.scoped, Effect.runPromise)
+  }, 120_000)
+
+  test("a history read that fails or rolls back at any statement leaves every later read right", async () => {
+    // One statement, chosen at random, fails as a busy database would; the transaction around it rolls back.
+    let statements = 0
+    let failAt: number | undefined
+    let failed: string | undefined
+    let rows = 0
+    const layer = TestDatabase.counted((sql, count) => {
+      rows += decodedRows(sql, count)
+      // The counter runs once a statement ran; a BEGIN, COMMIT or SAVEPOINT that ran and then failed would leave SQLite
+      // in a transaction the client thinks it never opened, which no real failure does.
+      if (/^(begin|commit|rollback|savepoint|release)\b/i.test(sql)) return
+      statements++
+      if (statements !== failAt) return
+      failAt = undefined
+      failed = sql
+      throw new Error("SQLITE_BUSY: database is locked (injected)")
+    })
+    await Effect.gen(function* () {
+      const { db } = yield* Database.Service
+      const sessions = [Session.ID.make("ses_history_fail_a"), Session.ID.make("ses_history_fail_b")]
+      for (const sessionID of sessions) yield* createSession(db, sessionID)
+      const { random, pick, operations, bag } = writes(20261215, sessions)
+      for (const sessionID of sessions) yield* operations.append(db, sessionID)
+      const rollback = new Error("rolled back on purpose")
+      const failing = <A, E>(effect: Effect.Effect<A, E>) =>
+        Effect.suspend(() => {
+          failAt = statements + 1 + random(30)
+          return Effect.exit(effect).pipe(Effect.ensuring(Effect.sync(() => (failAt = undefined))))
+        })
+      // The ways a read does not finish: a statement fails in the runner's read, or in a transaction around reads and
+      // writes, or the transaction around a read rolls back.
+      const broken = {
+        fails: (sessionID: Session.ID) =>
+          Effect.gen(function* () {
+            failed = undefined
+            const exit = yield* failing(read(db, sessionID))
+            // A statement of the cache's own that fails costs that read the cache, never the read.
+            if (failed && /history_cache|sqlite_master/.test(failed))
+              expect(exit).toEqual(Exit.succeed(yield* uncached(db, sessionID)))
+          }),
+        failsAround: (sessionID: Session.ID) =>
+          failing(
+            db.transaction(() =>
+              Effect.gen(function* () {
+                yield* read(db, sessionID)
+                yield* operations[pick(bag)!](db, sessionID)
+                yield* read(db, pick(sessions)!)
+              }),
+            ),
+          ),
+        rolledBack: (sessionID: Session.ID) =>
+          Effect.exit(db.transaction(() => read(db, sessionID).pipe(Effect.andThen(Effect.fail(rollback))))),
+      }
+      const kinds = Object.keys(broken) as Array<keyof typeof broken>
+      const check = Effect.fnUntraced(function* (step: number) {
+        for (const sessionID of sessions) {
+          const cached = yield* read(db, sessionID)
+          expect({ step, sessionID, entries: cached }).toEqual({
+            step,
+            sessionID,
+            entries: yield* uncached(db, sessionID),
+          })
+        }
+      })
+      // The connection's first read fails, as the first Step after a start can.
+      yield* broken.fails(sessions[0]!)
+      for (let step = 0; step < 300; step++) {
+        const kind = random(5)
+        if (kind < 2) yield* operations[pick(bag)!](db, pick(sessions)!)
+        else yield* broken[pick(kinds)!](pick(sessions)!)
+        // Not after every step, so failures also follow failures with no good read between.
+        if (random(2) === 0) yield* check(step)
+      }
+      yield* check(300)
+      // Still a cache: a Step after all that decodes only what it wrote.
+      for (let index = 0; index < 20; index++) yield* operations.append(db, sessions[0]!)
+      yield* read(db, sessions[0]!)
+      yield* operations.append(db, sessions[0]!)
+      rows = 0
+      yield* read(db, sessions[0]!)
+      expect(rows).toBeLessThanOrEqual(4)
+    }).pipe(Effect.provide(layer), Effect.runPromise)
+  }, 120_000)
+
+  test("cached history follows only what commits, across writes, reads, commits and rollbacks", async () => {
+    await Effect.gen(function* () {
+      const { db } = yield* Database.Service
+      const sessions = [Session.ID.make("ses_history_tx_a"), Session.ID.make("ses_history_tx_b")]
+      for (const sessionID of sessions) yield* createSession(db, sessionID)
+      const { random, pick, operations, bag } = writes(20261216, sessions)
+      const rollback = new Error("rolled back on purpose")
+      const same = Effect.fnUntraced(function* (step: number, where: string) {
+        for (const sessionID of sessions) {
+          const cached = yield* read(db, sessionID)
+          expect({ step, where, sessionID, entries: cached }).toEqual({
+            step,
+            where,
+            sessionID,
+            entries: yield* uncached(db, sessionID),
+          })
+        }
+      })
+      // A transaction of writes and reads, with transactions nested in it, that commits or rolls back.
+      const transaction = (step: number, depth: number): Effect.Effect<void, Error> =>
+        db.transaction(() =>
+          Effect.gen(function* () {
+            for (let index = 1 + random(5); index > 0; index--) {
+              const kind = random(5)
+              if (kind < 3) yield* operations[pick(bag)!](db, pick(sessions)!)
+              else if (kind === 3 || depth >= 2) yield* same(step, `inside at depth ${depth}`)
+              else yield* Effect.exit(transaction(step, depth + 1))
+            }
+            if (random(3) === 0) return yield* Effect.fail(rollback)
+          }),
+        )
+      for (let step = 0; step < 300; step++) {
+        if (random(4) === 0) yield* operations[pick(bag)!](db, pick(sessions)!)
+        else yield* Effect.exit(transaction(step, 0))
+        yield* same(step, "after")
+      }
+    }).pipe(Effect.provide(TestDatabase.layer), Effect.runPromise)
   }, 120_000)
 })
