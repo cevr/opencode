@@ -1,14 +1,17 @@
 //! Narrow untracked session/transcript/subagent stamps for the session page regions.
 
+mod children;
 mod tls;
 
+use children::child_activity;
+pub(super) use children::subagent_children_stamp;
 #[cfg(feature = "perf-monitor")]
 pub(crate) use tls::estimated_bytes;
 pub(crate) use tls::rest_trim;
 use tls::{
-    ChromeEntry, ChromeKey, RefCacheEntry, SessionScanEntry, SubagentChildrenEntry, TailCursor,
-    with_chrome_cache, with_chrome_cache_mut, with_inbox_stamp_cache_mut, with_ref_cache_mut,
-    with_session_scan_cache_mut, with_subagent_children_cache_mut,
+    ChromeEntry, ChromeKey, RefCacheEntry, SessionScanEntry, TailCursor, with_chrome_cache,
+    with_chrome_cache_mut, with_inbox_stamp_cache_mut, with_ref_cache_mut,
+    with_session_scan_cache_mut,
 };
 use crate::App;
 
@@ -16,17 +19,22 @@ use crate::App;
 /// followable shell console outputs (running or ended, including forked transcripts) so shell
 /// activity in Session B changes zero bits for Session A without freezing expanded consoles.
 pub(super) fn running_shells_stamp(s: &App, shown: &str) -> (bool, u64) {
+    use opencode_feature_subagents::SubagentsHost;
     use std::hash::{DefaultHasher, Hash, Hasher};
     let on = s.settings.timeline_tiles();
     let shells = s.kernel.slots.untracked(&crate::subagents::SHELLS);
     let _paused = rune::tracked::Paused::new();
+    let scope = SubagentsHost::server_scope(s);
     let mut sum = 0u64;
     let mut live_ids: Vec<&str> = Vec::new();
-    for sh in shells.running().iter().filter(|sh| sh.session == shown || s.descends(&sh.session, shown)) {
+    for sh in shells
+        .running_in(scope, |a, b| SubagentsHost::same_server_scope(s, a, b))
+        .filter(|sh| sh.session == shown || s.descends(&sh.session, shown))
+    {
         live_ids.push(sh.id.as_str());
         if on { let mut h = DefaultHasher::new(); sh.id.hash(&mut h); sum = sum.wrapping_add(h.finish()); }
     }
-    if on && let Some(tr) = shells.jobs.get(opencode_feature_subagents::SubagentsHost::server_scope(s)) {
+    if on && let Some(tr) = shells.jobs.get(scope) {
         for j in tr.running() {
             if let opencode_kit::model::JobKind::Shell { shell_id, .. } = &j.kind
                 && (j.session_id == shown || s.descends(&j.session_id, shown))
@@ -68,6 +76,18 @@ pub(super) fn running_shells_stamp(s: &App, shown: &str) -> (bool, u64) {
         sum = h.finish();
     }
     (on, sum)
+}
+
+/// Narrow stamp of `shown`'s fork source, returning `0` in O(1) for non-forked sessions.
+pub(super) fn fork_origin_stamp(s: &App, shown: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let Some(src) = super::host::resolve_fork_source(s, shown, false) else { return 0 };
+    let created = s.session_untracked(shown).map_or(0, |i| i.created);
+    let retry = matches!(src, super::host::ForkSourceRef::Unloaded { .. })
+        .then(|| s.kernel.slots.version(&crate::mentions::SESSION_REFS));
+    let mut h = DefaultHasher::new();
+    (created, src, retry).hash(&mut h);
+    h.finish().max(1)
 }
 
 /// Narrow structural session stamp covering `timeline-area`, `timeline-fade`, `composer-dock`, and
@@ -116,7 +136,7 @@ pub(crate) fn session_chrome_stamp(s: &App, id: &str) -> u64 {
                 subagent_needs_t = model.is_none_or(|m| m.id.is_empty());
                 (s.subtree_running(&i.id), i.outcome_str(), i.busy, i.idle, i.created, i.updated, subagent_needs_t.then(|| s.own_transcript_version(&i.id)))
             });
-            (&*i.title, i.parent.as_deref(), i.project.as_str(), proj_id, i.revert(), i.archived(), i.agent.as_str(), model.map(|m| (m.provider.as_str(), m.id.as_str(), m.variant.as_str())), subagent_dock).hash(&mut h);
+            (&*i.title, i.parent.as_deref(), i.fork_source(), i.project.as_str(), proj_id, i.revert(), i.archived(), i.agent.as_str(), model.map(|m| (m.provider.as_str(), m.id.as_str(), m.variant.as_str())), subagent_dock).hash(&mut h);
             super::super::header::hash_ancestors(s, i, &mut h);
         }
         (h.finish(), subagent_needs_t)
@@ -134,67 +154,6 @@ pub(crate) fn session_chrome_stamp(s: &App, id: &str) -> u64 {
         }
     });
     stamp
-}
-
-fn child_activity(s: &App, id: &str) -> (u64, bool, Option<i64>) {
-    use crate::agent_rows::AgentRowsHost;
-    let rows = s.kernel.slots.untracked(&crate::agent_rows::AGENT_ROWS);
-    let job = s.child_job_running(id);
-    let running = job || rows.is_child_running(id) || rune::Tracked::untracked(&s.running).contains(id);
-    let clock = if running { rows.polled_ms() } else { None };
-    (rows.child_stamp(id), job, clock)
-}
-
-/// Narrow stamp of descendant subagent `SessionInfo` fields read by `AgentRowsHost::session_info`
-/// and subagent rows (`title`, `agent`, `revert`, `outcome_str`, `busy`, `idle`, `created`,
-/// `updated`) for `shown`. Caches descendant indices per `(sessions_cell_id, lineage, shown)` so
-/// sessions without subagents return `0` in O(1) and unrelated background session metadata ticks
-/// never rebuild `timeline-area` or `timeline-fade`.
-pub(super) fn subagent_children_stamp(s: &App, shown: &str, lineage: (u64, u64)) -> u64 {
-    use std::hash::{Hash, Hasher};
-    const CAP: usize = 32;
-    let sessions = rune::Tracked::untracked(&s.sessions);
-    with_subagent_children_cache_mut(|entries| {
-        let pos = entries.iter().position(|e| e.shown == shown && e.lineage.0 == lineage.0);
-        let idx = match pos {
-            Some(i) if entries[i].lineage == lineage => i,
-            existing => {
-                let mut indices = Vec::new();
-                for (i, info) in sessions.iter().enumerate() {
-                    if info.parent.is_some()
-                        && info.id.as_str() != shown
-                        && (info.parent.as_deref() == Some(shown) || s.descends(&info.id, shown))
-                    {
-                        indices.push(i);
-                    }
-                }
-                indices.shrink_to_fit();
-                if let Some(i) = existing {
-                    entries[i].lineage = lineage;
-                    entries[i].indices = indices;
-                    i
-                } else {
-                    if entries.len() >= CAP {
-                        entries.pop_front();
-                    }
-                    entries.push_back(SubagentChildrenEntry { lineage, shown: shown.to_owned(), indices });
-                    entries.len() - 1
-                }
-            }
-        };
-        let kids = &entries[idx].indices;
-        if kids.is_empty() {
-            return 0;
-        }
-        let mut h = std::hash::DefaultHasher::new();
-        kids.len().hash(&mut h);
-        for &i in kids {
-            if let Some(info) = sessions.get(i) {
-                (info.id.as_str(), &*info.title, info.agent.as_str(), info.revert(), info.outcome_str(), info.busy, info.idle, info.created, info.updated, child_activity(s, &info.id)).hash(&mut h);
-            }
-        }
-        h.finish()
-    })
 }
 
 /// Narrow stamp of non-descendant sessions referenced directly by `shown`'s transcript or pending
@@ -251,10 +210,16 @@ pub(super) fn transcript_refs_stamp(s: &App, shown: &str) -> u64 {
             scan_text(ids, overflow, shown, err);
         }
     }
-    fn hash_ref(s: &App, sid: &str, h: &mut std::hash::DefaultHasher) {
-        (sid, crate::session_state::is_missing(s, sid), child_activity(s, sid)).hash(h);
+    fn hash_ref(s: &App, sid: &str, clock_visible: bool, h: &mut std::hash::DefaultHasher) {
+        let act = child_activity(s, sid, clock_visible);
+        (sid, crate::session_state::is_missing(s, sid), act).hash(h);
         if let Some(i) = s.session_untracked(sid) {
-            (true, &*i.title, i.agent.as_str(), i.revert(), i.archived(), i.outcome_str(), (i.busy, i.idle, i.created, i.updated, i.directory.as_str(), i.project.as_str())).hash(h);
+            let live = act.running || {
+                let _paused = rune::tracked::Paused::new();
+                session_view::TimelineHost::is_session_live(s, sid)
+            };
+            let settled_updated = (!live).then_some(i.updated);
+            (true, &*i.title, i.agent.as_str(), i.revert(), i.archived(), i.outcome_str(), (i.busy, i.idle, i.created, settled_updated, i.directory.as_str(), i.project.as_str())).hash(h);
         } else { false.hash(h); }
     }
     let t_cell_id = rune::Tracked::id(&s.transcripts);
@@ -444,14 +409,18 @@ pub(super) fn transcript_refs_stamp(s: &App, shown: &str) -> u64 {
         if ids_ref.is_empty() && inbox_ids.is_empty() {
             return 0;
         }
+        let clock_visible = {
+            let _paused = rune::tracked::Paused::new();
+            crate::agent_rows::has_shown_running_subagent_row(s, shown)
+        };
         let mut h = std::hash::DefaultHasher::new();
         false.hash(&mut h);
         for sid in ids_ref {
-            hash_ref(s, sid, &mut h);
+            hash_ref(s, sid, clock_visible, &mut h);
         }
         for sid in inbox_ids {
             if !ids_ref.iter().any(|x| x == sid) {
-                hash_ref(s, sid, &mut h);
+                hash_ref(s, sid, clock_visible, &mut h);
             }
         }
         h.finish()
@@ -487,7 +456,7 @@ pub(super) fn timeline_fx_stamp(s: &App, shown: &str) -> u64 {
     // Read `s.pending` through `Tracked` so reactivity is preserved while skipping `pending_for`
     // (zero `Vec` allocation and zero lineage walk) whenever no pending requests exist.
     let pending_empty = s.pending.is_empty();
-    let (live, executing, waiting, awaited, pending_stamp, has_secret_form) = {
+    let (live, executing, waiting, pending_stamp, has_secret_form) = {
         let _paused = rune::tracked::Paused::new();
         let (pending_stamp, secret) = if pending_empty {
             (0, false)
@@ -506,7 +475,6 @@ pub(super) fn timeline_fx_stamp(s: &App, shown: &str) -> u64 {
             session_view::TimelineHost::is_session_live(s, shown),
             session_view::TimelineHost::is_session_executing(s, shown),
             session_view::TimelineHost::session_waiting(s, shown),
-            session_view::TimelineHost::subagents_awaited(s, shown),
             pending_stamp,
             secret,
         )
@@ -578,7 +546,7 @@ pub(super) fn timeline_fx_stamp(s: &App, shown: &str) -> u64 {
     (
         (expanded, copied, working, line_hold, diagram_open),
         (media_id, media_content, at_end, due),
-        (stopped, stop_pending, start_label, live, executing, waiting, awaited, pending_stamp),
+        (stopped, stop_pending, start_label, live, executing, waiting, pending_stamp),
         (inbox_stamp, turn_diffs, partial_len, code_wrap, find_ver),
         (tool_open_stamp, rewind_menu, quote_more, agent_hover, bg_hint, unsent, secret_ver, agent_rows_live),
     )
@@ -734,7 +702,7 @@ fn session_media_content_stamp(s: &App, shown: &str) -> (u64, u64) {
             if it.text.contains("![") || it.text.contains("://") || it.text.contains("www.") { flags |= MEDIA_MD; }
         }
     }
-    let rich = (flags & MEDIA_VIDEO != 0) || (s.settings.transcript_media() && (flags & MEDIA_GALLERY != 0));
+    let rich = (flags & MEDIA_VIDEO != 0) || (s.settings.transcript_media() && (flags & MEDIA_GALLERY != 0 || crate::session::media::index(s, shown).is_some_and(|i| !i.is_empty())));
     let eff = (flags & (MEDIA_FILES | MEDIA_MD)) | if rich { MEDIA_VIDEO } else { 0 };
     if eff == 0 { return (0, 0); }
     let media_id = rune::Tracked::id(&s.composer_ext.attach.store);

@@ -66,7 +66,8 @@ fn row_of(i: &Integration, name: String, connections: &[&Connection]) -> Row {
         id: i.id.clone(),
         name,
         account: connections.first().map(|c| c.label.clone()),
-        needs_sign_in: connections.first().is_some_and(|c| c.status.is_some()),
+        // The integration's own status covers a sign-in nobody has made yet, which has no connection.
+        needs_sign_in: connections.first().is_some_and(|c| c.status.is_some()) || i.status.is_some(),
         disabled: i.connect_methods().is_empty() && i.accounts().is_empty(),
     }
 }
@@ -75,7 +76,7 @@ pub fn groups(host: &dyn ConnectHost) -> Vec<(&'static str, Vec<Row>)> {
     let open = host.connect().dialog();
     let query = open.map_or(String::new(), |o| o.search.text.trim().to_owned());
     let fold = ui::search_fold();
-    let list = catalog::integrations(host, crate::connect_dir(host)).unwrap_or_default();
+    let list = catalog::dialog_integrations(host).unwrap_or_default();
     let listed: Vec<&Integration> = list
         .iter()
         .map(|i| &**i)

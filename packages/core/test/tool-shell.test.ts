@@ -3395,6 +3395,10 @@ describe("ShellTool", () => {
               expect(yield* run({ command: helloCommand, cwd: "src" })).toMatchObject(
                 failure("The shell tool has no field cwd; it takes action and the fields of that action."),
               )
+              // Upstream's subagent_join `persistent` marker is not this tool's: it fails plainly, flag on or off.
+              expect(yield* run({ command: helloCommand, background: true, persistent: true } as never)).toMatchObject(
+                failure("The shell tool has no field persistent; it takes action and the fields of that action."),
+              )
               // Nothing ran.
               expect(assertions).toEqual([])
             }),

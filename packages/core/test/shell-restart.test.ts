@@ -10,6 +10,8 @@ import { TestLLM } from "@opencode/ai/testing"
 import { Agent } from "@opencode/core/agent"
 import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
+import { Flag } from "@opencode/core/flag"
+import { Job } from "@opencode/core/job"
 import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
 import { Watcher } from "@opencode/core/filesystem/watcher"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
@@ -81,30 +83,33 @@ const world = Effect.gen(function* () {
   const spawns: ChildProcess.Command[] = []
   // A server: the whole app on the shared pieces, torn down when its scope closes. The daemon comes first, as in the
   // server's routes, so it is released after the sessions and jobs.
-  const server = (scope: Scope.Scope) =>
-    Layer.buildWithScope(
-      AppNodeBuilder.build(
-        LayerNode.group([
-          PersistentPty.node,
-          Shell.daemonNode,
-          Session.node,
-          LocationServiceMap.node,
-          SessionRestart.node,
-        ]),
-        [
-          Global.node.replace(global),
-          Database.node.replace(Layer.succeedContext(database)),
-          LayerNodePlatform.aiClient.replace(Layer.succeedContext(Context.pick(AI.Service)(llm))),
-          PersistentPty.node.replace(PersistentPty.configured(daemon.options)),
-          Environment.node.replace(recordingEnvironmentLayer(spawns)),
-          Permission.node.replace(permissionLayer({ assert: () => Effect.void })),
-          Watcher.node.replace(Watcher.configured({ enabled: false })),
-          offlineModels,
-          model,
-        ],
-      ),
+  const server = (scope: Scope.Scope, flags?: string) => {
+    const app = AppNodeBuilder.build(
+      LayerNode.group([
+        Job.node,
+        PersistentPty.node,
+        Shell.daemonNode,
+        Session.node,
+        LocationServiceMap.node,
+        SessionRestart.node,
+      ]),
+      [
+        Global.node.replace(global),
+        Database.node.replace(Layer.succeedContext(database)),
+        LayerNodePlatform.aiClient.replace(Layer.succeedContext(Context.pick(AI.Service)(llm))),
+        PersistentPty.node.replace(PersistentPty.configured(daemon.options)),
+        Environment.node.replace(recordingEnvironmentLayer(spawns)),
+        Permission.node.replace(permissionLayer({ assert: () => Effect.void })),
+        Watcher.node.replace(Watcher.configured({ enabled: false })),
+        offlineModels,
+        model,
+      ],
+    )
+    return Layer.buildWithScope(
+      flags === undefined ? app : Layer.provide(app, Layer.succeed(Flag.Overrides, flags)),
       scope,
     )
+  }
   const shellSpawns = () => spawns.filter((spawn) => JSON.stringify(spawn).includes(idleCommand))
   return { daemon, llm: Context.get(llm, TestLLM.Test), project, server, shellSpawns }
 })
@@ -280,4 +285,5 @@ describe("shell commands across a graceful restart", () => {
           yield* resumed.wait(session.id)
         }),
     )
+
 })

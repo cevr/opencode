@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use opencode_kit::client::Server;
 use opencode_kit::wire_error::WireError;
-use rune_kit::diff::{DiffMode, FileDiff, FileStatus, parse, parse_folded};
+use rune_kit::diff::{DiffMode, FileDiff, FileStatus, parse, parse_folded, strip_ansi};
 use rune_kit::{FileNode, FileTree, TreeModel};
 use serde_json::Value;
 
@@ -183,6 +183,11 @@ pub(super) fn parse_diff_fields(raw_file: &str, status_str: &str, patch: &str) -
     if file.is_empty() {
         return None;
     }
+    // Strip ANSI escapes (e.g. `color.ui=always` / `color.diff=always`) before bare-hunk and
+    // full-context header checks; `strip_ansi` borrows without allocating when no ESC is present,
+    // and passing the cleaned slice avoids a second allocation inside `parse` / `parse_folded`.
+    let clean = strip_ansi(patch);
+    let patch: &str = &clean;
     let trimmed = patch.trim_start();
     let fold_full = full_context_header(patch);
     let parse_one = |p: &str| {
@@ -197,7 +202,7 @@ pub(super) fn parse_diff_fields(raw_file: &str, status_str: &str, patch: &str) -
     let parsed = if trimmed.starts_with("@@ ") {
         let old_hdr = if status_str == "added" { Cow::Borrowed("/dev/null") } else { Cow::Owned(format!("a/{file}")) };
         let new_hdr = if status_str == "deleted" { Cow::Borrowed("/dev/null") } else { Cow::Owned(format!("b/{file}")) };
-        let full = format!("--- {old_hdr}\n+++ {new_hdr}\n{patch}");
+        let full = format!("--- {old_hdr}\n+++ {new_hdr}\n{trimmed}");
         parse_one(&full)
     } else {
         // Any file header rune-kit reads: git's, or the `Index:` and `===` lines jsdiff writes
@@ -249,7 +254,7 @@ const REVIEW_CONTEXT: u32 = 4;
 
 /// Whether the patch comes from a producer that writes full context (a git header, or jsdiff's
 /// `---`/`+++` lines ending in a tab), so a single hunk from its first line is the whole file:
-/// Desktop's `completePatch` test.
+/// Desktop's `completePatch` test. Expects ANSI escapes to be stripped by the caller.
 fn full_context_header(patch: &str) -> bool {
     let header = patch.find("\n@@ ").map_or(patch, |i| &patch[..i]);
     let tabbed = |l: &str, p: &str| l.starts_with(p) && l.trim_end_matches('\r').ends_with('\t');
@@ -350,7 +355,7 @@ pub fn prepare_narrow_paths(paths: &[String], files: &[FileDiff]) -> Vec<(String
 /// Prepares one single-file inline narrow diff reusing an already-extracted `Side::New` `Arc<str>`
 /// from the main review `DiffSyntaxData` when available, preserving expandable context (`Sources`
 /// / `attached_texts`) and exact `sole_side` metrics without duplicating the full-file string body.
-fn inline_prepared_sharing_text(file: FileDiff, shared: Option<Arc<str>>) -> PreparedDiffDoc {
+pub fn inline_prepared_sharing_text(file: FileDiff, shared: Option<Arc<str>>) -> PreparedDiffDoc {
     let Some(shared) = shared else {
         return DiffDocState::inline_prepared(file);
     };
@@ -382,17 +387,10 @@ pub fn fetch_live_vcs(server: &Server, directory: &str) -> Option<FetchedVcs> {
         return None;
     }
     let loc = format!("location%5Bdirectory%5D={}", encode_uri_component(directory));
-    let vcs_val = server.get(&format!("/api/vcs?{loc}")).ok()?;
-    let branch = |k: &str| {
-        vcs_val["data"]["branch"][k]
-            .as_str()
-            .or_else(|| vcs_val["branch"][k].as_str())
-            .map(str::to_owned)
-    };
-    let (branch_current, branch_default) = (branch("current"), branch("default"));
-    let provider = vcs_val["data"]["provider"]
-        .as_str()
-        .or_else(|| vcs_val["provider"].as_str());
+    let vcs = server
+        .get_json_with(&format!("/api/vcs?{loc}"), opencode_kit::project::VcsHeadInfo::parse_json_bytes)
+        .ok()?;
+    let (branch_current, branch_default, provider) = (vcs.branch_current, vcs.branch_default, vcs.provider);
     // Before the server's first read of the repository `/api/vcs` has neither: the project list
     // or resolved `/api/location` `project.vcs` says whether the folder (including a cold Git
     // worktree outside `project.canonical`) has version control
@@ -405,18 +403,20 @@ pub fn fetch_live_vcs(server: &Server, directory: &str) -> Option<FetchedVcs> {
         if provider.is_some() || branch_current.is_some() {
             return Some(true);
         }
-        // Never hold `with_project_scope` across `server.get`, which may suspend on `wasm32` fibers.
-        let loc_val = server.get(&format!("/api/location?{loc}")).ok()?;
-        let data = loc_val.get("data").unwrap_or(&loc_val);
-        let project = &data["project"];
+        // Never hold `with_project_scope` across `server.get_json_with`, which may suspend on `wasm32` fibers.
+        let loc_vcs = server
+            .get_json_with(&format!("/api/location?{loc}"), opencode_kit::project::parse_location_vcs_bytes)
+            .ok()?;
         let has_vcs = opencode_kit::project::with_project_scope(scope, || {
-            let has_vcs = project["vcs"].as_str().is_some_and(|v| !v.is_empty())
-                || project["canonical"]
-                    .as_str()
+            let has_vcs = loc_vcs.vcs.as_deref().is_some_and(|v| !v.is_empty())
+                || loc_vcs
+                    .canonical
+                    .as_deref()
                     .and_then(opencode_kit::project::directory_vcs)
                     .unwrap_or(false)
-                || project["id"]
-                    .as_str()
+                || loc_vcs
+                    .id
+                    .as_deref()
                     .is_some_and(opencode_kit::project::project_git);
             opencode_kit::project::record_directory_vcs(directory, has_vcs);
             has_vcs

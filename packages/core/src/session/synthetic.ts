@@ -75,6 +75,14 @@ export const make = Effect.fnUntraced(function* (wake: (id: SessionSchema.ID) =>
     ).pipe(
       Effect.catchTag("SessionInbox.LifecycleConflict", () => new SyntheticConflictError({ sessionID, inputID: id })),
     )
+    // The user's own input (no source: an automation's standing instruction, upstream kept) wakes as upstream's does,
+    // after the admission and outside any transaction, so a slow wake holds no write lock; as prompt's sourceless path.
+    if (rule === "user" && !input.decided) {
+      if (!resume || (yield* store.get(sessionID))?.revert) return admitted
+      yield* markWake(sessionID)
+      yield* wake(sessionID)
+      return admitted
+    }
     // Rung only now, for the committed row (a retry of the same ID included), in its own transaction under the same
     // rule: a rolled-back admission threw above and rings nothing; a held input rings nothing.
     if (resume || input.decided)

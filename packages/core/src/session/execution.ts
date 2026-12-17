@@ -1,17 +1,20 @@
 export * as SessionExecution from "./execution.js"
 
-import { Cause, Context, Effect, Exit, Layer } from "effect"
+import { Cause, Clock, Context, Effect, Exit, Layer, Option } from "effect"
 import { Bus } from "../bus.js"
 import { CodeModeJob } from "../codemode/job.js"
 import { Database } from "../database/database.js"
+import { Flag } from "../flag.js"
 import { Job } from "../job.js"
 import { Instance } from "../instance/service.js"
 import { KV } from "../kv.js"
+import { SessionBackground } from "./background.js"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import type { StepFailedError } from "./error.js"
 import { SessionEvent } from "./event.js"
 import { SessionInbox } from "./inbox.js"
 import { SubagentReport } from "./execution/subagent-report.js"
+import { SessionProjector } from "./projector.js"
 import { SessionRunCoordinator } from "./run-coordinator.js"
 import { SessionRunner } from "./runner/index.js"
 import { SessionSchema } from "./schema.js"
@@ -78,6 +81,19 @@ export interface Interface {
    * settles it. Returns at once otherwise.
    */
   readonly reported?: (sessionID: SessionSchema.ID) => Effect.Effect<void>
+  /** Rechecks a held subagent report after blocking work settles or is cancelled. */
+  readonly recheckSubagent?: (
+    sessionID: SessionSchema.ID,
+    wake?: (sessionID: SessionSchema.ID) => Effect.Effect<void>,
+  ) => Effect.Effect<void>
+  /** Restores held-report bookkeeping for a rehydrated unclaimed subagent row after restart. */
+  readonly restoreHeldSubagent?: (sessionID: SessionSchema.ID, afterSeq?: number) => Effect.Effect<void>
+  /** Stops a cancelled idle held subagent's tree and optionally delivers its cancelled report. */
+  readonly cancelIdleSubagent?: (
+    sessionID: SessionSchema.ID,
+    stop: Effect.Effect<void>,
+    options: { readonly report: boolean },
+  ) => Effect.Effect<void>
 }
 
 /** How the restart sweep (SessionRestart) recovered a claim. */
@@ -237,6 +253,21 @@ export const layer = Layer.effect(
           kv.get(TOLD + sessionID).pipe(Effect.map((mark) => (typeof mark === "number" ? mark : undefined))),
         set: (sessionID, seq) => kv.set(TOLD + sessionID, seq),
       },
+      active: Effect.suspend<ReadonlySet<SessionSchema.ID>, never, never>(() =>
+        holder.coordinator ? holder.coordinator.activeNonStopping : Effect.succeed(new Set<SessionSchema.ID>()),
+      ),
+      isActive: (sessionID) =>
+        Effect.suspend<boolean, never, never>(() =>
+          holder.coordinator ? holder.coordinator.isActive(sessionID) : Effect.succeed(false),
+        ),
+      awaitIdle: (sessionID) =>
+        Effect.suspend<void, never, never>(() =>
+          holder.coordinator ? holder.coordinator.awaitIdle(sessionID) : Effect.void,
+        ),
+      // SessionExecution is Global-scoped while Flag.Service is Location-scoped; resolve the predicate
+      // through the Session's Location. Tests without a Flag location default to the flag off.
+      subagentJoinEnabled: SubagentReport.subagentJoinEnabledFor(store, instances),
+      pending: (sessionID) => SessionBackground.pendingInbox(db, store, sessionID),
     })
     // One terminal observation of a busy period: the parent's report, committed with the terminal event.
     const settle = Effect.fnUntraced(function* (
@@ -246,7 +277,28 @@ export const layer = Layer.effect(
       // Claim the Job generation before cancelling it so the settlement commit owns its outbox row.
       const settlement = yield* subagentReport.prepare(sessionID, outcome)
       if (outcome.type === "interrupted") yield* jobs.cancel(sessionID)
-      yield* publishTerminal(bus, sessionID, outcome, settlement.commit)
+      const publish: Effect.Effect<unknown> = publishTerminal(bus, sessionID, outcome, settlement.commit)
+      // A claimed Job skips its own persistence. If both publications roll back, save
+      // the idle summary, claim release and outbox together without the event.
+      const fallback = Effect.fnUntraced(function* (error: unknown) {
+        yield* Effect.logError("Failed to publish subagent terminal event", { sessionID, error })
+        const time = yield* Clock.currentTimeMillis
+        yield* db
+          .transaction(
+            () =>
+              SessionProjector.setIdle(db, sessionID, { outcome: outcome.type, time }).pipe(
+                Effect.andThen(() => settlement.commit()),
+              ),
+            { behavior: "immediate" },
+          )
+          .pipe(Effect.orDie)
+      })
+      yield* settlement.mode === "background"
+        ? publish.pipe(
+            Effect.catchDefect(() => publish.pipe(Effect.delay("100 millis"))),
+            Effect.catchDefect(fallback),
+          )
+        : publish
       // Post-commit delivery is best effort: a retained outbox marker is recovered on the
       // next restart, and a delivery defect must not fail the settled hook.
       yield* settlement.deliver.pipe(Effect.ignoreCause({ log: "Error", message: "Subagent report delivery failed" }))
@@ -257,6 +309,10 @@ export const layer = Layer.effect(
     const onRunnable = new Map<SessionSchema.ID, Effect.Effect<void, StepFailedError>>()
     // Fork (shell-lost-at-restart): recovered turns of Sessions archived at boot, settled as a stop at their first drain.
     const archivedAtBoot = new Set<SessionSchema.ID>()
+    yield* Effect.acquireRelease(
+      jobs.onSettled(() => subagentReport.recheckAll()),
+      (unsubscribe) => unsubscribe,
+    )
     // Why a Session's execution is being interrupted, read from the coordinator once it exists.
     let interruption: (sessionID: SessionSchema.ID) => InterruptReason | undefined = () => undefined
     // Stops a running execution as a user's stop, retiring its doorbells without resuming steering.
@@ -277,16 +333,23 @@ export const layer = Layer.effect(
     ): Effect.fn.Return<boolean, SessionRunner.RunError> {
       const session = yield* store.get(sessionID)
       if (!session) return yield* Effect.die(new Error(`Session not found: ${sessionID}`))
-      const result = yield* SessionRunner.Service.use((runner) =>
-        runner.drain({
-          sessionID,
-          at,
-          promotable,
-          interruption: () => interruption(sessionID),
-          onRunnable: onRunnable.get(sessionID),
-          stopReason: (reason) => stop(sessionID, reason),
-        }),
-      ).pipe(
+      const result = yield* Effect.gen(function* () {
+        const subagentJoin = Option.match(yield* Effect.serviceOption(Flag.Service), {
+          onNone: () => false,
+          onSome: (flags) => flags.current().subagent_join.enabled,
+        })
+        subagentReport.setJoin(sessionID, subagentJoin)
+        return yield* SessionRunner.Service.use((runner) =>
+          runner.drain({
+            sessionID,
+            at,
+            promotable,
+            interruption: () => interruption(sessionID),
+            onRunnable: onRunnable.get(sessionID),
+            stopReason: (reason) => stop(sessionID, reason),
+          }),
+        )
+      }).pipe(
         Effect.provideServiceEffect(CodeModeJob.Current, background),
         instances.provide(session),
         Effect.tapCause((cause) =>
@@ -438,6 +501,23 @@ export const layer = Layer.effect(
         }),
       stopped,
       reported: subagentReport.wait,
+      recheckSubagent: (sessionID, wake) =>
+        subagentReport.recheck(sessionID, wake).pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.failCause(cause)
+              : Effect.logWarning("Failed to recheck held subagent", { sessionID, cause }).pipe(Effect.asVoid),
+          ),
+        ),
+      restoreHeldSubagent: (sessionID, afterSeq) => subagentReport.restoreHeld(sessionID, afterSeq),
+      cancelIdleSubagent: (sessionID, stop, options) =>
+        subagentReport.cancelIdle(sessionID, stop, options.report).pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.failCause(cause)
+              : Effect.logWarning("Failed to cancel held subagent", { sessionID, cause }).pipe(Effect.asVoid),
+          ),
+        ),
     })
   }),
 )

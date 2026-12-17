@@ -19,8 +19,8 @@ import { waitOffered } from "../wait-guidance.js"
 
 export const name = "subagent"
 
-export const backgroundResult = (sessionID: SessionSchema.ID, wait: boolean, held?: Held) =>
-  held === undefined ? running(sessionID, wait) : heldResult(sessionID, held)
+export const backgroundResult = (sessionID: SessionSchema.ID, wait: boolean, join = false, held?: Held) =>
+  held === undefined ? running(sessionID, wait, join) : heldResult(sessionID, held)
 
 type Held = { readonly reason: string; readonly until: number }
 
@@ -36,11 +36,13 @@ const heldResult = (sessionID: SessionSchema.ID, held: Held) => ({
   ].join("\n"),
 })
 
-const running = (sessionID: SessionSchema.ID, wait: boolean) => ({
+const running = (sessionID: SessionSchema.ID, wait: boolean, join = false) => ({
   sessionID,
   status: "running" as const,
   output: [
-    `The subagent is working in the background (sessionID: ${sessionID}). You will receive a <background-result kind="subagent"> message when it goes idle, and again after each later round of work.`,
+    join
+      ? `The subagent is working in the background (sessionID: ${sessionID}). You will receive a <background-result kind="subagent"> message when it goes idle.`
+      : `The subagent is working in the background (sessionID: ${sessionID}). You will receive a <background-result kind="subagent"> message when it goes idle, and again after each later round of work.`,
     "DO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work.",
     wait
       ? "Keep working on other tasks, or call `wait` when you have nothing else to do."
@@ -72,10 +74,12 @@ export const Output = Schema.Struct({
   held: Schema.optionalKey(Schema.Struct({ reason: Schema.String, until: Schema.Number })),
   output: Schema.String,
 })
-export const description = (wait: boolean) =>
+export const description = (wait: boolean, join = false) =>
   [
     "Spawns an agent in a child session to work on the specified task.",
-    'Subagents always run in the background: the call returns immediately with a sessionID, and you receive a `<background-result kind="subagent">` message each time the child goes idle, including after later work.',
+    join
+      ? 'Subagents always run in the background: the call returns immediately with a sessionID, and you receive a `<background-result kind="subagent">` message when the child goes idle.'
+      : 'Subagents always run in the background: the call returns immediately with a sessionID, and you receive a `<background-result kind="subagent">` message each time the child goes idle, including after later work.',
     wait
       ? "Keep working on non-overlapping tasks, or call `wait` when you have nothing else to do. Do not sleep, poll, or proactively check on the child's progress."
       : "Keep working on non-overlapping tasks, or briefly tell the user what you launched and end your response. Do not sleep, poll, or proactively check on the child's progress.",
@@ -103,7 +107,7 @@ export const Plugin = {
         editor.add({
           name,
           options: { codemode: false },
-          description: description(waitOffered(flags)),
+          description: description(waitOffered(flags), flags.current().subagent_join.enabled),
           input: Input,
           output: Output,
           execute: (input, context) =>
@@ -241,7 +245,7 @@ export const Plugin = {
               // Fork (agent kinds): the plugin's verdict, so a held start is not answered as running.
               // By its model too: a model of a provider an external agent runs is that agent's to admit, on any agent.
               const admission = yield* externals.admit(agent.id, child.id, moved ?? child.model)
-              return backgroundResult(child.id, waitOffered(flags), admission?.held)
+              return backgroundResult(child.id, waitOffered(flags), flags.current().subagent_join.enabled, admission?.held)
             }).pipe(
               Effect.map((output) => ({
                 output,

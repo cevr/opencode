@@ -1,5 +1,6 @@
 import { Agent } from "@opencode/schema/agent"
 import { VideoID } from "@opencode/schema/generate"
+import { ShellPersistent } from "@opencode/schema/shell-persistent"
 import { Tool } from "@opencode/schema/tool"
 import { Schema } from "effect"
 import { Environment } from "../environment/index.js"
@@ -13,6 +14,7 @@ const Shell = Schema.Struct({
   command: Schema.String,
   /** Started with `detached: true`: it neither holds back its session's report nor ends with it. */
   detached: Schema.optionalKey(Schema.Boolean),
+  ...ShellPersistent.fields,
 })
 const Image = Schema.Struct({
   kind: Schema.Literal("image"),
@@ -66,6 +68,8 @@ export const RecoverySchema = Schema.Union([
     outstanding: Schema.optionalKey(Schema.Array(OutstandingItem)),
     /** Fork (subagent end closes shell jobs): the child's background shells its failed report ended. */
     ended: Schema.optionalKey(Schema.Array(OutstandingItem)),
+    /** Report cursor: only turns after this sequence belong to a held subagent's next report. */
+    afterSeq: Schema.optionalKey(Schema.Number),
   }),
 ])
 

@@ -20,10 +20,10 @@
 //! window hides, closes or quits.
 
 use std::borrow::Cow;
-use std::fmt;
 
+use opencode_kit::json::lenient::{KeyStr, LenientStr, LenientU64, drain_seq, lenient_arms, map_visitor, seq_visitor};
 use opencode_kit::model::ModelRef;
-use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Value, json, value::RawValue};
 
 use crate::App;
@@ -34,124 +34,6 @@ const KEY: &str = "rune.launch.catalog";
 const VERSION: u64 = 1;
 /// More models than a window's tabs run with.
 const MODELS: usize = 16;
-
-fn drain_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<(), A::Error> {
-    while seq.next_element::<IgnoredAny>()?.is_some() {}
-    Ok(())
-}
-
-fn drain_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<(), A::Error> {
-    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-    Ok(())
-}
-
-macro_rules! lenient_arms {
-    ($ty:ty, $default:expr) => {
-        type Value = $ty;
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("any JSON value")
-        }
-        fn visit_bool<E: de::Error>(self, _: bool) -> Result<$ty, E> { Ok($default) }
-        fn visit_i64<E: de::Error>(self, _: i64) -> Result<$ty, E> { Ok($default) }
-        fn visit_u64<E: de::Error>(self, _: u64) -> Result<$ty, E> { Ok($default) }
-        fn visit_f64<E: de::Error>(self, _: f64) -> Result<$ty, E> { Ok($default) }
-        fn visit_str<E: de::Error>(self, _: &str) -> Result<$ty, E> { Ok($default) }
-        fn visit_none<E: de::Error>(self) -> Result<$ty, E> { Ok($default) }
-        fn visit_unit<E: de::Error>(self) -> Result<$ty, E> { Ok($default) }
-    };
-}
-
-struct KeyStr<'de>(Cow<'de, str>);
-
-impl<'de> de::Deserialize<'de> for KeyStr<'de> {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = KeyStr<'de>;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a JSON object key")
-            }
-            fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
-                Ok(KeyStr(Cow::Borrowed(v)))
-            }
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(KeyStr(Cow::Owned(v.to_owned())))
-            }
-            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
-                Ok(KeyStr(Cow::Owned(v)))
-            }
-        }
-        d.deserialize_str(V)
-    }
-}
-
-struct LenientU64(Option<u64>);
-
-impl<'de> de::Deserialize<'de> for LenientU64 {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = LenientU64;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("any JSON value")
-            }
-            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> { Ok(LenientU64(Some(v))) }
-            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> { Ok(LenientU64(u64::try_from(v).ok())) }
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(LenientU64(None)) }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(LenientU64(None)) }
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(LenientU64(None)) }
-            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(LenientU64(None)) }
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(LenientU64(None)) }
-            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
-                drain_seq(seq)?;
-                Ok(LenientU64(None))
-            }
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-                drain_map(map)?;
-                Ok(LenientU64(None))
-            }
-        }
-        d.deserialize_any(V)
-    }
-}
-
-struct LenientStr<'de>(Option<Cow<'de, str>>);
-
-impl<'de> de::Deserialize<'de> for LenientStr<'de> {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = LenientStr<'de>;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("any JSON value")
-            }
-            fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
-                Ok(LenientStr(Some(Cow::Borrowed(v))))
-            }
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(LenientStr(Some(Cow::Owned(v.to_owned()))))
-            }
-            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
-                Ok(LenientStr(Some(Cow::Owned(v))))
-            }
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(LenientStr(None)) }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(LenientStr(None)) }
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(LenientStr(None)) }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(LenientStr(None)) }
-            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(LenientStr(None)) }
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(LenientStr(None)) }
-            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
-                drain_seq(seq)?;
-                Ok(LenientStr(None))
-            }
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-                drain_map(map)?;
-                Ok(LenientStr(None))
-            }
-        }
-        d.deserialize_any(V)
-    }
-}
 
 struct SavedCatalog<'de> {
     v: Option<u64>,
@@ -203,10 +85,81 @@ fn parse_saved_catalog(raw: &str) -> Option<SavedCatalog<'_>> {
     Some(payload)
 }
 
-fn parse_section(raw: Option<&RawValue>) -> Value {
-    match raw.map(|rv| rv.get().trim()) {
-        None | Some("[]" | "null") => Value::Null,
-        Some(text) => serde_json::from_str(text).unwrap_or(Value::Null),
+/// Streams a saved `/api/config` slice without building a `Value` DOM to detect decoded plugin
+/// option keys (`plugin_options`, `pluginOptions`, `plugin`, `plugins`), including `\uXXXX`-escaped
+/// keys, matching `app_meta::update_from_config`.
+fn config_has_plugin_options(raw: &str) -> bool {
+    fn is_plugin_key(k: &str) -> bool {
+        matches!(k, "plugin_options" | "pluginOptions" | "plugin" | "plugins")
+    }
+
+    struct DocScan(bool);
+    map_visitor!('de, DocScan, DocScan(false), |map| {
+        let mut found = false;
+        while let Some(KeyStr(key)) = map.next_key::<KeyStr<'de>>()? {
+            if is_plugin_key(&key) {
+                found = true;
+            }
+            map.next_value::<IgnoredAny>()?;
+        }
+        Ok(DocScan(found))
+    });
+
+    struct EntryScan(bool);
+    map_visitor!('de, EntryScan, EntryScan(false), |map| {
+        let (mut is_document, mut top_has, mut info_has) = (false, false, false);
+        while let Some(KeyStr(key)) = map.next_key::<KeyStr<'de>>()? {
+            match &*key {
+                "type" => is_document = map.next_value::<LenientStr<'de>>()?.0.as_deref() == Some("document"),
+                "info" => info_has = map.next_value::<DocScan>()?.0,
+                k if is_plugin_key(k) => {
+                    top_has = true;
+                    map.next_value::<IgnoredAny>()?;
+                }
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(EntryScan(if is_document { info_has } else { top_has }))
+    });
+
+    fn scan_seq<'de, A: SeqAccess<'de>>(seq: &mut A) -> Result<bool, A::Error> {
+        let mut found = false;
+        while let Some(EntryScan(hit)) = seq.next_element::<EntryScan>()? {
+            found |= hit;
+        }
+        Ok(found)
+    }
+
+    struct DataSeq(bool);
+    seq_visitor!('de, DataSeq, DataSeq(false), |seq| {
+        Ok(DataSeq(scan_seq(&mut seq)?))
+    });
+
+    struct RootV;
+    impl<'de> Visitor<'de> for RootV {
+        lenient_arms!(bool, false);
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            scan_seq(&mut seq)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut found = false;
+            while let Some(KeyStr(key)) = map.next_key::<KeyStr<'de>>()? {
+                if &*key == "data" {
+                    found = map.next_value::<DataSeq>()?.0;
+                } else {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(found)
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_str(raw);
+    match de.deserialize_any(RootV) {
+        Ok(found) if de.end().is_ok() => found,
+        _ => false,
     }
 }
 
@@ -227,23 +180,19 @@ pub(crate) fn restore(s: &mut App) {
     };
     rune::marks::mark("state.catalog");
     let pickers = &mut s.composer_ext.pickers;
-    {
-        let providers = parse_section(saved.providers);
-        pickers.load_providers(&providers);
-    }
-    {
-        let config = parse_section(saved.config);
-        pickers.load_config(&config);
+    pickers.load_providers_str(saved.providers.map_or("null", RawValue::get));
+    let config_raw = saved.config.map_or("null", RawValue::get);
+    pickers.load_config_str(config_raw);
+    // `save` only stores `{ type: "document", info: { model } }` (never plugin options), so only
+    // materialize a `Value` for `app_meta` if a saved document carries decoded plugin option keys.
+    if config_has_plugin_options(config_raw) {
+        let config = serde_json::from_str(config_raw).unwrap_or(Value::Null);
         crate::plugin_host::services::app_meta::update_from_config(&config);
+    } else {
+        crate::plugin_host::services::app_meta::update_from_config(&Value::Null);
     }
-    {
-        let models = parse_section(saved.models);
-        pickers.load_models(&models);
-    }
-    {
-        let agents = parse_section(saved.agents);
-        pickers.load_agents(&agents);
-    }
+    pickers.load_models_str(saved.models.map_or("null", RawValue::get));
+    pickers.load_agents_str(saved.agents.map_or("null", RawValue::get));
 }
 
 /// Keeps what the window's sessions run with, for the next launch. Only from a catalog the
@@ -256,15 +205,48 @@ pub(crate) fn save(s: &App) {
         return;
     }
     let crate::Source::Live { server, .. } = &*s.source else { return };
-    // The models on screen first: the open session's pick, the tabs' sessions', then what a new
-    // session would start with.
-    let mut wanted: Vec<ModelRef> = Vec::new();
+    // Prioritize the active pick, what a new session would start with, and recent picks before
+    // other tabs so their base/speed pairs are not crowded out, reserving each pair atomically
+    // against `MODELS` so a base model is never queued without its speed variant.
+    let mut wanted: Vec<&opencode_kit::model::Model> = Vec::with_capacity(MODELS);
     let mut want = |m: ModelRef| {
-        if !m.id.is_empty() && !wanted.iter().any(|w| w.id == m.id && w.provider == m.provider) {
-            wanted.push(m);
+        if m.id.is_empty() {
+            return;
+        }
+        let Some(entry) = catalog.models.find_ref(&m.provider, &m.id) else {
+            return;
+        };
+        let base = catalog
+            .models
+            .speed(&entry.key)
+            .filter(|sp| !sp.base.is_empty() && sp.base.as_str() != entry.id())
+            .and_then(|sp| catalog.models.find_ref(entry.provider(), &sp.base));
+        let missing_base = base.filter(|b| !wanted.iter().any(|w| w.id() == b.id() && w.provider() == b.provider()));
+        let missing_entry = !wanted.iter().any(|w| w.id() == entry.id() && w.provider() == entry.provider());
+        let needed = usize::from(missing_base.is_some()) + usize::from(missing_entry);
+        if needed == 0 || wanted.len() + needed > MODELS {
+            return;
+        }
+        if let Some(b) = missing_base {
+            wanted.push(b);
+        }
+        if missing_entry {
+            wanted.push(entry);
         }
     };
     want(crate::pickers::PickerHost::selection(s).model);
+    pickers.fallback_model().into_iter().for_each(&mut want);
+    let connected = |provider: &str| catalog.provider_order.is_empty() || catalog.provider_order.iter().any(|p| p == provider);
+    for key in &pickers.prefs.recent {
+        let std_key = pickers.standard_key(key);
+        if let Some(m) = catalog.models.find_key(&std_key).filter(|m| connected(m.provider())) {
+            want(pickers.with_remembered_speed(ModelRef {
+                id: m.id().to_owned(),
+                provider: m.provider().to_owned(),
+                variant: String::new(),
+            }));
+        }
+    }
     for tab in s.tabs.iter().filter(|t| !t.is_draft()) {
         if let Some(info) = s.sessions.iter().find(|x| x.id == tab.id)
             && let Some(m) = info.model.as_deref()
@@ -272,16 +254,18 @@ pub(crate) fn save(s: &App) {
             want(m.clone());
         }
     }
-    pickers.fallback_model().into_iter().for_each(&mut want);
     catalog.configured.iter().cloned().for_each(&mut want);
     let mut agents: Vec<&String> = catalog.agent_models.keys().collect();
     agents.sort();
-    agents.into_iter().filter_map(|a| catalog.agent_models.get(a)).cloned().for_each(&mut want);
+    agents
+        .into_iter()
+        .filter_map(|a| catalog.agent_models.get(a))
+        .cloned()
+        .map(|m| pickers.with_remembered_speed(m))
+        .for_each(&mut want);
     let paid = |m: &opencode_kit::model::Model| catalog.paid.contains(&m.key);
     let models: Vec<Value> = wanted
-        .iter()
-        .take(MODELS)
-        .filter_map(|m| catalog.models.iter().find(|x| x.id() == m.id && x.provider() == m.provider))
+        .into_iter()
         .map(|m| {
             let mut v = json!({
                 "id": m.id(),
@@ -292,8 +276,14 @@ pub(crate) fn save(s: &App) {
                 // whether its input does all that makes one of OpenCode's models free.
                 "cost": [{ "input": if paid(m) && !m.free() { 1.0 } else { 0.0 }, "output": if paid(m) { 1.0 } else { 0.0 } }],
             });
+            if let Some(id) = m.default_variant() {
+                v["experimental"] = json!({ "defaultVariant": id });
+            }
             if let Some(context) = catalog.limits.get(&m.key) {
                 v["limit"] = json!({ "context": context });
+            }
+            if let Some(sp) = catalog.models.speed(&m.key) {
+                v["speed"] = json!({ "base": sp.base, "id": sp.id, "faster": sp.faster });
             }
             v
         })

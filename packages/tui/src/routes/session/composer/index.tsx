@@ -5,7 +5,7 @@ import { SplitBorder } from "../../../ui/border"
 import { Keymap } from "../../../context/keymap"
 import { SubagentsTab } from "./subagents-tab"
 import { ShellTab } from "./shell-tab"
-import { ScriptsTab } from "./scripts-tab"
+import { JobsTab } from "./jobs-tab"
 import { TerminalsTab } from "./terminals-tab"
 import { PluginTab } from "./plugin-tab"
 import type { ComposerTab as PluginComposerTab } from "@opencode/plugin/tui/context"
@@ -141,7 +141,7 @@ export function Composer(props: ComposerProps) {
             </Slot>
             <SubagentsTab sessionID={props.sessionID} />
             <ShellTab sessionID={props.sessionID} />
-            <ScriptsTab sessionID={props.sessionID} />
+            <JobsTab sessionID={props.sessionID} />
             <Show when={props.terminals}>
               <TerminalsTab sessionID={props.sessionID} visibleTerminalID={props.visibleTerminalID} />
             </Show>

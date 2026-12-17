@@ -1,5 +1,5 @@
 import type { SessionInboxEnqueued, SessionMessageAssistant, SessionMessageInfo } from "@opencode/client"
-import { createEffect, createMemo, on, onCleanup, type Accessor } from "solid-js"
+import { batch, createEffect, createMemo, on, onCleanup, type Accessor } from "solid-js"
 import { createStore, produce, reconcile, unwrap } from "solid-js/store"
 import { useConfig } from "../../config"
 import { useData } from "../../context/data"
@@ -53,6 +53,7 @@ export function createSessionRows(
   onSynced?: (sessionID: string) => void,
   beforePublish?: () => void,
   activityItem: () => ActivityItem | undefined = () => undefined,
+  onRebuilt?: (delta: number) => void,
 ) {
   const data = useData()
   const client = useClient()
@@ -99,22 +100,26 @@ export function createSessionRows(
   // Most rebuilds follow a message that only adds rows at the end (a finished subagent's report, an
   // idle marker) or changes none; those skip the keyed reconcile, the bulk of a rebuild's cost.
   function rebuild() {
-    const next = reduce()
-    const current = unwrap(rows)
-    let same = 0
-    while (same < current.length && same < next.length && sameRow(current[same]!, next[same]!)) same++
-    if (same === current.length) {
-      if (same < next.length) setRows(produce((draft) => draft.push(...next.slice(same).map(keyed))))
-      return
-    }
-    setRows(
-      produce((draft) => {
-        draft.forEach((row) => {
-          row.key = rowKey(row)
-        })
-      }),
-    )
-    setRows(reconcile(next.map(keyed), { key: "key" }))
+    const before = rows.length
+    batch(() => {
+      const next = reduce()
+      const current = unwrap(rows)
+      let same = 0
+      while (same < current.length && same < next.length && sameRow(current[same]!, next[same]!)) same++
+      if (same === current.length) {
+        if (same < next.length) setRows(produce((draft) => draft.push(...next.slice(same).map(keyed))))
+      } else {
+        setRows(
+          produce((draft) => {
+            draft.forEach((row) => {
+              row.key = rowKey(row)
+            })
+          }),
+        )
+        setRows(reconcile(next.map(keyed), { key: "key" }))
+      }
+      onRebuilt?.(rows.length - before)
+    })
   }
 
   function pendingPermissions() {

@@ -1,11 +1,12 @@
 //! Host-to-VM signal firing and per-VM event/process/watcher/WebSocket/media dispatch for
 //! [`super::poll`].
 
+use opencode_plugin_runtime::machines::LiveVm;
 use rune::Tx;
 use rune_psychoscript::bridge::{HostCtx, Val};
 use rune_psychoscript::{Data, JsVal, Script};
 
-use super::super::{plugin, poll_state};
+use super::super::{engine, plugin, poll_state};
 use crate::App;
 use crate::plugin_host::{cx, services};
 use crate::shell::perf::spans;
@@ -64,6 +65,7 @@ fn fire_with_args(
 ) -> bool {
     let p = &app.plugins.list[i];
     p.script()
+        .and_then(engine::as_script)
         .is_some_and(|script| fire_signal_on(app, &p.half, script, signal, push))
 }
 
@@ -81,12 +83,66 @@ fn fire_value(app: &App, i: usize, signal: JsVal, args: Data) -> bool {
 
 /// Fires plugin `i`'s host signal `name` with `payload`, if its running VM made it.
 pub fn fire_named(app: &App, i: usize, name: &str, payload: Data) -> bool {
+    engine::ready(app).is_some_and(|eng| (eng.fire_named)(app, i, name, payload))
+}
+
+pub(in crate::plugin_host::runtime) fn fire_named_impl(app: &App, i: usize, name: &str, payload: Data) -> bool {
     let p = &app.plugins.list[i];
-    let Some(vm) = p.script().and_then(Script::vm_id) else { return false };
+    let Some(vm) = p.script().and_then(LiveVm::vm_id) else { return false };
     let Some(signal) = p.half.signal(vm, name) else {
         return false;
     };
     fire_value(app, i, signal, payload)
+}
+
+#[inline]
+fn event_listener_matches(
+    (listener_vm, prefix, server, _): &(u64, String, Option<String>, JsVal),
+    vm: u64,
+    srv: &str,
+    ty: &str,
+    active_srv: Option<&str>,
+) -> bool {
+    *listener_vm == vm
+        && ty.starts_with(prefix.as_str())
+        && match server.as_deref() {
+            Some("*") => true,
+            Some(f) => f == srv,
+            None => active_srv == Some(srv),
+        }
+}
+
+/// Whether `half` has at least one `Server.OnEvent` listener on `vm` matching any queued event
+/// in `events` (identical VM, prefix, wildcard, and server-scoping rules to `dispatch_vm_work`).
+pub(super) fn half_matches_any_event(
+    half: &plugin::Half,
+    vm: u64,
+    events: &[(String, String, std::sync::Arc<serde_json::Value>)],
+    active_srv: Option<&str>,
+) -> bool {
+    if events.is_empty() {
+        return false;
+    }
+    let listeners = half.events.borrow();
+    if listeners.is_empty() {
+        return false;
+    }
+    events.iter().any(|(srv, ty, _)| {
+        listeners.iter().any(|entry| event_listener_matches(entry, vm, srv, ty, active_srv))
+    })
+}
+
+fn build_event_val(hctx: &mut HostCtx<'_>, srv: &str, ty: &str, data: &serde_json::Value) -> Val {
+    let event = hctx.new_object(3);
+    let ty_val = hctx.new_str(ty);
+    hctx.obj_set(event, KEY_EVENT_TYPE, ty_val);
+    if !data.is_null() {
+        let data_val = services::json_to_val(hctx, data);
+        hctx.obj_set(event, KEY_EVENT_DATA, data_val);
+    }
+    let srv_val = hctx.new_str(srv);
+    hctx.obj_set(event, KEY_EVENT_SERVER_ID, srv_val);
+    event
 }
 
 pub(super) struct VmDispatchCtx<'a> {
@@ -151,34 +207,20 @@ pub(super) fn dispatch_vm_work(
             Vec::new()
         };
         if !half.events.borrow().is_empty() && (!caught.is_empty() || !ctx.events.is_empty()) {
+            let mut listeners: Vec<JsVal> = Vec::new();
             for (srv, ty, data) in caught.iter().chain(ctx.events) {
-                let listeners: Vec<JsVal> = half
-                    .events
-                    .borrow()
-                    .iter()
-                    .filter(|(v, prefix, server, _)| {
-                        *v == vm
-                            && ty.starts_with(prefix.as_str())
-                            && match server.as_deref() {
-                                Some("*") => true,
-                                Some(f) => f == srv,
-                                None => ctx.active_srv == Some(srv.as_str()),
-                            }
-                    })
-                    .map(|(_, _, _, s)| s.clone())
-                    .collect();
-                for signal in listeners {
-                    ran |= fire_with_args(app, i, signal, |hctx, vals| {
-                        let event = hctx.new_object(3);
-                        let ty_val = hctx.new_str(ty);
-                        hctx.obj_set(event, KEY_EVENT_TYPE, ty_val);
-                        if !data.is_null() {
-                            let data_val = services::json_to_val(hctx, data);
-                            hctx.obj_set(event, KEY_EVENT_DATA, data_val);
+                listeners.clear();
+                {
+                    let registered = half.events.borrow();
+                    for entry in registered.iter() {
+                        if event_listener_matches(entry, vm, srv, ty, ctx.active_srv) {
+                            listeners.push(entry.3.clone());
                         }
-                        let srv_val = hctx.new_str(srv);
-                        hctx.obj_set(event, KEY_EVENT_SERVER_ID, srv_val);
-                        vals.push(event);
+                    }
+                }
+                for signal in listeners.drain(..) {
+                    ran |= fire_with_args(app, i, signal, |hctx, vals| {
+                        vals.push(build_event_val(hctx, srv, ty, data));
                     });
                 }
             }

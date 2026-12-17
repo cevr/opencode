@@ -16,6 +16,7 @@ import { ShellResult } from "@opencode/core/shell/result"
 import { Tool } from "@opencode/core/tool"
 import { modelTools } from "@opencode/core/tool/model-policy"
 import { ShellTool } from "@opencode/core/tool/plugin/shell"
+import { waitOffered } from "@opencode/core/tool/wait-guidance"
 import { WaitTool } from "@opencode/core/tool/plugin/wait"
 import { ToolOutput } from "@opencode/core/tool-output"
 import { SessionEvent } from "@opencode/schema/session-event"
@@ -118,6 +119,36 @@ describe("WaitTool", () => {
   disabled.it.live("requires explicit opt-in even with full Code Mode", () =>
     Effect.gen(function* () {
       expect(yield* registerWait).toBeUndefined()
+    }),
+  )
+
+  const joinEnv = codemodeEnv("full_codemode,codemode_wait,subagent_join")
+  joinEnv.it.live("is not offered with subagent_join and drops the Code Mode wait hint", () =>
+    Effect.gen(function* () {
+      expect(yield* registerWait).toBeUndefined()
+      const flags = yield* Flag.Service
+      expect(waitOffered(flags)).toBe(false)
+
+      const jobs = yield* Job.Service
+      const sessions = yield* Session.Service
+      const { execute } = yield* joinEnv.run
+      const session = yield* sessions.create({
+        title: "wait-join-test",
+        location: { directory: AbsolutePath.make("/project") },
+      })
+      const gate = yield* Deferred.make<void>()
+      const job = yield* execute(
+        ctxFor(session.id),
+        () =>
+          Deferred.await(gate).pipe(
+            Effect.as({ content: [{ type: "text" as const, text: "done" }], output: "done", metadata: {} }),
+          ),
+        { background: true },
+      )
+      const text = String(job.content?.[0]?.type === "text" ? job.content[0].text : "")
+      expect(text).toContain("You'll be notified when it finishes. Don't poll, sleep, or run it again.")
+      expect(text).not.toContain("`wait`")
+      yield* jobs.cancel(String(job.metadata?.jobID), { quiet: true })
     }),
   )
 
@@ -487,6 +518,43 @@ describe("WaitTool", () => {
       expect(String(promoted.output)).toContain("user message arrived")
       expect(yield* sessions.inbox(session.id)).toMatchObject([{ id: ref.id, delivery: "steer" }])
       yield* jobs.cancel("cm_queue", { quiet: true })
+    }),
+  )
+
+  env.it.live("an incoming or pending automation steer interrupts wait without being collected", () =>
+    Effect.gen(function* () {
+      const waitTool = yield* registerWait
+      const jobs = yield* Job.Service
+      const sessions = yield* Session.Service
+      const inbox = yield* SessionInbox.Service
+      const session = yield* sessions.create({
+        title: "wait-automation",
+        location: { directory: AbsolutePath.make("/project") },
+      })
+      yield* jobs.start({
+        id: "cm_pending",
+        type: "codemode",
+        background: true,
+        recovery: { kind: "codemode", sessionID: session.id, jobID: "cm_pending" },
+        run: Effect.never,
+      })
+      const id = SessionMessage.ID.create()
+      const wait = waitTool!.execute({}, ctxFor(session.id)).pipe(Effect.provideService(WaitTool.MaxWaitMs, 1000))
+      const admitted = inbox.admit({
+        id,
+        sessionID: session.id,
+        item: {
+          type: "synthetic",
+          delivery: "steer",
+          payload: { text: "Review the build", metadata: { source: "automation" } },
+        },
+      })
+      const interrupted = yield* wait.pipe(Effect.provideService(WaitTool.OnHolding, Effect.asVoid(admitted)))
+      expect(String(interrupted.output)).toContain("automation")
+      expect(String(interrupted.output)).toContain("cm_pending")
+      expect(String((yield* wait).output)).toContain("automation")
+      expect(yield* sessions.inbox(session.id)).toMatchObject([{ id, delivery: "steer" }])
+      yield* jobs.cancel("cm_pending", { quiet: true })
     }),
   )
 

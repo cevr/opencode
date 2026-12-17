@@ -1,9 +1,10 @@
 //! Export-time heap byte attribution for desktop stores, HTTP/TLS pools, and rewind recording
-//! (`app.diag.rewind`, `app.restore`, `app.catalog`, `app.switcher`, `app.mentions`,
+//! (`app.diag.rewind`, `app.restore`, `app.inbox.queue`, `app.catalog`, `app.switcher`, `app.mentions`,
 //! `app.search`, `app.add_menu`, `app.subagents.shells`, `app.todos.plan_cache`, `app.panels.side`,
 //! `app.panels.root_cache`, `app.browser.rpc_reconcile_scratch`, `app.net_trust.pools`,
 //! `app.servers.http_agents`, `app.servers.snaps`, `app.session.flags`, `app.session.meta`,
-//! `app.timeline.fx`, and `app.composer.attachments`).
+//! `app.timeline.fx`, `app.timeline.agent_rows`, `app.session.menus_and_toasts`,
+//! `app.ui.keymap_and_popups`, and `app.composer.attachments`).
 //!
 //! - Runs strictly on demand inside [`super::collect`] without touching `Tracked` cells.
 //! - Reuses the parent `seen_bytes` pointer set so shared `Arc<str>` / `Arc<ModelRef>` /
@@ -36,6 +37,9 @@ pub(super) fn collect(
     }
     if let Some(restore) = app.kernel.slots.try_untracked(&crate::restore::RESTORE) {
         push("app.restore", restore.estimated_bytes_dedup(seen_bytes));
+    }
+    if let Some(queue_ops) = app.kernel.slots.try_untracked(&crate::queue::QUEUE_OPS) {
+        push("app.inbox.queue", queue_ops.estimated_bytes(seen_bytes));
     }
     if let Some(catalog) = app.kernel.slots.try_untracked(&crate::session_catalog::CATALOG) {
         push("app.catalog", catalog.estimated_bytes());
@@ -85,6 +89,9 @@ pub(super) fn collect(
     push("app.workspace.projects_state", projects_state);
     push("app.mcp.hub", mcp_hub_bytes(app, seen_bytes));
     push("app.shell.kernel_and_tabs", kernel_and_tabs_bytes(app, seen_bytes));
+    push("app.timeline.agent_rows", super::caches::agent_rows_bytes(app));
+    push("app.session.menus_and_toasts", super::caches::menus_and_toasts_bytes(app, seen_bytes));
+    push("app.ui.keymap_and_popups", super::caches::keymap_and_popups_bytes(app));
 }
 
 fn string_slice_bytes(items: &[String], cap: usize) -> usize {
@@ -126,21 +133,7 @@ fn half_and_projects_state_bytes(app: &App, seen_bytes: &mut HashSet<usize>) -> 
                 .organize_order
                 .iter()
                 .map(|(k, v)| k.capacity().saturating_add(string_slice_bytes(v.as_slice(), v.capacity()))),
-        ))
-        .saturating_add(
-            inner
-                .customize
-                .collapsed
-                .len()
-                .saturating_mul(size_of::<(String, bool)>().saturating_mul(2)),
-        )
-        .saturating_add(sat_sum(inner.customize.collapsed.keys().map(String::capacity)))
-        .saturating_add(vec_bytes(&inner.customize.filters.status))
-        .saturating_add(string_slice_bytes(&inner.customize.filters.server, inner.customize.filters.server.capacity()))
-        .saturating_add(string_slice_bytes(&inner.customize.filters.project, inner.customize.filters.project.capacity()))
-        .saturating_add(table_bytes::<String, usize>(inner.customize.limits.capacity()))
-        .saturating_add(sat_sum(inner.customize.limits.keys().map(String::capacity)))
-        .saturating_add(string_slice_bytes(&inner.recent.pins, inner.recent.pins.capacity()));
+        ));
     match &inner.import.state {
         crate::projects::import::State::Idle => {}
         crate::projects::import::State::Picking { target, .. }
@@ -268,19 +261,12 @@ fn composer_attachments_bytes(app: &App, seen_bytes: &mut HashSet<usize>) -> usi
 
 /// Estimates heap bytes retained by the shared `rune_mcp` tool catalog (`Arc<[McpTool]>`,
 /// deduplicated against `seen_bytes`) and the window's `MCP` dialog/server-status cache.
-fn add_mcp_dir<'a>(
-    mcp: &crate::mcp::Mcp,
-    dir: &'a str,
-    seen_dirs: &mut HashSet<&'a str>,
+fn add_mcp_dir(
+    dir: &str,
+    list: &[opencode_kit::integration::McpServer],
     total: &mut usize,
 ) {
     use opencode_kit::integration::{McpServer, McpStatus};
-    if !seen_dirs.insert(dir) {
-        return;
-    }
-    let Some(list) = mcp.servers(dir) else {
-        return;
-    };
     *total = total
         .saturating_add(dir.len())
         .saturating_add(list.len().saturating_mul(size_of::<McpServer>()));
@@ -330,16 +316,9 @@ fn mcp_hub_bytes(app: &App, seen_bytes: &mut HashSet<usize>) -> usize {
                 .saturating_add(sign_in.name().len())
                 .saturating_add(sign_in.attempt().len());
         }
-        let mut seen_dirs: HashSet<&str> = HashSet::new();
-        add_mcp_dir(mcp, "", &mut seen_dirs, &mut total);
-        if let Some(open) = &mcp.open {
-            add_mcp_dir(mcp, &open.dir, &mut seen_dirs, &mut total);
-        }
-        for proj in Tracked::untracked(&app.projects) {
-            add_mcp_dir(mcp, &proj.directory, &mut seen_dirs, &mut total);
-        }
-        for sess in Tracked::untracked(&app.sessions) {
-            add_mcp_dir(mcp, sess.directory.as_str(), &mut seen_dirs, &mut total);
+        for (server, dir, list) in mcp.iter_servers() {
+            total = total.saturating_add(server.as_str().len());
+            add_mcp_dir(dir, list, &mut total);
         }
     }
     total

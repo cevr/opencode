@@ -113,8 +113,8 @@ export const Exempt: Record<string, { readonly sites: number; readonly why: stri
     why: "a plugin's prompt and synthetic: source `plugin`, or none inside the user's own command (pluginSource)",
   },
   "packages/core/src/automation.ts": {
-    sites: 3,
-    why: "an automation's scheduled prompt: the user's standing instruction naming the session; upstream kept (owner question)",
+    sites: 2,
+    why: "an automation's scheduled task, a synthetic notice since upstream 5cf1d4ac8d: the user's standing instruction naming the session; upstream kept (owner question)",
   },
   "packages/core/src/tool/plugin/subagent.ts": {
     sites: 2,
@@ -125,8 +125,8 @@ export const Exempt: Record<string, { readonly sites: number; readonly why: stri
     why: "the cross-session tools (session_tools flag): a user-requested prompt to an independent session, and a new session's first prompt, each from a live, prompted turn (as the subagent tool's); upstream kept",
   },
   "packages/core/src/tool/plugin/codemode-agents.ts": {
-    sites: 4,
-    why: "Code Mode's agent() prompting the child it created: its task, a retry of it, a schema reminder, and a worker handle's turn (a deliberate act of a live, prompted parent); upstream kept",
+    sites: 5,
+    why: "Code Mode's agent() prompting the child it created: its task, a retry of it, a schema reminder (on both the plain and the subagent_join path), and a worker handle's turn (a deliberate act of a live, prompted parent); upstream kept",
   },
   "packages/core/src/plugin/home-memory.ts": {
     sites: 1,
