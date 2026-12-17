@@ -914,7 +914,15 @@ const digestQueued = Effect.fn("SessionInbox.digestQueued")(function* (
       payload: SyntheticPayload.make({
         text: event.text ?? merging.map((item) => item.payload.text).join(event.separator),
         description: event.description ?? `${take} background results`,
-        metadata: { digest: merging.map((item) => item.id) },
+        metadata: {
+          digest: merging.map((item) => item.id),
+          // Each result's notice as it was before the digest folded it (kind, description, state), for the TUI.
+          results: merging.map((item) => ({
+            id: item.id,
+            description: item.payload.description,
+            metadata: item.payload.metadata,
+          })),
+        },
       }),
       delivery: "queue",
     },

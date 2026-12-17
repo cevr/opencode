@@ -677,6 +677,70 @@ test("updates session location when moved", async () => {
   }
 })
 
+test("shows the location-switched row a live session.moved adds to the open transcript", async () => {
+  const events = createEventStream()
+  const sessionID = "ses_test"
+  const moved = "/tmp/opencode-moved"
+  const calls = createFetch((url) => {
+    if (url.pathname === `/api/session/${sessionID}`)
+      return json({
+        data: {
+          id: sessionID,
+          projectID: "proj_test",
+          cost: 0,
+          tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+          time: { created: 0, updated: 0 },
+          title: "Test session",
+          location: { directory },
+        },
+      })
+    if (url.pathname === `/api/session/${sessionID}/message`) return json({ data: [], cursor: {} })
+  }, events)
+  let data!: ReturnType<typeof useData>
+  let rows!: ReturnType<typeof createSessionRows>
+  let synced = false
+
+  function Probe() {
+    data = useData()
+    rows = createSessionRows(
+      () => sessionID,
+      () => (synced = true),
+    )
+    return <box />
+  }
+
+  const app = await testRender(() => (
+    <TestTuiContexts>
+      <ClientProvider api={createApi(calls.fetch)}>
+        <ProjectProvider>
+          <DataProvider>
+            <Probe />
+          </DataProvider>
+        </ProjectProvider>
+      </ClientProvider>
+    </TestTuiContexts>
+  ))
+
+  try {
+    await data.session.sync(sessionID)
+    await wait(() => synced)
+    emitEvent(events, {
+      id: "evt_moved_live",
+      created: 1,
+      type: "session.moved",
+      durable: durable(sessionID),
+      data: { sessionID, location: { directory: moved }, projectID: "project-moved" },
+    })
+    await wait(() => rows.some((row) => row.type === "message" && row.messageID === "msg_moved_live"))
+    expect(data.session.message.get(sessionID, "msg_moved_live")).toMatchObject({
+      type: "location-switched",
+      location: { directory: moved },
+    })
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
 test("restores running manual compaction before applying live deltas", async () => {
   const events = createEventStream()
   const calls = createFetch((url) => {

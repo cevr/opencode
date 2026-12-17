@@ -148,6 +148,7 @@ export function createPluginContext(input: {
   options: Readonly<Record<string, any>> | undefined
   owned: Dispose[]
   registry: Registry
+  resumeToken?: string
 }): Context {
   const host = input.host
   input.owned.push(async () => host.panel?.release(input.id))
@@ -210,6 +211,7 @@ export function createPluginContext(input: {
   })
   context = {
     options: input.options ?? {},
+    ...(input.resumeToken === undefined ? {} : { resumeToken: input.resumeToken }),
     get location() {
       return host.location.current
     },

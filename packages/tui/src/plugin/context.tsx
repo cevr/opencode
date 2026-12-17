@@ -120,7 +120,9 @@ export function modelPickerActions(): readonly RegisteredModelPickerAction[] {
   return pickerActions()()
 }
 
-export function PluginProvider(props: ParentProps<{ packages: PackageSource; directories: string[] }>) {
+export function PluginProvider(
+  props: ParentProps<{ packages: PackageSource; directories: string[]; resumeToken?: string }>,
+) {
   const host = usePluginHost()
   const log = useLog({ component: "plugin" })
   const config = useConfig()
@@ -244,6 +246,7 @@ export function PluginProvider(props: ParentProps<{ packages: PackageSource; dir
       id,
       options: item.options,
       owned,
+      resumeToken: props.resumeToken,
       registry: {
         has: (kind, name) => Boolean(store.registrations[id]?.[kind][name]),
         set: (

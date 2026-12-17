@@ -998,6 +998,8 @@ export type InlineMathRenderer = (tex: string) => string | undefined
 
 export interface Context {
   readonly options: Readonly<Record<string, any>>
+  /** The terminal's OSC 7577 program resume token, when it gave one: for the TUI's reporting alone, never a child. */
+  readonly resumeToken?: string
   readonly location: LocationRef | undefined
   readonly app: App
   readonly renderer: CliRenderer

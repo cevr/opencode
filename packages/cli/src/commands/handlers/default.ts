@@ -19,6 +19,7 @@ import { findSession } from "../../session-target"
 import { errorMessage } from "../../util/error"
 import { BootTrace } from "@opencode/util/boot-trace"
 import { Reexec } from "../../reexec"
+import { resumeToken } from "../../resume-token"
 
 export default Runtime.handler(Commands, (input) =>
   Effect.gen(function* () {
@@ -185,6 +186,7 @@ export default Runtime.handler(Commands, (input) =>
         prepare: (spec, install = true) => runPromise(install ? npm.add(spec) : npm.resolve(spec)),
       },
       environment: requestedServer === undefined ? Env.session() : undefined,
+      resumeToken: resumeToken(),
       terminalHandoff: () => preflight.finish(),
       log: (level, message, tags) => {
         const effect =

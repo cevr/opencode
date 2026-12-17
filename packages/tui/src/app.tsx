@@ -208,6 +208,8 @@ export type TuiInput = {
   updater?: UpdateSource
   packages: PackageSource
   environment?: Readonly<Record<string, string>>
+  /** The terminal's OSC 7577 program resume token, for TUI plugins (taken from process.env before children). */
+  resumeToken?: string
   terminalHandoff?: () => Promise<
     | {
         readonly renderer: CliRenderer
@@ -465,6 +467,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                                                                                 <PluginProvider
                                                                                   packages={input.packages}
                                                                                   directories={pluginDirectories}
+                                                                                  resumeToken={input.resumeToken}
                                                                                 >
                                                                                   <App />
                                                                                 </PluginProvider>

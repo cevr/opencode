@@ -298,6 +298,75 @@ test("reconciles a stale running tool when execution settles", async () => {
   }
 })
 
+test("a session read keeps the rows live events added meanwhile, in order", async () => {
+  const listeners = new Set<Parameters<CreateDataInput["event"]["listen"]>[0]>()
+  const started = Promise.withResolvers<void>()
+  const gate = Promise.withResolvers<void>()
+  const api = OpenCode.make({
+    baseUrl: "http://opencode.local",
+    fetch: async (input, init) => {
+      const pathname = new URL((input instanceof Request ? input : new Request(input, init)).url).pathname
+      if (pathname === "/api/session/ses_refresh") return Response.json({ data: session(0) })
+      if (pathname === "/api/session/ses_refresh/message") {
+        started.resolve()
+        await gate.promise
+        return Response.json({
+          data: [{ id: "msg_user", type: "user", text: "Hi", time: { created: 1 } }],
+          cursor: {},
+        })
+      }
+      throw new Error(`Unexpected request: ${pathname}`)
+    },
+  })
+  const setup = createRoot((dispose) => ({
+    data: createData({
+      api: () => api,
+      directory: "/project",
+      event: {
+        on: () => () => {},
+        listen(handler) {
+          listeners.add(handler)
+          return () => listeners.delete(handler)
+        },
+      },
+    }),
+    dispose,
+  }))
+  try {
+    await setup.data.session.sync("ses_refresh")
+    const syncing = setup.data.session.message.sync("ses_refresh")
+    await started.promise
+    const event: OpenCodeEvent = {
+      id: "evt_moved_1",
+      created: 2,
+      type: "session.moved",
+      durable: { aggregateID: "ses_refresh", seq: 1, version: 1 },
+      data: {
+        sessionID: "ses_refresh",
+        location: { directory: "/rift" },
+        projectID: "project-moved",
+      },
+    }
+    listeners.forEach((listener) => listener({ name: event.type, details: event }))
+    gate.resolve()
+    await syncing
+    expect(setup.data.session.message.list("ses_refresh")).toMatchObject([
+      { id: "msg_user", type: "user" },
+      {
+        id: "msg_moved_1",
+        type: "location-switched",
+        location: { directory: "/rift" },
+        projectID: "project-moved",
+        previous: { location: { directory: "/project" }, projectID: "project" },
+        time: { created: 2 },
+      },
+    ])
+  } finally {
+    gate.resolve()
+    setup.dispose()
+  }
+})
+
 test("omits inline tool-result file payloads from read and live tool results when asked", async () => {
   const listeners = new Set<Parameters<CreateDataInput["event"]["listen"]>[0]>()
   const screenshot = `data:image/png;base64,${"A".repeat(4096)}`

@@ -1451,8 +1451,23 @@ describe("Session.prompt", () => {
       const bus = yield* Bus.Service
       const { db } = yield* Database.Service
       const ids: Array<string> = []
-      for (const text of ["result one", "result two", "result three"])
-        ids.push((yield* session.synthetic({ sessionID, text, delivery: "queue", resume: false })).id)
+      for (const [text, description] of [
+        ["result one", "Fix one"],
+        ["result two", "Fix two"],
+        ["result three", "Fix three"],
+      ] as const)
+        ids.push(
+          (
+            yield* session.synthetic({
+              sessionID,
+              text,
+              description,
+              metadata: { source: "subagent", state: "completed" },
+              delivery: "queue",
+              resume: false,
+            })
+          ).id,
+        )
       const offered: Array<{ readonly kind?: string; readonly texts: ReadonlyArray<string> }> = []
       const hooks = {
         trigger: (_domain: string, _name: string, event: never) =>
@@ -1473,7 +1488,17 @@ describe("Session.prompt", () => {
       expect(offered).toEqual([{ kind: "synthetic", texts: ["result one", "result two", "result three"] }])
       const messages = yield* session.messages({ sessionID, order: "asc" })
       expect(messages).toMatchObject([
-        { type: "synthetic", text: "DIGEST of one and two", metadata: { digest: ids.slice(0, 2) } },
+        {
+          type: "synthetic",
+          text: "DIGEST of one and two",
+          metadata: {
+            digest: ids.slice(0, 2),
+            results: [
+              { id: ids[0], description: "Fix one", metadata: { source: "subagent", state: "completed" } },
+              { id: ids[1], description: "Fix two", metadata: { source: "subagent", state: "completed" } },
+            ],
+          },
+        },
       ])
       // The third waits for the next turn.
       expect(yield* SessionInbox.has(db, sessionID, "queue")).toBe(true)

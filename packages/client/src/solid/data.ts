@@ -2305,6 +2305,8 @@ export function createData(config: CreateDataInput) {
         sync(sessionID: string) {
           return sync.run(`session.message:${sessionID}`, async () => {
             const started = deletionEpoch
+            // The ids loaded before this read: a row a live event adds while it is in flight is not among them.
+            const already = new Set((store.session.message[sessionID] ?? []).map((item) => item.id))
             // The loaded messages that are where the server has them, oldest first. An input's row sits where it was
             // admitted until its delivery moves it, so it is not history.
             const history = () => {
@@ -2356,8 +2358,10 @@ export function createData(config: CreateDataInput) {
                 item.type === "user" || item.type === "synthetic" ? [item.id] : [],
               ),
             )
+            // A re-fetch must not wipe a row a live event added while it was in flight either (a location-switched row
+            // from session.moved, say); the fetched copy wins when the read already holds the same id.
             const local = (store.session.message[sessionID] ?? []).filter(
-              (item) => !ids.has(item.id) && (outbox.has(item.id) || admitted.has(item.id)),
+              (item) => !ids.has(item.id) && (outbox.has(item.id) || admitted.has(item.id) || !already.has(item.id)),
             )
             // The pages the reader loaded stay when the fetched messages start inside them: the messages before
             // that point cannot have been removed, since a revert removes from its boundary to the end.
