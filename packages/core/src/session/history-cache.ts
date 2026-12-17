@@ -171,6 +171,23 @@ const rowsOf = (db: DatabaseService, sessionID: SessionSchema.ID, start: number 
 const select = (db: DatabaseService, sessionID: SessionSchema.ID, start: number | undefined, where?: SQL) =>
   rowsOf(db, sessionID, start, where).pipe(Effect.mapError(unavailable))
 
+/**
+ * The rows of `sessionID` among `ids`, in no order. Found by the primary key alone: with the session in the statement,
+ * SQLite walks the session's (session_id, seq) index for the order and reads every row of the session to test its id,
+ * so a read of three rows took seconds in a session of many thousands. A row now in another session is dropped here,
+ * as that predicate dropped it.
+ */
+const changed = (db: DatabaseService, sessionID: SessionSchema.ID, ids: ReadonlyArray<SessionMessage.ID>) =>
+  db
+    .select()
+    .from(SessionMessageTable)
+    .where(inArray(SessionMessageTable.id, [...ids]))
+    .all()
+    .pipe(
+      Effect.map((rows) => rows.filter((row) => row.session_id === sessionID)),
+      Effect.mapError(unavailable),
+    )
+
 const ordered = (rows: Iterable<Kept>, start: number | undefined) =>
   Array.from(rows, (kept) => kept.entry)
     .filter((entry) => start === undefined || entry.seq >= start)
@@ -233,8 +250,7 @@ const cached = Effect.fnUntraced(function* (
         gt(SessionMessageTable.seq, kept.last),
       )),
     ]
-    for (const batch of DatabaseBatch.batches(ids, 1, 3))
-      fresh.push(...(yield* select(db, sessionID, undefined, inArray(SessionMessageTable.id, batch))))
+    for (const batch of DatabaseBatch.batches(ids, 1)) fresh.push(...(yield* changed(db, sessionID, batch)))
     const now = yield* probe(db)
     if (now.version === kept.version && now.installed) {
       const unique = [...new Map(fresh.map((row) => [row.id, row])).values()].sort((a, b) => a.seq - b.seq)
