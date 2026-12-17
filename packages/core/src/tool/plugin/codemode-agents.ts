@@ -57,6 +57,38 @@ const assistantCallError = (sessionID: SessionSchema.ID, error: { readonly messa
 const SkillDescription =
   "Read before writing a Code Mode script that calls agent(), agent.start() or llm(): the full API, schemas, and patterns for fanning work out, verifying it and combining the results."
 
+/**
+ * The newest output a child recorded with `${OUTPUT_TOOL}` that `output` accepts. Only inspects assistant messages
+ * created after `afterID`, so a later ask() never reads a prior turn's output.
+ */
+const OUTPUT_PAGE = 20
+
+export const readRecordedOutput = <E>(
+  read: (input: SessionStore.MessagesInput) => Effect.Effect<ReadonlyArray<SessionMessage.Info>, E>,
+  childID: SessionSchema.ID,
+  output: CodeModeAgents.Output,
+  afterID?: SessionMessage.ID,
+) =>
+  Effect.gen(function* () {
+    // Newest first, a page at a time: the output is in the last steps, so a long child is not read whole.
+    let cursor: SessionStore.MessagesInput["cursor"]
+    while (true) {
+      const page = yield* read({ sessionID: childID, order: "desc", type: "assistant", limit: OUTPUT_PAGE, cursor })
+      for (const message of page) {
+        if (afterID !== undefined && message.id === afterID) return undefined
+        if (message.type !== "assistant") continue
+        for (const part of [...message.content].reverse()) {
+          if (part.type !== "tool" || part.name !== OUTPUT_TOOL || part.state.status !== "completed") continue
+          const checked = CodeModeAgents.check(output, part.state.input)
+          if (Result.isSuccess(checked)) return { value: checked.success }
+        }
+      }
+      const last = page.at(-1)
+      if (!last || page.length < OUTPUT_PAGE) return undefined
+      cursor = { id: last.id, direction: "next" }
+    }
+  })
+
 export const Plugin = {
   id: "opencode.tool.codemode-agents",
   effect: Effect.fn("CodeModeAgentsPlugin")(function* (ctx: Context) {
@@ -350,22 +382,8 @@ export const Plugin = {
         repl.forget(childID)
       })
 
-    // Only inspects assistant messages created after `afterID`, so a later ask() never reads a prior turn's output.
     const recordedOutput = (childID: SessionSchema.ID, output: CodeModeAgents.Output, afterID?: SessionMessage.ID) =>
-      sessions.messages({ sessionID: childID, order: "desc", type: "assistant" }).pipe(
-        Effect.map((messages) => {
-          for (const message of messages) {
-            if (afterID !== undefined && message.id === afterID) break
-            if (message.type !== "assistant") continue
-            for (const part of [...message.content].reverse()) {
-              if (part.type !== "tool" || part.name !== OUTPUT_TOOL || part.state.status !== "completed") continue
-              const checked = CodeModeAgents.check(output, part.state.input)
-              if (Result.isSuccess(checked)) return { value: checked.success }
-            }
-          }
-          return undefined
-        }),
-      )
+      readRecordedOutput(sessions.messages, childID, output, afterID)
 
     type Execution = Parameters<CodeModeAgents.Implementation["llm"]>[1]
 
@@ -452,7 +470,10 @@ export const Plugin = {
       const retries = input.retries ?? 0
       const join = subagentJoin()
       const task = frame(input.prompt, output !== undefined, join)
-      const taskVariants = [frame(input.prompt, output !== undefined, false), frame(input.prompt, output !== undefined, true)]
+      const taskVariants = [
+        frame(input.prompt, output !== undefined, false),
+        frame(input.prompt, output !== undefined, true),
+      ]
       const isTaskPrompt = (text: string) => taskVariants.some((variant) => variant === text)
 
       // Resuming joins the child's active run. When something else interrupts the child (e.g.
@@ -685,7 +706,8 @@ export const Plugin = {
             Effect.gen(function* () {
               const output = askInput.output
               const join = subagentJoin()
-              const joinCursor = join && database && store ? yield* Bus.latestSequence(database.db, child.id) : undefined
+              const joinCursor =
+                join && database && store ? yield* Bus.latestSequence(database.db, child.id) : undefined
               const askAfterID = (yield* lastAssistant(child.id))?.id
               const firstTurn = (yield* sessions.messages({ sessionID: child.id, limit: 1, type: "user" })).length === 0
               const promptText = firstTurn
