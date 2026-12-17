@@ -435,6 +435,26 @@ export const incompleteAssistants = Effect.fn("SessionHistory.incompleteAssistan
   return yield* decodeMessageRows(db, rows)
 })
 
+/** The session's compaction rows still marked running, newest first: each drain settles those a process death left. */
+export const runningCompactions = Effect.fn("SessionHistory.runningCompactions")(function* (
+  db: DatabaseService,
+  sessionID: SessionSchema.ID,
+) {
+  return yield* db
+    .select()
+    .from(SessionMessageTable)
+    .where(
+      and(
+        eq(SessionMessageTable.session_id, sessionID),
+        eq(SessionMessageTable.type, "compaction"),
+        sql`json_extract(${SessionMessageTable.data}, '$.status') = 'running'`,
+      ),
+    )
+    .orderBy(desc(SessionMessageTable.seq))
+    .all()
+    .pipe(Effect.orDie)
+})
+
 /** The id and text of the session's first user message. */
 export const firstUserMessage = Effect.fn("SessionHistory.firstUserMessage")(function* (
   db: DatabaseService,

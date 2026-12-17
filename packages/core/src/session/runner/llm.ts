@@ -1127,20 +1127,7 @@ const layer = Layer.effect(
     ) {
       // A process death skips compaction finalizers. Include orphans behind a
       // completed checkpoint, and settle newest first to match event projection.
-      const rows = yield* db
-        .select()
-        .from(SessionMessageTable)
-        .where(
-          and(
-            eq(SessionMessageTable.session_id, sessionID),
-            eq(SessionMessageTable.type, "compaction"),
-            sql`json_extract(${SessionMessageTable.data}, '$.status') = 'running'`,
-          ),
-        )
-        .orderBy(desc(SessionMessageTable.seq))
-        .all()
-        .pipe(Effect.orDie)
-      for (const row of rows) {
+      for (const row of yield* SessionHistory.runningCompactions(db, sessionID)) {
         const message = yield* SessionHistory.decodeMessageRow(row)
         if (message.type !== "compaction") continue
         yield* bus.publish(SessionEvent.Compaction.Failed, {
