@@ -486,6 +486,9 @@ const schema: Omit<DatabaseMigration.Imperative, "id"> = {
       )
       yield* tx.run(`CREATE INDEX \`session_message_time_created_idx\` ON \`session_message\` (\`time_created\`);`)
       yield* tx.run(
+        `CREATE INDEX \`session_message_session_running_compaction_idx\` ON \`session_message\` (\`session_id\`,\`type\`,\`seq\`) WHERE "session_message"."type" = 'compaction' AND json_valid("session_message"."data") AND json_extract("session_message"."data", '$.status') = 'running';`,
+      )
+      yield* tx.run(
         `CREATE INDEX \`session_part_session_message_idx\` ON \`session_part\` (\`session_id\`,\`message_id\`,\`ordinal\`);`,
       )
       yield* tx.run(

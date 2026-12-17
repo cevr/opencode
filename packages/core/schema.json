@@ -1,8 +1,8 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "15f51b3c-5d85-4f77-81ff-4e6190a29239",
-  "prevIds": ["6814a1c8-6a05-4747-aee2-8518bfc79597"],
+  "id": "823669b4-be8b-490d-a7e8-6d89cc81302a",
+  "prevIds": ["15f51b3c-5d85-4f77-81ff-4e6190a29239"],
   "ddl": [
     {
       "name": "account_state",
@@ -3813,6 +3813,28 @@
       "where": null,
       "origin": "manual",
       "name": "session_message_time_created_idx",
+      "entityType": "indexes",
+      "table": "session_message"
+    },
+    {
+      "columns": [
+        {
+          "value": "session_id",
+          "isExpression": false
+        },
+        {
+          "value": "type",
+          "isExpression": false
+        },
+        {
+          "value": "seq",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": "\"session_message\".\"type\" = 'compaction' AND json_valid(\"session_message\".\"data\") AND json_extract(\"session_message\".\"data\", '$.status') = 'running'",
+      "origin": "manual",
+      "name": "session_message_session_running_compaction_idx",
       "entityType": "indexes",
       "table": "session_message"
     },

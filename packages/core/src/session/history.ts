@@ -435,7 +435,12 @@ export const incompleteAssistants = Effect.fn("SessionHistory.incompleteAssistan
   return yield* decodeMessageRows(db, rows)
 })
 
-/** The session's compaction rows still marked running, newest first: each drain settles those a process death left. */
+/**
+ * The session's compaction rows still marked running, newest first: each drain settles those a process death left.
+ * Read through session_message_session_running_compaction_idx, whose terms these are: the literals stay literals (a
+ * bound parameter could not prove the index's condition), and no completed compaction's body is parsed. A row whose
+ * data is not JSON is skipped (json_valid) where the read before failed on it.
+ */
 export const runningCompactions = Effect.fn("SessionHistory.runningCompactions")(function* (
   db: DatabaseService,
   sessionID: SessionSchema.ID,
@@ -446,8 +451,7 @@ export const runningCompactions = Effect.fn("SessionHistory.runningCompactions")
     .where(
       and(
         eq(SessionMessageTable.session_id, sessionID),
-        eq(SessionMessageTable.type, "compaction"),
-        sql`json_extract(${SessionMessageTable.data}, '$.status') = 'running'`,
+        sql`${SessionMessageTable.type} = 'compaction' AND json_valid(${SessionMessageTable.data}) AND json_extract(${SessionMessageTable.data}, '$.status') = 'running'`,
       ),
     )
     .orderBy(desc(SessionMessageTable.seq))

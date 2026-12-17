@@ -78,6 +78,7 @@ import m75 from "./migration/20261209191917_session_media_blobs.js"
 import m76 from "./migration/20261210063519_automation_timeout.js"
 import m77 from "./migration/20261211112203_session_asset.js"
 import m78 from "./migration/20261217153210_session_part_message_type.js"
+import m79 from "./migration/20261217234249_session_message_running_compaction.js"
 
 export const migrations = [
   m00,
@@ -159,4 +160,5 @@ export const migrations = [
   m76,
   m77,
   m78,
+  m79,
 ] satisfies DatabaseMigration.Migration[]

@@ -106,6 +106,15 @@ export const SessionMessageTable = sqliteTable(
     index("session_message_session_type_seq_idx").on(table.session_id, table.type, table.seq),
     index("session_message_session_time_created_id_idx").on(table.session_id, table.time_created, table.id),
     index("session_message_time_created_idx").on(table.time_created),
+    // The compactions a process death left running (SessionHistory.runningCompactions), found without parsing every
+    // completed one's summary. Its terms must stay those of that read, literals included, for SQLite to use it.
+    // json_valid first: a row whose data is not JSON is left out instead of failing the index build or the write.
+    // With type in its key it ties with session_message_session_type_seq_idx and, being partial, wins the tie.
+    index("session_message_session_running_compaction_idx")
+      .on(table.session_id, table.type, table.seq)
+      .where(
+        sql`${table.type} = 'compaction' AND json_valid(${table.data}) AND json_extract(${table.data}, '$.status') = 'running'`,
+      ),
   ],
 )
 
