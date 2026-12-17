@@ -1,8 +1,8 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "6814a1c8-6a05-4747-aee2-8518bfc79597",
-  "prevIds": ["3fcebf04-5dcd-46fb-806e-30a1ea45c6a4"],
+  "id": "15f51b3c-5d85-4f77-81ff-4e6190a29239",
+  "prevIds": ["6814a1c8-6a05-4747-aee2-8518bfc79597"],
   "ddl": [
     {
       "name": "account_state",
@@ -3835,6 +3835,28 @@
       "where": null,
       "origin": "manual",
       "name": "session_part_session_message_idx",
+      "entityType": "indexes",
+      "table": "session_part"
+    },
+    {
+      "columns": [
+        {
+          "value": "message_id",
+          "isExpression": false
+        },
+        {
+          "value": "type",
+          "isExpression": false
+        },
+        {
+          "value": "ordinal",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "session_part_message_type_ordinal_idx",
       "entityType": "indexes",
       "table": "session_part"
     },

@@ -129,6 +129,8 @@ export const SessionPartTable = sqliteTable(
   (table) => [
     primaryKey({ columns: [table.message_id, table.ordinal] }),
     index("session_part_session_message_idx").on(table.session_id, table.message_id, table.ordinal),
+    // A step's parts of one type (its last text, its tool count) without reading its other part rows.
+    index("session_part_message_type_ordinal_idx").on(table.message_id, table.type, table.ordinal),
   ],
 )
 
