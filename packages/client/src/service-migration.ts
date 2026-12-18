@@ -104,6 +104,15 @@ export function migrationWatch(file: string, startTimeout: number, onMigrating?:
      * whoever started that service, a wait that ends while it is set ended on that migration.
      */
     last: () => current,
+    /**
+     * Whether the registered process still holds the service, so a start must not race it with another server: it is
+     * alive and either holds its address without answering (a hung or stopped server) or was seen migrating. A live
+     * pid whose address refuses and that never reported a migration is not taken for a server (a pid reused after a
+     * crash): it is replaced as before.
+     */
+    holds(info: Info | undefined, timedOut: boolean) {
+      return info !== undefined && alive(info.pid) && (timedOut || current?.info.pid === info.pid)
+    },
     /** Whether `info` is migrating now (its heartbeat fresh and its process alive), and until when to wait. */
     async check(info: Info | undefined): Promise<number | undefined> {
       const status = info === undefined ? undefined : await migrationStatus(file, info)

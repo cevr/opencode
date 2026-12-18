@@ -125,7 +125,10 @@ export async function ensure(options: EnsureOptions = {}): Promise<Endpoint> {
         if (registration.info !== undefined) waiting(registration.info.url)
         const failed = pool.reap()
         if (failed !== undefined) throw failed
-        if (pool.shouldRecruit(registration.info !== undefined)) {
+        if (
+          !migration.holds(registration.info, registration.timedOut) &&
+          pool.shouldRecruit(registration.info !== undefined)
+        ) {
           announce("missing")
           pool.add(await spawnContender())
         }

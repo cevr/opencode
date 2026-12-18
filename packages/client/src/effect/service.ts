@@ -156,7 +156,7 @@ export const ensure = Effect.fn("service.ensure")(function* (options: EnsureOpti
     if (info !== undefined) yield* waiting(info.url)
     const failed = pool.reap()
     if (failed !== undefined) return yield* Effect.fail(failed)
-    if (pool.shouldRecruit(info !== undefined)) {
+    if (!migration.holds(info, registration.timedOut) && pool.shouldRecruit(info !== undefined)) {
       yield* announce("missing")
       pool.add(yield* spawnContender)
     }
