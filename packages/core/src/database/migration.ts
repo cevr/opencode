@@ -1,7 +1,7 @@
 export * as DatabaseMigration from "./migration.js"
 
 import { sql } from "drizzle-orm"
-import { Effect } from "effect"
+import { Context, Effect } from "effect"
 import type { SqlClient } from "effect/sql"
 import { EffectDrizzleSqlite } from "./drizzle.js"
 import { migrations } from "./migration.gen.js"
@@ -26,6 +26,37 @@ export type Imperative = {
 
 export type Migration = Declarative | Imperative
 
+/**
+ * Told around each pending migration a start applies. A migration's statements block the process's only thread for as
+ * long as they run (a CREATE INDEX over a long table: minutes), so the managed service reports them from another
+ * thread through this (see the client's `migrationFile`).
+ */
+export interface Observer {
+  readonly started: (id: string) => void
+  readonly ended: (id: string) => void
+}
+
+export const Observer = Context.Reference<Observer | undefined>("@opencode/DatabaseMigration/Observer", {
+  defaultValue: () => undefined,
+})
+
+/**
+ * Test only, read when `OPENCODE_TEST_HOME` is set: `OPENCODE_TEST_MIGRATION_STEPS` adds one last migration whose
+ * single statement counts that many rows, so a test can start a real server on a migration that takes seconds.
+ */
+export function testMigrations(): Migration[] {
+  const steps = process.env.OPENCODE_TEST_HOME ? Number(process.env.OPENCODE_TEST_MIGRATION_STEPS) : Number.NaN
+  if (!Number.isInteger(steps) || steps <= 0) return []
+  return [
+    {
+      id: "99991231000000_test_slow",
+      statements: [
+        `WITH RECURSIVE step(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM step WHERE n < ${steps}) SELECT count(*) FROM step;`,
+      ],
+    },
+  ]
+}
+
 // Pure SQL migrations run their statements in order; imperative ones own their
 // Effect. Both share the same transaction and foreign-key handling below.
 export function execute(migration: Migration, tx: Transaction) {
@@ -46,7 +77,7 @@ export function apply(db: Database, options = { legacyCredentials: true }) {
       sql`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND substr(name, 1, 1) <> '_'`,
     )
     if (tables.some((table) => table.name === "session" || table.name === "session_v2"))
-      return yield* applyOnly(db, migrations)
+      return yield* applyOnly(db, [...migrations, ...testMigrations()])
     if (tables.length > 0) return yield* Effect.die(new Error("Database is not empty and has no session table"))
     const started = Date.now()
     yield* Effect.logInfo("database schema bootstrap started", { migrations: migrations.length })
@@ -68,6 +99,8 @@ export function apply(db: Database, options = { legacyCredentials: true }) {
       migrations: migrations.length,
       durationMs: Date.now() - started,
     })
+    const tests = testMigrations()
+    if (tests.length > 0) yield* applyOnly(db, tests)
   })
 }
 
@@ -153,7 +186,10 @@ export function applyOnly(db: Database, input: Migration[]) {
                 Effect.ensuring(Effect.asVoid(db.run(sql`PRAGMA foreign_keys = ON`)).pipe(Effect.orDie)),
               )
             })
+      const observer = yield* Observer
+      yield* Effect.sync(() => observer?.started(migration.id))
       yield* run.pipe(
+        Effect.ensuring(Effect.sync(() => observer?.ended(migration.id))),
         Effect.tapError((error) =>
           Effect.logError("database migration failed", {
             migration: migration.id,

@@ -3,6 +3,7 @@ export * as ServerProcess from "./process"
 import { NodeHttpServer } from "@effect/platform-node"
 import { BrowserTunnelGateway } from "@opencode/core/experimental/browser-tunnel"
 import { Bus } from "@opencode/core/bus"
+import { DatabaseMigration } from "@opencode/core/database/migration"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
 import { Automation } from "@opencode/core/automation"
 import { SessionSearchBuild } from "@opencode/core/session/search-build"
@@ -35,6 +36,8 @@ export interface Lifecycle<E = never, R = never> {
     address: NetAddress.SocketAddress,
     shutdown: Effect.Effect<void>,
   ) => Effect.Effect<Effect.Effect<void>, E, R>
+  /** Told around each pending database migration the boot applies, while the process cannot answer. */
+  readonly migrations?: DatabaseMigration.Observer
 }
 
 type App = Effect.Effect<
@@ -160,6 +163,7 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
     }
   }).pipe(
     withoutParentSpan,
+    Effect.provideService(DatabaseMigration.Observer, lifecycle?.migrations),
     Effect.catchCause((cause) => {
       if (!lifecycle || Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause)
       return status.fail.pipe(
@@ -234,9 +238,7 @@ function dispatch(
     const ticket =
       url !== undefined &&
       ((request.method === "GET" &&
-        (hasPtyConnectTicketURL(url) ||
-          hasPersistentPtyConnectTicketURL(url) ||
-          hasMcpClientTicketURL(url))) ||
+        (hasPtyConnectTicketURL(url) || hasPersistentPtyConnectTicketURL(url) || hasMcpClientTicketURL(url))) ||
         ((request.method === "GET" || request.method === "HEAD") && hasMachineFileTicketURL(url)))
     if (
       !(url !== undefined && isPairingConnectURL(url)) &&
