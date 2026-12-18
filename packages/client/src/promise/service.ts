@@ -60,12 +60,13 @@ export async function ensure(options: EnsureOptions = {}): Promise<Endpoint> {
   try {
     while (true) {
       if (Date.now() >= deadline) {
+        // A wait that ends on a migration says so, whether this call started the service or found it.
         const last = migration.last()
-        throw unresponsive !== undefined
-          ? last !== undefined && last.info.pid === unresponsive.pid
-            ? migrationStalled(unresponsive, last.status, timing.promiseTimeout)
-            : unanswered(unresponsive, timing.promiseTimeout)
-          : (pool.failure() ?? new Error("Timed out waiting for the background service to start"))
+        throw last !== undefined
+          ? migrationStalled(last.info, last.status, timing.promiseTimeout)
+          : unresponsive !== undefined
+            ? unanswered(unresponsive, timing.promiseTimeout)
+            : (pool.failure() ?? new Error("Timed out waiting for the background service to start"))
       }
       const registration = await registered(options.file, timing.requestTimeout)
       unresponsive = undefined

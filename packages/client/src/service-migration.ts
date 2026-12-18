@@ -99,13 +99,19 @@ export function migrationWatch(file: string, startTimeout: number, onMigrating?:
   let current: { readonly info: Info; readonly status: MigrationStatus } | undefined
   let reported: string | undefined
   return {
-    /** The last migration seen, with its service, for the error when the wait ends. */
+    /**
+     * The migration the registered service was last seen running, with its service, for the error when the wait ends:
+     * whoever started that service, a wait that ends while it is set ended on that migration.
+     */
     last: () => current,
     /** Whether `info` is migrating now (its heartbeat fresh and its process alive), and until when to wait. */
     async check(info: Info | undefined): Promise<number | undefined> {
-      if (info === undefined) return undefined
-      const status = await migrationStatus(file, info)
-      if (status === undefined || !alive(info.pid)) return undefined
+      const status = info === undefined ? undefined : await migrationStatus(file, info)
+      // Only the registered, live process's own migration counts: a file a dead or replaced server left is ignored.
+      if (info === undefined || status === undefined || !alive(info.pid)) {
+        current = undefined
+        return undefined
+      }
       current = { info, status }
       const until = migrationDeadline(status, startTimeout)
       if (Date.now() >= until) return undefined

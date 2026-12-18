@@ -63,11 +63,11 @@ export const ensure = Effect.fn("service.ensure")(function* (options: EnsureOpti
   let deadline = Date.now() + timing.promiseTimeout
   const migration = migrationWatch(options.file ?? fallback(), timing.promiseTimeout, options.onMigrating)
   const timedOut = () => {
+    // A wait that ends on a migration says so, whether this call started the service or found it.
     const last = migration.last()
+    if (last !== undefined) return migrationStalled(last.info, last.status, timing.promiseTimeout)
     return unresponsive !== undefined
-      ? last !== undefined && last.info.pid === unresponsive.pid
-        ? migrationStalled(unresponsive, last.status, timing.promiseTimeout)
-        : unanswered(unresponsive, timing.promiseTimeout)
+      ? unanswered(unresponsive, timing.promiseTimeout)
       : (pool.failure() ?? new Error("Timed out waiting for the background service to start"))
   }
   let timeouts: { readonly info: Info; readonly count: number } | undefined

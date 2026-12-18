@@ -4,7 +4,7 @@ import { Effect } from "effect"
 import { Service } from "../src/effect/service"
 import { Service as PromiseService } from "../src/promise/service"
 import { serviceFixture } from "./fixture/service-fixture"
-import { accelerate } from "./fixture/service-timing"
+import { accelerate, waitForExit } from "./fixture/service-timing"
 
 // A start that runs a long migration holds the service's only thread, so it answers no probe. Measured (Dec 17): a
 // CREATE INDEX of about 63 s on a 12.8 GB store under load; the restart's health wait gave up at its 120 s while the
@@ -19,6 +19,7 @@ const ensure = accelerate((options?: Parameters<typeof Service.ensure>[0]) =>
 const ensurePromise = accelerate(PromiseService.ensure)
 const START = 500
 const MIGRATION = 2_000
+const SPAWNED_START = 2_000
 
 test("waits for a registered service through a migration longer than the start timeout, while it reports progress", async () => {
   await using fixture = await serviceFixture()
@@ -96,6 +97,66 @@ test("a service whose migration stops reporting fails a start timeout after its 
   expect((error as Error).message).toContain("stopped reporting progress on migration 20990101000000_fixture_index")
   expect(waited).toBeGreaterThanOrEqual(START)
   expect(waited).toBeLessThan(MIGRATION)
+})
+
+// The start that spawned the service (`service start` after an install), not only one that found it running: its
+// contender beats, then is stopped mid-migration (SIGSTOP holds the heartbeat thread too).
+const stalledSpawnedStart = async (fixture: Awaited<ReturnType<typeof serviceFixture>>) => {
+  const pending = run(
+    ensure(
+      { file: fixture.registration, version: "test", command: fixture.command("migrating", String(MIGRATION * 10)) },
+      // A start timeout a spawned process's own start fits in, even on a loaded machine.
+      { promiseTimeout: SPAWNED_START, spawnDelay: 10_000, maxSpawnDelay: 10_000 },
+    ),
+  ).catch((error: unknown) => error)
+  // Registered and beating: the fixture writes its status first, then its registration, then holds its thread.
+  await fixture.waitForFile(fixture.registration + ".migration")
+  await fixture.waitForFile()
+  const { pid } = (await Bun.file(fixture.registration + ".migration").json()) as { pid: number }
+  process.kill(pid, "SIGSTOP")
+  const stopped = Date.now()
+  return { pid, stopped, error: await pending }
+}
+
+test("a start that spawned the service fails with the progress message once its migration stops reporting", async () => {
+  await using fixture = await serviceFixture()
+  const { pid, stopped, error } = await stalledSpawnedStart(fixture)
+  try {
+    expect(error).toBeInstanceOf(Error)
+    expect((error as Error).message).toContain(
+      "stopped reporting progress on migration 20990101000000_fixture_index for 2s",
+    )
+    // A start timeout after the last beat, give or take one.
+    expect(Date.now() - stopped).toBeLessThan(2 * SPAWNED_START)
+  } finally {
+    process.kill(pid, "SIGKILL")
+  }
+})
+
+test("after a stalled start, its leftover status file neither delays nor misleads the next start", async () => {
+  await using fixture = await serviceFixture()
+  const { pid } = await stalledSpawnedStart(fixture)
+  // Dead: its file stays behind, trusted only for a live registered pid, so a new server starts without waiting on it.
+  process.kill(pid, "SIGKILL")
+  await waitForExit(pid)
+  expect(await Bun.file(fixture.registration + ".migration").exists()).toBe(true)
+  const reported: string[] = []
+  const next = Date.now()
+  const endpoint = await run(
+    ensure(
+      {
+        file: fixture.registration,
+        version: "test",
+        command: fixture.command("graceful"),
+        onMigrating: (name) => reported.push(name),
+      },
+      { promiseTimeout: SPAWNED_START },
+    ),
+  )
+  fixture.track(((await Bun.file(fixture.registration).json()) as { pid: number }).pid)
+  expect(endpoint.url).toStartWith("http://")
+  expect(reported).toEqual([])
+  expect(Date.now() - next).toBeLessThan(SPAWNED_START)
 })
 
 test("a service that dies in its migration fails at once with its exit", async () => {
