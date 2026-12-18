@@ -34,6 +34,11 @@ export type EnsureOptions = DiscoverOptions & {
   readonly onStart?: (reason: EnsureReason, previousVersion?: string) => void
   /** Called once when the registered service cannot serve yet: it is booting, or does not answer (a restart's gap). */
   readonly onWait?: (url: string) => void
+  /**
+   * Called with each migration the registered service reports running (see `migrationFile`): it is waited for while
+   * it keeps reporting, past the usual start timeout.
+   */
+  readonly onMigrating?: (migration: string) => void
 }
 
 /** After SIGTERM, a service has this many milliseconds to tear down before it reports what is stuck and exits. */

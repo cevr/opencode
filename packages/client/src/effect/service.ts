@@ -5,9 +5,19 @@ import { defaultEnsureTiming, ensureTiming, type EnsureTiming } from "../service
 import { matchesVersion } from "../service-version.js"
 import { PtyHandoff } from "../pty-handoff.js"
 import { decide, fallback, headers, probeResult, same, unanswered } from "../service-probe.js"
+import {
+  migrationDeadline,
+  migrationFile,
+  migrationHeartbeatInterval,
+  migrationSecondsPerGB,
+  migrationStalled,
+  migrationWatch,
+  type MigrationStatus,
+} from "../service-migration.js"
 
 export * from "../service.js"
 export { headers }
+export { migrationDeadline, migrationFile, migrationHeartbeatInterval, migrationSecondsPerGB, type MigrationStatus }
 /** Contents of the local service registration file. */
 export type Info = typeof Info.Type
 
@@ -49,6 +59,17 @@ export const incumbent = Effect.fn("service.incumbent")(function* (
 export const ensure = Effect.fn("service.ensure")(function* (options: EnsureOptions = {}) {
   const timing = ensureTiming(options)
   const pool = contenderPool(timing)
+  // Wall clock, like the Promise variant: probes run sequentially, so a slow probe stretches each iteration.
+  let deadline = Date.now() + timing.promiseTimeout
+  const migration = migrationWatch(options.file ?? fallback(), timing.promiseTimeout, options.onMigrating)
+  const timedOut = () => {
+    const last = migration.last()
+    return unresponsive !== undefined
+      ? last !== undefined && last.info.pid === unresponsive.pid
+        ? migrationStalled(unresponsive, last.status, timing.promiseTimeout)
+        : unanswered(unresponsive, timing.promiseTimeout)
+      : (pool.failure() ?? new Error("Timed out waiting for the background service to start"))
+  }
   let timeouts: { readonly info: Info; readonly count: number } | undefined
   let unresponsive: Info | undefined
   let announced = false
@@ -77,10 +98,20 @@ export const ensure = Effect.fn("service.ensure")(function* (options: EnsureOpti
     })
   })
   const found = yield* Effect.gen(function* () {
+    if (Date.now() >= deadline) return yield* Effect.fail(timedOut())
     const registration = yield* registered(options.file, timing.requestTimeout)
     const info = registration.info
     const service = registration.service
     unresponsive = undefined
+    // A migrating service cannot answer, and is neither stopped nor raced: it is waited for while it reports progress.
+    const migrating = yield* Effect.promise(() => migration.check(info))
+    if (migrating !== undefined) deadline = Math.max(deadline, migrating)
+    if (registration.timedOut && info !== undefined && migrating !== undefined) {
+      unresponsive = info
+      timeouts = undefined
+      yield* waiting(info.url)
+      return Option.none()
+    }
     if (registration.timedOut && info !== undefined) {
       // A slow service this call did not start is busy or booting as often as hung: it is reported
       // and waited for (bounded by promiseTimeout), never stopped or raced by a contender.
@@ -131,20 +162,10 @@ export const ensure = Effect.fn("service.ensure")(function* (options: EnsureOpti
     }
     return Option.none()
   }).pipe(
-    Effect.repeat({
-      until: Option.isSome,
-      // Probes run sequentially, so a slow probe stretches each iteration; bound the loop by wall clock
-      // like the Promise variant rather than by attempt count.
-      schedule: Schedule.spaced(timing.pollInterval).pipe(Schedule.upTo({ duration: timing.promiseTimeout })),
-    }),
+    Effect.repeat({ until: Option.isSome, schedule: Schedule.spaced(timing.pollInterval) }),
     Effect.ensuring(Effect.sync(() => pool.releaseAll())),
   )
-  if (Option.isNone(found))
-    return yield* Effect.fail(
-      unresponsive !== undefined
-        ? unanswered(unresponsive, timing.promiseTimeout)
-        : (pool.failure() ?? new Error("Timed out waiting for the background service to start")),
-    )
+  if (Option.isNone(found)) return yield* Effect.fail(timedOut())
   return found.value.endpoint
 })
 

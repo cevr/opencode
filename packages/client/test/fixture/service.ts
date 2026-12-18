@@ -116,6 +116,23 @@ if (controlled !== "hang") {
   process.on("SIGINT", () => void shutdown("SIGINT"))
 }
 
+const migrating =
+  mode === "migrating" || mode === "migrating-silent" || mode === "migrating-crash" || mode === "blocked"
+let migrationWorker: import("node:worker_threads").Worker | undefined
+if (migrating && mode !== "blocked") {
+  const { Worker } = await import("node:worker_threads")
+  const file = registration + ".migration"
+  const status = { pid: process.pid, migration: "20990101000000_fixture_index", started: Date.now(), bytes: 1e9 }
+  migrationWorker = new Worker(
+    `const { workerData } = require("node:worker_threads"); const fs = require("node:fs");
+     const beat = () => { fs.writeFileSync(workerData.file + ".tmp", JSON.stringify({ ...workerData.status, heartbeat: Date.now() })); fs.renameSync(workerData.file + ".tmp", workerData.file) };
+     beat(); if (!workerData.once) setInterval(beat, 20)`,
+    { eval: true, workerData: { file, status, once: mode === "migrating-silent" } },
+  )
+  // Let the first beat land before the thread is held.
+  while (!(await Bun.file(file).exists())) await Bun.sleep(5)
+}
+
 await writeFile(
   registration + ".tmp",
   JSON.stringify({
@@ -128,6 +145,18 @@ await writeFile(
   { mode: 0o600 },
 )
 await rename(registration + ".tmp", registration)
+
+// A service running a long database migration: its only thread is held, so /api/info cannot answer. "migrating"
+// reports it in the status file beside the registration from a worker thread, as the managed service does;
+// "migrating-silent" reports it once and then stops; "migrating-crash" dies in it; "blocked" reports nothing.
+if (migrating) {
+  // Held from the moment the registration appears, as a real start holds it from its boot's migrations on.
+  const end = Date.now() + (mode === "migrating-crash" ? 200 : Number(delay))
+  while (Date.now() < end) {}
+  if (mode === "migrating-crash") process.exit(3)
+  await migrationWorker?.terminate()
+  await rm(registration + ".migration", { force: true })
+}
 
 async function shutdown(signal?: NodeJS.Signals) {
   if (signal !== undefined) await writeFile(registration + ".signal", signal)

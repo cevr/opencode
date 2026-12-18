@@ -5,8 +5,10 @@ import { defaultEnsureTiming, ensureTiming, type EnsureTiming } from "../service
 import { matchesVersion } from "../service-version.js"
 import { PtyHandoff } from "../pty-handoff.js"
 import { decide, fallback, headers, probeResult, same, unanswered } from "../service-probe.js"
+import { migrationStalled, migrationWatch } from "../service-migration.js"
 
 export * from "../service.js"
+export * from "../service-migration.js"
 export { fallback, headers }
 
 // Find, start, and stop the local opencode background service.
@@ -27,8 +29,9 @@ export async function discover(options: DiscoverOptions = {}) {
 /** Ensure a healthy, compatible local service is running. */
 export async function ensure(options: EnsureOptions = {}): Promise<Endpoint> {
   const timing = ensureTiming(options)
-  const deadline = Date.now() + timing.promiseTimeout
+  let deadline = Date.now() + timing.promiseTimeout
   const pool = contenderPool(timing)
+  const migration = migrationWatch(options.file ?? fallback(), timing.promiseTimeout, options.onMigrating)
   let timeouts: { readonly info: Info; readonly count: number } | undefined
   let unresponsive: Info | undefined
   let announced = false
@@ -56,12 +59,26 @@ export async function ensure(options: EnsureOptions = {}): Promise<Endpoint> {
 
   try {
     while (true) {
-      if (Date.now() >= deadline)
+      if (Date.now() >= deadline) {
+        const last = migration.last()
         throw unresponsive !== undefined
-          ? unanswered(unresponsive, timing.promiseTimeout)
+          ? last !== undefined && last.info.pid === unresponsive.pid
+            ? migrationStalled(unresponsive, last.status, timing.promiseTimeout)
+            : unanswered(unresponsive, timing.promiseTimeout)
           : (pool.failure() ?? new Error("Timed out waiting for the background service to start"))
+      }
       const registration = await registered(options.file, timing.requestTimeout)
       unresponsive = undefined
+      // A migrating service cannot answer, and is neither stopped nor raced: it is waited for while it reports progress.
+      const migrating = await migration.check(registration.info)
+      if (migrating !== undefined) deadline = Math.max(deadline, migrating)
+      if (registration.timedOut && registration.info !== undefined && migrating !== undefined) {
+        unresponsive = registration.info
+        timeouts = undefined
+        waiting(registration.info.url)
+        await delay(timing.pollInterval)
+        continue
+      }
       // A slow service this call did not start is busy or booting as often as hung: it is reported
       // and waited for (bounded by promiseTimeout), never stopped or raced by a contender.
       if (registration.timedOut && registration.info !== undefined && !pool.owns(registration.info.pid)) {
