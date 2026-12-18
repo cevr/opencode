@@ -191,6 +191,11 @@ export const options = Effect.fnUntraced(function* (input: { readonly checkVersi
  * time from `base` (the options it resolved with) and the install record. Where the record names the build, only that
  * build is accepted: a service an older client started is replaced by the installed build, not kept.
  */
+/** What `service start` and `service restart` print while the service they wait for runs a database migration. */
+export function reportMigrating(migration: string) {
+  process.stderr.write(`starting: migrating ${migration}\n`)
+}
+
 export function reconnectOptions<T extends { readonly command?: ReadonlyArray<string>; readonly version?: unknown }>(
   base: T,
   state: string,

@@ -7,6 +7,7 @@ import os from "node:os"
 import path from "node:path"
 import { OPENCODE_VERSION } from "../src/version"
 import { isolatedEnv } from "./fixture/environment"
+import { withEnsureTiming } from "../../client/src/service-timing"
 
 // Real `serve --service` processes driven by the real CLI commands and client. Only behavior that
 // needs real processes lives here; the client's lifecycle decisions are covered by fixture tests in
@@ -15,7 +16,6 @@ import { isolatedEnv } from "./fixture/environment"
 
 const entry = path.join(import.meta.dir, "../src/index.ts")
 const serviceTest = process.platform === "win32" ? test.skip : test.concurrent
-
 
 serviceTest(
   "racing restarts during concurrent starts leave one new server",
@@ -117,7 +117,6 @@ serviceTest(
   120_000,
 )
 
-
 serviceTest(
   "a server that fails to boot reports the failure without respawning",
   async () => {
@@ -133,10 +132,47 @@ serviceTest(
   120_000,
 )
 
+serviceTest(
+  "a start whose migration outlasts the start timeout is waited for while it reports progress",
+  async () => {
+    // A migration that holds the server's thread for seconds (about 60M recursive steps), against a 2 s start timeout:
+    // the measured failure (Dec 17) was a 63 s CREATE INDEX against the 120 s one.
+    await using home = await serviceHome({ migrationSteps: 60_000_000 })
+    const owner = Bun.spawn([process.execPath, home.entry, "serve", "--service"], {
+      env: home.env,
+      stdout: "ignore",
+      stderr: "ignore",
+    })
+    const info = await until(() => snapshot(home).then((state) => state.info))
+    const reported: string[] = []
+    const started = Date.now()
+    await Effect.runPromise(
+      Service.ensure(
+        withEnsureTiming(
+          {
+            file: home.registration,
+            command: [process.execPath, home.entry, "serve", "--service"],
+            env: home.env,
+            onMigrating: (migration) => reported.push(migration),
+          },
+          { promiseTimeout: 2_000, requestTimeout: 300 },
+        ),
+      ).pipe(Effect.provide(NodeFileSystem.layer)),
+    )
+    expect(reported).toEqual(["99991231000000_test_slow"])
+    expect(Date.now() - started).toBeGreaterThan(2_000)
+    // The same server, not a replacement; and a stop leaves no status file behind.
+    expect((await settled(home)).pid).toBe(info.pid)
+    await stopped(home)
+    await owner.exited
+  },
+  120_000,
+)
+
 type Home = Awaited<ReturnType<typeof serviceHome>>
 type Snapshot = Awaited<ReturnType<typeof snapshot>>
 
-async function serviceHome(options: { readonly failBoot?: boolean } = {}) {
+async function serviceHome(options: { readonly failBoot?: boolean; readonly migrationSteps?: number } = {}) {
   // Bun resolves symlinks in the entry path, so process command lines carry the real directory.
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "opencode-service-lifecycle-")))
   const port = await availablePort()
@@ -151,6 +187,7 @@ async function serviceHome(options: { readonly failBoot?: boolean } = {}) {
     OPENCODE_SERVICE_BIND_TIMEOUT_MS: "2000",
     OPENCODE_SERVICE_REGISTRATION_INTERVAL_MS: "100",
     ...(options.failBoot ? { OPENCODE_DB: path.join(root, "database") } : {}),
+    ...(options.migrationSteps ? { OPENCODE_TEST_MIGRATION_STEPS: String(options.migrationSteps) } : {}),
   }
   const home = {
     root,

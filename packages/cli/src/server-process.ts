@@ -19,6 +19,7 @@ import { ServiceRegistration } from "./services/service-registration"
 import { RemoteTunnel } from "./services/remote-tunnel"
 import { WebUi } from "./services/web-ui"
 import { databasePath } from "./database-path"
+import { migrationHeartbeat } from "./services/migration-heartbeat"
 import { selfCommand } from "./util/process"
 import { configFile } from "./adjacent-config"
 
@@ -174,6 +175,7 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
                         : undefined,
                   })
                 }),
+              migrations: migrationHeartbeat(registrationFile, databasePath(global.data)),
             },
         transform,
         () => remote.urls,

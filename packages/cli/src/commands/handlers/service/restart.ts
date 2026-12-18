@@ -12,7 +12,7 @@ export default Runtime.handler(
     // A restart hands the process daemon to the next server, as a client's restart does: its shell commands and
     // persistent terminals keep running, and the next server takes them back.
     yield* Service.stop({ ...options, pty: "handoff" })
-    const transport = yield* Service.ensure(options)
+    const transport = yield* Service.ensure({ ...options, onMigrating: ServiceConfig.reportMigrating })
     process.stdout.write(transport.url + EOL)
   }),
 )
