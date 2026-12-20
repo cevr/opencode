@@ -8,7 +8,13 @@ import { SplitBorder } from "../../ui/border"
 import { Locale } from "../../util/locale"
 import { EntryAnchor, GroupAnchor, visitEntries } from "./anchor-view"
 import { groupID } from "./anchors"
-import { instructionPaths, type PartRef, type SessionEntry, type SessionGroup, type SessionNode } from "./grouping/session"
+import {
+  instructionPaths,
+  type PartRef,
+  type SessionEntry,
+  type SessionGroup,
+  type SessionNode,
+} from "./grouping/session"
 import { summarizeActivity } from "./activity-summary"
 import { InlineToolRow, ReasoningBody, reasoningContent, toolDisplay, useRowGutter } from "./message-parts"
 import { use } from "./render-context"
@@ -238,8 +244,26 @@ function ActivityGroup(props: GroupProps) {
       props.message,
     ),
   )
+  // The folding header row is the group's first row whenever it is drawn (no thoughts split it).
+  const fold = createMemo(() =>
+    !split() && summary().label
+      ? {
+          words: () => summary().label,
+          // Room for its largest count and "…": what the row keeps longest when it narrows.
+          narrow: () =>
+            summarizeActivity(
+              props.node,
+              props.message,
+              props.pending,
+              props.completed,
+              ctx.activityItem,
+              (summary().pieces[0]?.text.length ?? 0) + 3,
+            ).label,
+        }
+      : undefined,
+  )
   return (
-    <GroupAnchor groupID={disclosure.id()} active={summary().label !== ""}>
+    <GroupAnchor groupID={disclosure.id()} active={summary().label !== ""} fold={fold()}>
       <InActivity.Provider value={true}>
         <Show when={split()}>{(nodes) => <Children {...props} nodes={nodes()} mode="normal" />}</Show>
       </InActivity.Provider>

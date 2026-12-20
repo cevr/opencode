@@ -270,17 +270,30 @@ test("a plugin claims the other notices, and completions keep the host's row", a
   ]
   await using app = await openSession("notice-row", history)
   await app.ready
-  const frame = await waitForHighlightedFrame(app, (frame) => frame.includes("Notice claimed: msg_goal") && frame.includes("Worker finished"))
+  const frame = await waitForHighlightedFrame(
+    app,
+    (frame) => frame.includes("Notice claimed: msg_goal") && frame.includes("Worker finished"),
+  )
   // The goal notice is the plugin's; the completion keeps the host's own row.
   expect(frame).not.toContain("Goal updated")
   expect(frame).toContain("Fix b")
 })
 
 test("a layout gutter starts every host row, a notice's glyph and prose alike, in one column", async () => {
-  const goal = { type: "synthetic", id: "msg_goal", text: "Notice", description: "Goal updated", metadata: { source: "goal" }, time: { created: 6 } }
+  const goal = {
+    type: "synthetic",
+    id: "msg_goal",
+    text: "Notice",
+    description: "Goal updated",
+    metadata: { source: "goal" },
+    time: { created: 6 },
+  }
   await using app = await openSession("row-gutter", [goal, ...messages])
   await app.ready
-  const frame = await waitForHighlightedFrame(app, (frame) => frame.includes("Goal updated") && frame.includes("is fixed"))
+  const frame = await waitForHighlightedFrame(
+    app,
+    (frame) => frame.includes("Goal updated") && frame.includes("is fixed"),
+  )
   const start = (needle: string) => {
     const line = frame.split("\n").find((item) => item.includes(needle)) ?? ""
     return line.length - line.trimStart().length
@@ -424,8 +437,99 @@ test("the overlay's reveal of a message older than the loaded pages loads back t
 
     await app.mockMouse.click(10, overlayIndex())
     // The click read the older page and put message-5's first row at the viewport's top.
-    await app.waitForFrame((frame) => firstRow(frame).includes("top=message-5@0") && firstRow(frame).includes("target=0"))
+    await app.waitForFrame(
+      (frame) => firstRow(frame).includes("top=message-5@0") && firstRow(frame).includes("target=0"),
+    )
     expect(pages).toEqual(["newest", "older"])
+  } finally {
+    await fixture[Symbol.asyncDispose]()
+  }
+})
+
+test("the overlay lists an open fold reaching into the view, with its header above it, and folds it", async () => {
+  const shell = (index: number) => ({
+    type: "tool",
+    id: `call_shell_${index}`,
+    name: "bash",
+    time: { created: 2, completed: 3 },
+    state: {
+      status: "completed",
+      input: { command: `bun test part-${index}` },
+      content: [{ type: "text", text: "1 pass" }],
+      metadata: {},
+    },
+  })
+  const later = Array.from({ length: 16 }, (_, index) => ({
+    type: "user",
+    id: `msg_later_${index}`,
+    text: `Later prompt ${index}`,
+    time: { created: 10 + index },
+  }))
+  // Newest first, as the server pages them.
+  const history = [
+    ...later.toReversed(),
+    {
+      type: "assistant",
+      id: "msg_work",
+      agent: "build",
+      model,
+      finish: "stop",
+      time: { created: 2, completed: 3 },
+      content: [...Array.from({ length: 12 }, (_, index) => shell(index)), { type: "text", text: "All parts pass." }],
+    },
+    { type: "user", id: "msg_ask", text: "Test every part", time: { created: 1 } },
+  ]
+  const fixture = await copyPlugin("transcript-folds")
+  try {
+    // The default (low) verbosity folds the turn's calls into one activity row.
+    await using app = await createAppFixture({
+      width: 100,
+      height: 30,
+      config: { animations: false, tabs: { enabled: false }, plugins: [fixture.directory] },
+      args: { sessionID: session.id },
+      fetch: (url) => {
+        if (url.pathname === "/api/session") return json({ data: [session], cursor: {} })
+        if (url.pathname === `/api/session/${session.id}`) return json({ data: session })
+        if (url.pathname === `/api/session/${session.id}/message`) return json({ data: history, cursor: {} })
+        if (/^\/api\/session\/[^/]+\/(inbox|permission)$/.test(url.pathname)) return json({ data: [] })
+        return undefined
+      },
+    })
+    await app.ready
+    const lines = () => app.captureCharFrame().split("\n")
+    const overlay = () => lines().find((line) => line.includes("Folds ")) ?? ""
+    const row = (text: string) => lines().findIndex((line) => line.includes(text))
+    const scrollUntil = async (direction: "up" | "down", done: () => boolean) => {
+      for (const _ of Array.from({ length: 150 })) {
+        if (done()) return
+        await app.mockMouse.scroll(10, 15, direction)
+        await Bun.sleep(20)
+        await app.renderOnce()
+      }
+      expect({ direction, overlay: overlay(), done: done() }).toMatchObject({ done: true })
+    }
+    await app.waitForFrame((frame) => frame.includes("Later prompt 15"))
+    // A folded row in view is not listed.
+    await scrollUntil("up", () => row("12 commands") > 1)
+    expect(overlay()).toBe("")
+
+    await app.mockMouse.click(4, row("12 commands"))
+    await app.waitForFrame((frame) => frame.includes("− 12 commands") && /Folds 1: header=\d+/.test(frame))
+    expect(overlay()).toContain("12 commands|12 commands")
+    // Scrolled past its header, the open fold is still listed, its header above the view.
+    await scrollUntil("down", () => /Folds 1: header=-\d+/.test(overlay()))
+    const [, header, last] = overlay().match(/header=(-\d+) last=(\d+)/) ?? []
+    expect(Number(header)).toBeLessThan(0)
+    expect(Number(last)).toBeGreaterThanOrEqual(0)
+    // Past its last row it is not listed, though still open.
+    await scrollUntil("down", () => overlay() === "" && row("Later prompt 15") >= 0)
+    await scrollUntil("up", () => /Folds 1: header=-\d+/.test(overlay()))
+
+    // Its toggle folds it, and the folded row lands in view.
+    await app.mockMouse.click(10, row("Folds 1"))
+    // It lands on the viewport's top row.
+    await app.waitForFrame((frame) => !frame.includes("Folds ") && frame.includes("+ 12 commands"))
+    expect(row("+ 12 commands")).toBeLessThan(2)
   } finally {
     await fixture[Symbol.asyncDispose]()
   }

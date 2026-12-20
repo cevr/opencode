@@ -215,6 +215,26 @@ export interface TranscriptOverlayInput {
    * the session's start.
    */
   readonly reveal: (messageID: string) => void
+  /**
+   * The open folds (activity rows a reader opened) that reach into the viewport, in transcript order: those of
+   * the mounted rows only. Absent on hosts without folds. Measured with `messages`.
+   */
+  readonly folds?: readonly TranscriptOverlayFold[]
+}
+
+/** An open fold of the transcript, as `TranscriptOverlayInput.folds` lists it. */
+export interface TranscriptOverlayFold {
+  readonly id: string
+  /** Its header row (the row it folds back to), relative to the viewport's top row (negative: above it). */
+  readonly header: number
+  /** Its last row, relative to the viewport's top row. */
+  readonly last: number
+  /** What its folded row reads (`2 commands, 4 tools`). */
+  readonly words: string
+  /** The shortest form of the same words, for a narrow row. */
+  readonly narrow: string
+  /** Folds it; a header above the viewport scrolls the folded row to the viewport's top. */
+  readonly toggle: () => void
 }
 
 /** A tab of the background-work panel (Down on an empty prompt): the host's and the plugins' (`ui.composerTab`). */

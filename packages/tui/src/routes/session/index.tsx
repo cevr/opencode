@@ -122,7 +122,7 @@ import { usePathFormatter } from "../../context/path-format"
 import { useLocation } from "../../context/location"
 import { Slot } from "../../plugin/render"
 import { usePlugin } from "../../plugin/context"
-import type { TranscriptRowKind } from "@opencode/plugin/tui/context"
+import type { TranscriptOverlayFold, TranscriptRowKind } from "@opencode/plugin/tui/context"
 import {
   cacheReuseDrop,
   completeGroupBoundary,
@@ -440,6 +440,7 @@ export function Session(props: {
   const [latestHovered, setLatestHovered] = createSignal(false)
   // Each mounted message's first row relative to the viewport top, for the transcript overlay slot.
   const [messageRows, setMessageRows] = createSignal<readonly { messageID: string; row: number }[]>([])
+  const [foldRows, setFoldRows] = createSignal<readonly TranscriptOverlayFold[]>([])
   let ensureAllRowsPending: (() => void)[] | undefined
   createEffect(() => {
     if (!awayFromBottom()) setLatestHovered(false)
@@ -776,6 +777,21 @@ export function Session(props: {
   function measureMessageRows() {
     setMessageRows(
       anchors.messagePositions().map((anchor) => ({ messageID: anchor.id, row: anchor.y - scroll.viewport.y })),
+    )
+    // The open folds among the mounted group headers (the rows the transcript keeps mounted, not its whole length) that
+    // reach into the viewport. Their words are read only for those.
+    const height = scroll.viewport.height
+    setFoldRows(
+      anchors.folds().flatMap(({ groupID, node, fold }) => {
+        const header = node.y - scroll.viewport.y
+        const last = header + node.height - 1
+        if (last < 0 || header >= height || !groupExpanded(groupID, "activity")) return []
+        const toggle = () => {
+          if (fold.anchor.isDestroyed) return
+          setGroupExpanded(groupID, false, fold.anchor)
+        }
+        return [{ id: groupID, header, last, words: fold.words(), narrow: fold.narrow(), toggle }]
+      }),
     )
   }
   function saveScrollAnchor(unmounting = false) {
@@ -2199,6 +2215,7 @@ export function Session(props: {
                     sessionID: route.sessionID,
                     away: awayFromBottom(),
                     messages: messageRows(),
+                    folds: foldRows(),
                     // A message older than the loaded pages is read back to first, as the map's jump does.
                     reveal: (messageID: string) => jumpToTurn(messageID),
                   }}
@@ -2544,8 +2561,9 @@ function TurnTokenUsage(props: {
             <span>
               : {summary().count} {summary().count === 1 ? "step" : "steps"} · latest:{" "}
               {summary().latestNewTokens.toLocaleString()} new · {summary().latestCached.toLocaleString()} cached
-              {summary().latestCacheHit && summary().latestCacheHit !== "—" ? ` (${summary().latestCacheHit})` : ""} ·{" "}
-              {summary().latestTotal.toLocaleString()} total
+              {summary().latestCacheHit && summary().latestCacheHit !== "—"
+                ? ` (${summary().latestCacheHit})`
+                : ""} · {summary().latestTotal.toLocaleString()} total
             </span>
             <Show when={summary().reuseDrops > 0}>
               <span style={{ fg: theme.text.feedback.warning.base }}>

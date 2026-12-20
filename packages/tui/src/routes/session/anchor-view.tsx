@@ -2,7 +2,7 @@ import { createEffect, createSignal, onCleanup, type Accessor } from "solid-js"
 import type { BoxRenderable } from "@opentui/core"
 import type { JSX } from "@opentui/solid"
 import type { SessionEntry, SessionNode } from "./grouping/session"
-import { entryRef } from "./anchors"
+import { entryRef, type AnchorFold } from "./anchors"
 import { use } from "./render-context"
 
 export function visitEntries(nodes: readonly SessionNode[], visit: (entry: SessionEntry) => void) {
@@ -36,14 +36,26 @@ export function EntryAnchor(props: { entry: SessionEntry; children: JSX.Element;
   )
 }
 
-export function GroupAnchor(props: { groupID: string | undefined; active: boolean; children: JSX.Element }) {
+export function GroupAnchor(props: {
+  groupID: string | undefined
+  active: boolean
+  /** Set while the group draws its own folding header as its first row. */
+  fold?: AnchorFold
+  children: JSX.Element
+}) {
   const ctx = use()
   const [node, setNode] = createSignal<BoxRenderable>()
   createEffect(() => {
     const target = node()
     const groupID = props.groupID
     if (!target || !groupID || !props.active) return
-    onCleanup(ctx.anchors.register({ target: { type: "group", groupID }, node: target }))
+    onCleanup(
+      ctx.anchors.register({
+        target: { type: "group", groupID },
+        node: target,
+        fold: props.fold && { ...props.fold, anchor: target },
+      }),
+    )
   })
   return (
     <box ref={setNode} flexDirection="column" flexShrink={0}>

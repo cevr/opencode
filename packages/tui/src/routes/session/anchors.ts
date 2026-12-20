@@ -3,9 +3,14 @@ import type { PartRef, SessionEntry, SessionNode } from "./grouping/session"
 
 export type AnchorTarget = { type: "part"; ref: PartRef } | { type: "group"; groupID: string }
 
+/** A group header that folds its group: the words its folded row reads, read only when asked for. */
+export type AnchorFold = { words: () => string; narrow: () => string }
+
 type Anchor = {
   target: AnchorTarget
   node: Pick<Renderable, "y" | "height" | "isDestroyed">
+  /** With the header's own renderable, which a fold scrolls to. */
+  fold?: AnchorFold & { anchor: Renderable }
 }
 
 export function anchorKey(target: AnchorTarget) {
@@ -79,6 +84,14 @@ export function createTimelineAnchors() {
         seen.add(id)
         return [{ id, y: anchor.node.y }]
       })
+    },
+    /** The mounted group headers that fold their group, in row order. */
+    folds() {
+      return list().flatMap((anchor) =>
+        anchor.target.type === "group" && anchor.fold
+          ? [{ groupID: anchor.target.groupID, node: anchor.node, fold: anchor.fold }]
+          : [],
+      )
     },
     list,
   }
