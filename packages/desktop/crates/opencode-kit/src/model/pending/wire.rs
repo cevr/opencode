@@ -117,6 +117,8 @@ struct PermissionMeta {
     unattended: bool,
     trigger: Option<crate::model::AutomationTrigger>,
     code: String,
+    command: String,
+    prompt: String,
     input: Vec<String>,
     required: bool,
 }
@@ -129,6 +131,8 @@ strict_map!('de, PermissionMeta, PermissionMeta::default(), |map| {
             "unattended" => out.unattended = map.next_value::<StrictLenientBool>()?.0 == Some(true),
             "trigger" => out.trigger = crate::model::automation::parse_trigger(&map.next_value::<serde_json::Value>()?),
             "code" => out.code = map.next_value::<StrictLenientString>()?.0.unwrap_or_default(),
+            "command" => out.command = map.next_value::<StrictLenientString>()?.0.unwrap_or_default(),
+            "prompt" => out.prompt = map.next_value::<StrictLenientString>()?.0.unwrap_or_default(),
             "input" => out.input = map.next_value::<InputLines>()?.0,
             "required" => out.required = map.next_value::<StrictLenientBool>()?.0 == Some(true),
             _ => {
@@ -152,6 +156,7 @@ strict_map!('de, WirePermission, WirePermission(None), |map| {
     let mut id = String::new();
     let mut session = String::new();
     let mut action = String::new();
+    let mut legacy_permission = None;
     let mut resources = Vec::new();
     let mut message = String::new();
     let mut meta = PermissionMeta::default();
@@ -162,6 +167,7 @@ strict_map!('de, WirePermission, WirePermission(None), |map| {
             "id" => id = map.next_value::<StrictLenientString>()?.0.unwrap_or_default(),
             "sessionID" => session = map.next_value::<StrictLenientString>()?.0.unwrap_or_default(),
             "action" => action = map.next_value::<StrictLenientString>()?.0.unwrap_or_default(),
+            "permission" => legacy_permission = map.next_value::<StrictLenientString>()?.0,
             "resources" => resources = map.next_value::<StrictSeq<StrictStringItem>>()?.0,
             "message" => message = map.next_value::<StrictLenientString>()?.0.unwrap_or_default(),
             "metadata" => meta = map.next_value::<PermissionMeta>()?,
@@ -170,6 +176,12 @@ strict_map!('de, WirePermission, WirePermission(None), |map| {
                 map.next_value::<StrictIgnored>()?;
             }
         }
+    }
+
+    if action.trim().is_empty()
+        && let Some(permission) = legacy_permission
+    {
+        action = permission;
     }
 
     if id.is_empty() {
@@ -184,7 +196,14 @@ strict_map!('de, WirePermission, WirePermission(None), |map| {
         input: meta.input,
         can_save,
         automation: meta.automation.filter(|_| meta.unattended).map(|name| {
-            PermissionAutomation { name, trigger: meta.trigger, code: meta.code }.into()
+            PermissionAutomation {
+                name,
+                trigger: meta.trigger,
+                code: meta.code,
+                command: meta.command,
+                prompt: meta.prompt,
+            }
+            .into()
         }),
         required: meta.required,
     })))

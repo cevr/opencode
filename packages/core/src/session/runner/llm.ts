@@ -69,6 +69,12 @@ const CONTINUE_AFTER_OUTPUT_LIMIT =
 // The shortest wait of a held Step, so a hook that holds or refuses with a past time cannot spin.
 const HOLD_MIN_MS = 1_000
 
+const CONTINUE_AFTER_EMPTY_RESPONSE =
+  "Your previous response had no visible output. Continue and produce a visible response."
+
+const hasVisibleAssistantOutput = (message: SessionMessage.Assistant) =>
+  message.content.some((part) => part.type === "tool" || (part.type === "text" && part.text.trim() !== ""))
+
 type DrainInput = Parameters<Interface["drain"]>[0]
 
 /** Where a Step starts: a new one, or one a restart left unfinished (see SessionStepRoute). */
@@ -1097,6 +1103,37 @@ const layer = Layer.effect(
               })
             if (outcome.needsContinuation) return true
             yield* bus.publish(SessionEvent.Synthetic, { sessionID, text: CONTINUE_AFTER_OUTPUT_LIMIT })
+            assistantMessageID = SessionMessage.ID.create()
+            reroute({ model: loaded.model.ref, sent: true })
+          }),
+          EmptyResponse: Effect.fn("SessionRunner.continueEmptyResponse")(function* () {
+            // The current response is included. User input or any step with visible output breaks the streak.
+            const recent = (yield* store.context(sessionID))
+              .filter((message) => message.type === "user" || message.type === "assistant")
+              .slice(-3)
+            const exhausted =
+              recent.length === 3 &&
+              recent.every(
+                (message) =>
+                  message.type === "assistant" && message.finish === "stop" && !hasVisibleAssistantOutput(message),
+              )
+            // Fork (report after cancel): an empty reply to a notice (a shell's end, a background result) that came
+            // after the model already answered, with no user input since, has nothing to add; the turn ends as it is.
+            const before = recent.at(-2)
+            if (
+              before?.type === "assistant" &&
+              before.finish === "stop" &&
+              before.content.some((part) => part.type === "text" && part.text.trim() !== "")
+            )
+              return false
+            if (exhausted)
+              return yield* new StepFailedError({
+                error: {
+                  type: "empty-response",
+                  message: "Response remained empty after two continuations",
+                },
+              })
+            yield* bus.publish(SessionEvent.Synthetic, { sessionID, text: CONTINUE_AFTER_EMPTY_RESPONSE })
             assistantMessageID = SessionMessage.ID.create()
             reroute({ model: loaded.model.ref, sent: true })
           }),

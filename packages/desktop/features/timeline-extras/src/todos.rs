@@ -14,7 +14,7 @@ use rune_knobs::Knobs;
 use serde_json::Value;
 use session_view::focus::FocusExt;
 use session_view::palette::Pal;
-use session_view::style::{INSTANT, UI};
+use session_view::style::UI;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -627,11 +627,34 @@ fn build_panel_content(host: &dyn TodosHost, p: &Pal, id: &str) -> Option<PanelC
     Some(PanelContent { list, width, label: label(&todos) })
 }
 
-fn build_panel_frame<H: TodosHost + 'static>(knobs: &Knobs, p: &Pal, id: &str, width: f32, label: String, rows: El) -> El {
-    session_view::popover::surface::<H>(p, session_view::popover::LIST, format!("todo-panel-{id}"), label)
-        .role("dialog").above(format!("todo-pill-{id}"), 8.0).w(width).clip_soft(0.0)
-        .transition(session_view::popover::motion::transition(knobs, rune::Side::Top, rune::Align::Start))
-        .child(rows)
+fn build_panel_frame<H: TodosHost + 'static>(
+    knobs: &Knobs,
+    p: &Pal,
+    id: &str,
+    width: f32,
+    label: String,
+    rows: El,
+) -> El {
+    let pill_key = format!("todo-pill-{id}");
+    session_view::popover::surface::<H>(
+        p,
+        session_view::popover::LIST,
+        format!("todo-panel-{id}"),
+        label,
+    )
+    .role("dialog")
+    .above(pill_key.clone(), 8.0)
+    .w(width)
+    .clip_soft(0.0)
+    .focusable(true)
+    .tab_index(-1)
+    .focus_return(pill_key)
+    .transition(session_view::popover::motion::transition(
+        knobs,
+        rune::Side::Top,
+        rune::Align::Start,
+    ))
+    .child(rows)
 }
 
 /// Keeps the todo in progress in view when the list opens or the plan moves on.
@@ -651,7 +674,7 @@ fn default_chip(knobs: &Knobs, p: &Pal, key: &str, label: String, open: bool) ->
     let chip = row().key(key).role("button").label(label).expanded(open).focus_default(p)
         .h(session_view::jump::chip_height())
         .px(10.0).gap(8.0).center_y().radius(knobs.get(&session_view::knobs::CAPSULE_RADIUS)).fill(bg)
-        .box_shadow(far).box_shadow(near).box_shadow(ring).box_shadow(edge).hover_motion(INSTANT, INSTANT);
+        .box_shadow(far).box_shadow(near).box_shadow(ring).box_shadow(edge);
     if open { chip } else { chip.hover(p.hover).press(p.pressed) }
 }
 

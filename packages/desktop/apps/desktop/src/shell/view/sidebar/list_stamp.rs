@@ -9,12 +9,12 @@
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::VecDeque;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 
-use opencode_kit::model::Pending;
+use opencode_kit::model::{Pending, SessionInfo};
 use rune::Tracked;
+use rustc_hash::{FxHashMap, FxHasher};
 
-use crate::shell::navigation::source::session_activity;
 use crate::App;
 
 const CACHE_CAP: usize = 16;
@@ -43,16 +43,18 @@ fn age_bucket(now_min: i64, ts: i64) -> i64 {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct CacheKey {
+struct BaseKey {
     structural: (u64, u64),
     recent_page: (u64, u64),
-    nav_enabled: bool,
-    sidebar_inbox: (u64, u64),
-    prefs_gen: u64,
-    unread_gen: u64,
     now_min: i64,
     include_subagents: bool,
     other_servers_hash: Option<u64>,
+    parked_nav_stamp: u64,
+    archives_len: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct EphemeralKey {
     running_ver: (u64, u64),
     working_jobs: u64,
     requests_ver: (u64, u64),
@@ -63,7 +65,6 @@ struct CacheKey {
 #[derive(Default)]
 struct ParkedNavBounds {
     stamp: u64,
-    enabled: bool,
     include_subagents: bool,
     archives_len: usize,
     activity: Vec<i64>,
@@ -72,10 +73,12 @@ struct ParkedNavBounds {
 }
 
 struct StampCache {
-    key: CacheKey,
+    base_key: BaseKey,
+    ephemeral_key: EphemeralKey,
     lineage: (u64, u64),
     order: Vec<usize>,
     parked_bounds: ParkedNavBounds,
+    base_digest: Option<u64>,
     digest: u64,
 }
 
@@ -92,14 +95,12 @@ fn ensure_sorted(order: &mut [usize], cmp: impl Fn(usize, usize) -> Ordering) {
 
 fn refresh_parked_nav_bounds(
     s: &App,
-    enabled: bool,
     include_subagents: bool,
     parked_stamp: u64,
     archives_len: usize,
     out: &mut ParkedNavBounds,
 ) {
     out.stamp = parked_stamp;
-    out.enabled = enabled;
     out.include_subagents = include_subagents;
     out.archives_len = archives_len;
     out.activity.clear();
@@ -118,35 +119,46 @@ fn refresh_parked_nav_bounds(
             link.with_nav_data(|_, sessions, recent_page, running, requests, pending, inboxes, _| {
                 for info in sessions {
                     if include_subagents || info.parent.is_none() {
-                        out.activity.push(session_activity(recent_page, info, enabled));
+                        out.activity.push(recent_page.time(info));
                     }
                 }
                 if let Some(arch) = archives.get(key) {
                     for info in &arch.list {
                         if include_subagents || info.parent.is_none() {
-                            out.activity.push(session_activity(recent_page, info, enabled));
+                            out.activity.push(recent_page.time(info));
                         }
                     }
                 }
+                if sessions.is_empty() {
+                    return;
+                }
+                let has_parked = !running.is_empty()
+                    || !requests.is_empty()
+                    || inboxes.values().any(|ib| !ib.items.is_empty() || ib.compaction.is_some())
+                    || pending.iter().any(|p| matches!(p, Pending::Permission { .. }))
+                    || s.working_jobs_on(key).next().is_some();
+                if !has_parked {
+                    return;
+                }
+                let mut by_id: FxHashMap<&str, &SessionInfo> =
+                    FxHashMap::with_capacity_and_hasher(sessions.len(), Default::default());
+                for i in sessions {
+                    by_id.entry(i.id.as_str()).or_insert(i);
+                }
                 let push_chain = |sid: &str, dest: &mut Vec<i64>| {
-                    let mut cur = sessions.iter().find(|i| i.id == sid);
+                    let mut cur = by_id.get(sid).copied();
                     for _ in 0..32 {
                         let Some(info) = cur else {
                             break;
                         };
-                        let stamp = if enabled {
-                            crate::inbox_model::working_since(info).unwrap_or(info.updated)
-                        } else {
-                            info.updated
-                        };
-                        dest.push(stamp);
+                        dest.push(info.updated);
                         let Some(parent) = info.parent.as_deref() else {
                             break;
                         };
                         if parent == info.id.as_str() {
                             break;
                         }
-                        cur = sessions.iter().find(|i| i.id == parent);
+                        cur = by_id.get(parent).copied();
                     }
                 };
                 for job in s.working_jobs_on(key) {
@@ -177,12 +189,45 @@ fn refresh_parked_nav_bounds(
     }
 }
 
+/// SplitMix64 finalizer applied before summing per-entry `FxHasher` outputs so linear swaps
+/// (for example, swapping trailing fields between two entries) cannot cancel out.
+#[inline]
+fn mix64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Order-independent untracked digest of the active background-job fields read by the sidebar
+/// and navigation (`server`, `session_id`, normalized `time.started`, and active count).
+///
+/// `working_jobs_on` already filters to running background jobs (`CodeMode` / non-persistent
+/// `Shell`), so unrelated `WORKING_JOBS` slot bumps do not invalidate the sidebar or nav cache.
+pub(crate) fn working_jobs_sidebar_digest(s: &App) -> u64 {
+    let mut sum = 0u64;
+    let mut count = 0usize;
+    for server in s.checkout.keys_untracked_ref() {
+        let server_key = server.as_str();
+        for job in s.working_jobs_on(server) {
+            let mut h = FxHasher::default();
+            (server_key, job.session_id.as_str(), job.time.started.max(0)).hash(&mut h);
+            sum = sum.wrapping_add(mix64(h.finish()));
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return 0;
+    }
+    let mut h = FxHasher::default();
+    (count, sum).hash(&mut h);
+    h.finish()
+}
+
 fn hash_updated_order(
     s: &App,
     ids: impl Iterator<Item = impl AsRef<str>>,
     remote_bounds: &[i64],
-    enabled: bool,
-    h: &mut DefaultHasher,
+    h: &mut FxHasher,
 ) {
     let mut rows: Vec<(i64, &str)> = Vec::new();
     for raw in ids {
@@ -191,12 +236,7 @@ fn hash_updated_order(
             if let Some(info) = s.session_untracked(target) {
                 let id = info.id.as_str();
                 if !rows.iter().any(|(_, existing)| *existing == id) {
-                    let stamp = if enabled {
-                        crate::inbox_model::working_since(info).unwrap_or(info.updated)
-                    } else {
-                        info.updated
-                    };
-                    rows.push((stamp, id));
+                    rows.push((info.updated, id));
                 }
             }
         }
@@ -230,17 +270,8 @@ pub(crate) fn stamp(s: &App) -> (u8, u64, u64) {
         None => s.now_ms.div_euclid(60_000) * 60_000,
     };
     let settings = Tracked::untracked(&s.settings);
-    let enabled = settings.new_navigation.enabled;
-    let include_subagents = settings.new_navigation.effective_subagents();
+    let include_subagents = settings.new_navigation.subagents;
     let inbox_state = s.sidebar_inbox.state_untracked();
-    let inbox_tracked = s.sidebar_inbox.state_tracked();
-    let sidebar_inbox = if enabled {
-        (Tracked::id(inbox_tracked), Tracked::version(inbox_tracked))
-    } else {
-        (0, 0)
-    };
-    let prefs_gen = if enabled { crate::session_menu::preferences::current_generation() } else { 0 };
-    let unread_gen = if enabled { crate::session_menu::unread::current_generation() } else { 0 };
     let parked_nav_stamp = s.checkout.parked_nav_stamp(s);
     let archives_len: usize = inbox_state.archives.values().map(|a| a.list.len()).sum();
     let servers_digest = crate::servers::runtime::servers_semantic_digest();
@@ -249,18 +280,18 @@ pub(crate) fn stamp(s: &App) -> (u8, u64, u64) {
             ^ servers_digest.wrapping_mul(0x9e37_79b9_7f4a_7c15)
             ^ (archives_len as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
     });
-    let key = CacheKey {
+    let base_key = BaseKey {
         structural,
         recent_page: recent_page_ver,
-        nav_enabled: enabled,
-        sidebar_inbox,
-        prefs_gen,
-        unread_gen,
         now_min,
         include_subagents,
         other_servers_hash,
+        parked_nav_stamp,
+        archives_len,
+    };
+    let ephemeral_key = EphemeralKey {
         running_ver: (Tracked::id(&s.running), Tracked::version(&s.running)),
-        working_jobs: s.kernel.slots.version(&crate::subagents::WORKING_JOBS),
+        working_jobs: working_jobs_sidebar_digest(s),
         requests_ver: (Tracked::id(&s.requests), Tracked::version(&s.requests)),
         pending_ver: (Tracked::id(&s.pending), Tracked::version(&s.pending)),
         inboxes_ver: (Tracked::id(&s.inboxes), Tracked::version(&s.inboxes)),
@@ -269,7 +300,10 @@ pub(crate) fn stamp(s: &App) -> (u8, u64, u64) {
     let digest = CACHE.with_borrow_mut(|entries| {
         let pos = entries.iter().position(|c| c.lineage.0 == lineage.0);
         if let Some(i) = pos
-            && entries[i].key == key
+            && entries[i].base_digest.is_some()
+            && entries[i].lineage == lineage
+            && entries[i].base_key == base_key
+            && entries[i].ephemeral_key == ephemeral_key
         {
             return entries[i].digest;
         }
@@ -280,98 +314,104 @@ pub(crate) fn stamp(s: &App) -> (u8, u64, u64) {
                     entries.pop_front();
                 }
                 entries.push_back(StampCache {
-                    key,
+                    base_key,
+                    ephemeral_key,
                     lineage: (0, 0),
                     order: Vec::new(),
                     parked_bounds: ParkedNavBounds::default(),
+                    base_digest: None,
                     digest: 0,
                 });
                 entries.len() - 1
             }
         };
         let cache = &mut entries[idx];
-        let sessions = Tracked::untracked(&s.sessions);
-        let recent_page = Tracked::untracked(&s.recent_page);
-        let same_shape = cache.lineage == lineage && cache.key.include_subagents == key.include_subagents;
-        if !same_shape {
-            cache.order.clear();
-            cache.order.extend(
-                sessions
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, i)| include_subagents || i.parent.is_none())
-                    .map(|(i, _)| i),
-            );
-            if cache.order.capacity() > cache.order.len().saturating_mul(2).saturating_add(64) {
-                cache.order.shrink_to(cache.order.len());
-            }
-        }
-        ensure_sorted(&mut cache.order, |a, b| {
-            let (sa, sb) = (&sessions[a], &sessions[b]);
-            session_activity(recent_page, sb, enabled)
-                .cmp(&session_activity(recent_page, sa, enabled))
-                .then_with(|| sa.id.as_str().cmp(sb.id.as_str()))
-        });
-        if cache.parked_bounds.stamp != parked_nav_stamp
-            || cache.parked_bounds.enabled != enabled
-            || cache.parked_bounds.include_subagents != include_subagents
-            || cache.parked_bounds.archives_len != archives_len
+        let base_digest = if let Some(bd) = cache.base_digest
+            && cache.lineage == lineage
+            && cache.base_key == base_key
         {
-            refresh_parked_nav_bounds(
-                s,
-                enabled,
-                include_subagents,
-                parked_nav_stamp,
-                archives_len,
-                &mut cache.parked_bounds,
-            );
-        }
-
-        let mut h = DefaultHasher::new();
-        (
-            lineage,
-            include_subagents,
-            enabled,
-            key.sidebar_inbox,
-            key.prefs_gen,
-            key.unread_gen,
-            other_servers_hash,
-            cache.order.len(),
-            key.working_jobs,
-        )
-            .hash(&mut h);
-
-        let mut prev_ts: Option<i64> = None;
-        for &row_idx in &cache.order {
-            let i = &sessions[row_idx];
-            let ts = session_activity(recent_page, i, enabled);
-            let tied_with_prev = prev_ts == Some(ts);
-            prev_ts = Some(ts);
-            let age = age_bucket(now_min, ts);
-            (
-                row_idx,
-                tied_with_prev,
-                i.project.as_str(),
-                &*i.title,
-                i.archived(),
-                i.created,
-                i.busy,
-                i.idle,
-                i.unread(),
-                i.outcome_str(),
-                age,
-            )
-                .hash(&mut h);
-            // Group by Date sections a row by its activity's age.
-            (age_bucket(now_min, ts), age_bucket(now_min, i.updated)).hash(&mut h);
-            if !cache.parked_bounds.activity.is_empty() {
-                (
-                    cache.parked_bounds.activity.partition_point(|&t| t > ts),
-                    cache.parked_bounds.activity.partition_point(|&t| t >= ts),
-                )
-                    .hash(&mut h);
+            bd
+        } else {
+            let sessions = Tracked::untracked(&s.sessions);
+            let recent_page = Tracked::untracked(&s.recent_page);
+            let same_shape = cache.base_digest.is_some()
+                && cache.lineage == lineage
+                && cache.base_key.include_subagents == base_key.include_subagents;
+            if !same_shape {
+                cache.order.clear();
+                cache.order.extend(
+                    sessions
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, i)| include_subagents || i.parent.is_none())
+                        .map(|(i, _)| i),
+                );
+                if cache.order.capacity() > cache.order.len().saturating_mul(2).saturating_add(64) {
+                    cache.order.shrink_to(cache.order.len());
+                }
             }
-        }
+            ensure_sorted(&mut cache.order, |a, b| {
+                let (sa, sb) = (&sessions[a], &sessions[b]);
+                recent_page.time(sb)
+                    .cmp(&recent_page.time(sa))
+                    .then_with(|| sa.id.as_str().cmp(sb.id.as_str()))
+            });
+            if cache.parked_bounds.stamp != parked_nav_stamp
+                || cache.parked_bounds.include_subagents != include_subagents
+                || cache.parked_bounds.archives_len != archives_len
+            {
+                refresh_parked_nav_bounds(
+                    s,
+                    include_subagents,
+                    parked_nav_stamp,
+                    archives_len,
+                    &mut cache.parked_bounds,
+                );
+            }
+
+            let mut bh = FxHasher::default();
+            (lineage, include_subagents, other_servers_hash, cache.order.len()).hash(&mut bh);
+
+            let mut prev_ts: Option<i64> = None;
+            for &row_idx in &cache.order {
+                let i = &sessions[row_idx];
+                let ts = recent_page.time(i);
+                let tied_with_prev = prev_ts == Some(ts);
+                prev_ts = Some(ts);
+                let age = age_bucket(now_min, ts);
+                let updated_age = if i.updated == ts { age } else { age_bucket(now_min, i.updated) };
+                (
+                    row_idx,
+                    tied_with_prev,
+                    i.project.as_str(),
+                    &*i.title,
+                    i.archived(),
+                    i.created,
+                    i.busy,
+                    i.idle,
+                    i.unread(),
+                    i.outcome_str(),
+                    age,
+                    updated_age,
+                )
+                    .hash(&mut bh);
+                if !cache.parked_bounds.activity.is_empty() {
+                    (
+                        cache.parked_bounds.activity.partition_point(|&t| t > ts),
+                        cache.parked_bounds.activity.partition_point(|&t| t >= ts),
+                    )
+                        .hash(&mut bh);
+                }
+            }
+            let bd = bh.finish();
+            cache.base_key = base_key;
+            cache.lineage = lineage;
+            cache.base_digest = Some(bd);
+            bd
+        };
+
+        let mut h = FxHasher::default();
+        (base_digest, ephemeral_key.working_jobs).hash(&mut h);
         {
             let running = Tracked::untracked(&s.running);
             let inboxes = Tracked::untracked(&s.inboxes);
@@ -392,7 +432,7 @@ pub(crate) fn stamp(s: &App) -> (u8, u64, u64) {
                         .filter(|p| matches!(p, Pending::Permission { .. }))
                         .map(|p| p.session()),
                 );
-            hash_updated_order(s, working_iter, &cache.parked_bounds.working_updated, enabled, &mut h);
+            hash_updated_order(s, working_iter, &cache.parked_bounds.working_updated, &mut h);
             let requests = Tracked::untracked(&s.requests);
             if requests.len() > 1
                 || (!requests.is_empty() && !cache.parked_bounds.request_updated.is_empty())
@@ -401,7 +441,6 @@ pub(crate) fn stamp(s: &App) -> (u8, u64, u64) {
                     s,
                     requests.iter().map(|(sid, _)| sid),
                     &cache.parked_bounds.request_updated,
-                    enabled,
                     &mut h,
                 );
             }
@@ -409,16 +448,11 @@ pub(crate) fn stamp(s: &App) -> (u8, u64, u64) {
         let requests = Tracked::untracked(&s.requests);
         if !requests.is_empty() {
             let mut req_sum = 0u64;
-            for (sid, rid) in requests {
-                let mut rh = DefaultHasher::new();
+            for (sid, _) in requests {
+                let mut rh = FxHasher::default();
                 let proj = s.session_untracked(sid).map(|i| i.project.as_str());
-                if enabled {
-                    let asked = s.sidebar_inbox.state_untracked().asked.get(rid.as_str()).copied();
-                    (sid.as_str(), rid.as_str(), asked, proj).hash(&mut rh);
-                } else {
-                    (sid.as_str(), proj).hash(&mut rh);
-                }
-                req_sum = req_sum.wrapping_add(rh.finish());
+                (sid.as_str(), proj).hash(&mut rh);
+                req_sum = req_sum.wrapping_add(mix64(rh.finish()));
             }
             req_sum.hash(&mut h);
         }
@@ -431,8 +465,7 @@ pub(crate) fn stamp(s: &App) -> (u8, u64, u64) {
             }
         }
         let digest = h.finish();
-        cache.key = key;
-        cache.lineage = lineage;
+        cache.ephemeral_key = ephemeral_key;
         cache.digest = digest;
         digest
     });

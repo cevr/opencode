@@ -22,8 +22,6 @@ pub mod diagram;
 pub mod disclosure;
 pub mod experiments;
 pub mod dock;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod fixture;
 pub mod fold;
 pub mod follow;
 pub mod genui;
@@ -33,7 +31,6 @@ mod video;
 pub mod jump;
 pub mod knobs;
 pub mod line_reveal;
-pub mod pickers;
 pub mod popover;
 pub mod question_row;
 pub mod recall;
@@ -41,8 +38,6 @@ pub mod returning;
 pub mod run_state;
 pub mod session_chips;
 pub mod sources_chip;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod story;
 pub mod style;
 pub mod subagent_card;
 mod table_fmt;
@@ -53,6 +48,7 @@ pub mod turn_diff;
 pub mod turn_errors;
 pub mod turns;
 pub mod usage;
+pub use timeline::group_hash::{code_wrap_entry_hash, for_each_code_wrap_row};
 pub use timeline::user_markdown;
 pub use tools::fallback::ScriptFileFallback;
 
@@ -186,15 +182,13 @@ pub trait TimelineHost: Sized + 'static {
     /// A number that moves whenever session `session`'s transcript may have changed (a
     /// `Tracked` cell's version), so the timeline keeps its projection while it holds. `None`,
     /// the default: the host can't say, and the timeline projects its rows on every build.
-    fn transcript_version(&self, _session: &str) -> Option<u64> {
-        None
-    }
+    fn transcript_version(&self, _session: &str) -> Option<u64> { None }
     /// Session `session`'s first message that may have changed since `transcript_version` read
     /// `since` (past the end when none did). `None`, the default: the host can't say, and every
     /// span's messages are compared.
-    fn transcript_changed_from(&self, _session: &str, _since: u64) -> Option<usize> {
-        None
-    }
+    fn transcript_changed_from(&self, _session: &str, _since: u64) -> Option<usize> { None }
+    /// `(prepended, dirty_from)` since `since` in current indices (`prepended == 0` when none).
+    fn transcript_change_since(&self, s: &str, since: u64) -> Option<(usize, usize)> { self.transcript_changed_from(s, since).map(|at| (0, at)) }
     /// Stable identity of the host's active transcript store (e.g. a per-server `Tracked` cell id),
     /// disambiguating thread-local session caches across servers that share a session id.
     fn transcript_source_id(&self) -> u64 {
@@ -312,6 +306,9 @@ pub trait TimelineHost: Sized + 'static {
 
     fn ends(&self) -> &jump::Ends;
     fn ends_mut(&mut self) -> &mut jump::Ends;
+    /// Invalidates the mounted jump-controls `RetainedRegion` for displayed session `id` when
+    /// `jump-latest` visibility flips without affecting `at_end` or outer timeline state.
+    fn invalidate_jump_controls(&self, _id: &str) -> bool { false }
 
     /// This window's display math client (`rune_kit::math::Client`): its wake when an equation
     /// finishes rendering, and its say in when cached bitmaps go. `None`: the host doesn't follow
@@ -342,6 +339,8 @@ pub trait TimelineHost: Sized + 'static {
     fn reply_media_version(&self, _session: &str) -> u64 { 0 }
     fn reply_media_width(&self) -> f32 { self.content_width() }
     fn reply_index(&self, _session: &str) -> Option<&media::index::ReplyIndex> { None }
+    /// Return false to let the gallery expand inline when a host has no Media panel.
+    fn open_turn_media(&mut self, _session: &str, _messages: &[String], _tx: &mut Tx) -> bool { false }
     /// Verifies and resolves a video or audio file strictly on an explicit user click on Play.
     fn load_reply_media(&mut self, _kind: media::ClipKind, _key: &media::ClipKey, _token: u64, _path: &str, _folder: Option<&str>, _lookup: bool, _tx: &mut Tx) -> media::ReplyMediaLoad { media::ReplyMediaLoad::Failed }
 
@@ -462,6 +461,13 @@ pub trait TimelineHost: Sized + 'static {
     fn subagent_waiting(&self, _child: &str) -> bool {
         false
     }
+    /// Whether `session` has a running subagent row whose live elapsed timer may need refreshing.
+    fn has_running_subagent(&self, _session: &str) -> bool {
+        false
+    }
+    /// Whether `session`'s drawn window holds a running subagent row (`None` falls back to
+    /// `Marks::has_drawn_subagent_row`). `wake_on_match` clears quiet poll caches on re-entry.
+    fn drawn_running_subagent(&self, _session: &str, _wake_on_match: bool) -> Option<bool> { None }
     /// Whether background shell `shell` is currently running on the server.
     fn shell_running(&self, _shell: &str) -> bool {
         false
@@ -607,6 +613,11 @@ pub trait TimelineHost: Sized + 'static {
     fn full_codemode(&self, _session: &str) -> bool {
         false
     }
+    fn mcp_apps_enabled(&self, _session: &str) -> bool { false }
+    fn mcp_apps_stamp(&self, _session: &str) -> u64 { 0 }
+    fn render_mcp_apps(&self, _p: &palette::Pal, _session: &str, _call: &tools::Call<'_>) -> Option<El> { None }
+    fn mcp_apps_height(&self, _session: &str, _call: &tools::Call<'_>) -> f32 { 0.0 }
+
     /// Settings › Experimental › New Code Mode timeline (`opencode#67515`): flatten Code Mode
     /// `execute` scripts into native timeline rows even when `full_codemode` is enabled.
     fn flatten_code_mode(&self) -> bool {
@@ -620,6 +631,12 @@ pub trait TimelineHost: Sized + 'static {
     fn code_wrap_overrides(&self) -> Option<&std::collections::HashMap<String, bool>> {
         None
     }
+    /// Order-independent stamp of code-wrap overrides affecting `session` (`0` when none apply).
+    /// Hosts tracking per-session ownership should override this in O(1) to avoid scanning all
+    /// overrides and invalidating unrelated sessions.
+    fn code_wrap_session_stamp(&self, _session: &str) -> u64 { timeline::group_hash::code_wrap_session_stamp(self.code_wrap_overrides()) }
+    /// Order-independent `(stamp, has_unwrap)` for code-wrap overrides scoped to `row_key`.
+    fn code_wrap_row_info(&self, row_key: &str) -> (u64, bool) { timeline::group_hash::code_wrap_row_info(self.code_wrap_overrides(), row_key) }
     /// Sets or clears a per-block code-wrap override (`None` resumes following `wrap_code_blocks`).
     fn set_code_wrap_override(&mut self, _key: String, _override: Option<bool>) {}
     /// The diff of session `session`'s run from prompt `from`, for Changed files; a host loads

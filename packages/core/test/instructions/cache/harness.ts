@@ -803,6 +803,7 @@ export class App {
           isActive: coordinator.isActive,
           resume: coordinator.run,
           wake: coordinator.wake,
+          poke: coordinator.poke,
           interrupt: (sessionID) => coordinator.interrupt(sessionID),
           awaitIdle: coordinator.awaitIdle,
           stop: () => Effect.succeed(false),

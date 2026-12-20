@@ -111,6 +111,8 @@ export type PluginListOperation<E = never> = (input?: PluginListInput) => Effect
 export type PluginGuiInput = {
   readonly location?: { readonly directory?: string | undefined } | undefined
   readonly id: Plugin.ID
+  readonly include?: "files" | undefined
+  readonly revision?: string | undefined
 }
 export type PluginGuiOutput = { readonly location: Location.PublicRef; readonly data: Plugin.GuiBundle }
 export type PluginGuiOperation<E = never> = (input: PluginGuiInput) => Effect.Effect<PluginGuiOutput, E>
@@ -1689,6 +1691,7 @@ export type ExperimentalGenerateSpeechOperation<E = never> = (
 export type ExperimentalGenerateTranscriptionInput = {
   readonly model: Model.Ref
   readonly audio: Generate.File
+  readonly images?: ReadonlyArray<Generate.ImageFile> | undefined
   readonly language?: string | undefined
   readonly prompt?: string | undefined
   readonly timestamps?: "segment" | "word" | undefined
@@ -2885,7 +2888,7 @@ export type ExperimentalJobListOperation<E = never> = (
   input?: ExperimentalJobListInput,
 ) => Effect.Effect<ExperimentalJobListOutput, E>
 
-export type ExperimentalJobCancelInput = { readonly id: string }
+export type ExperimentalJobCancelInput = { readonly id: string; readonly quiet?: boolean | undefined }
 export type ExperimentalJobCancelOutput = void
 export type ExperimentalJobCancelOperation<E = never> = (
   input: ExperimentalJobCancelInput,

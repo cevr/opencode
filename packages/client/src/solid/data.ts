@@ -2579,6 +2579,7 @@ export function createData(config: CreateDataInput) {
             const started = deletionEpoch
             const list = await api().session.form.list({ sessionID }).catch(evictMissing)
             if ((deletedAt.get(sessionID) ?? 0) > started) return
+            if (list.length === 0 && !store.session.form[sessionID]?.length) return
             setForms(sessionID, list)
           })
         },

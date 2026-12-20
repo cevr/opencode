@@ -11,6 +11,7 @@ import { KV } from "../kv.js"
 import { SessionBackground } from "./background.js"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import type { StepFailedError } from "./error.js"
+import { SessionDoorbell } from "./doorbell.js"
 import { SessionEvent } from "./event.js"
 import { SessionInbox } from "./inbox.js"
 import { SubagentReport } from "./execution/subagent-report.js"
@@ -48,13 +49,19 @@ export interface Interface {
    * found waiting: every drain of the run carries it to the runner (SessionRunner `onRunnable`).
    */
   readonly recover: (sessionID: SessionSchema.ID, recovery?: Recovery) => Effect.Effect<void, SessionRunner.RunError>
-  /** Registers newly recorded work. Repeated wakeups may coalesce. */
-  readonly wake: (sessionID: SessionSchema.ID) => Effect.Effect<void>
   /**
-   * Interrupt active work owned by this process. Idle interruption is a no-op. Resolves once
-   * the interruption is accepted; cleanup settles asynchronously in the execution fiber.
-   * Returns whether an active execution was interrupted. Compose with `awaitIdle` when
-   * settlement matters.
+   * Rings the Session's doorbell for newly recorded work, then pokes it. Repeated wakeups may
+   * coalesce. Callers whose admission already rang the doorbell in its own transaction poke instead.
+   */
+  readonly wake: (sessionID: SessionSchema.ID) => Effect.Effect<void>
+  /** Starts a drain if the Session's doorbell rings and nothing is draining it. Never rings. */
+  readonly poke: (sessionID: SessionSchema.ID) => Effect.Effect<void>
+  /**
+   * Interrupt active work owned by this process, silencing its doorbell even when idle. Nothing
+   * revives afterwards unless `resume` finds control work to continue and rings the doorbell; once
+   * rung, queued prompts drain in normal order after that work finishes. Resolves once the interruption
+   * is accepted; cleanup settles asynchronously in the execution fiber. Returns whether an active
+   * execution was interrupted. Compose with `awaitIdle` when settlement matters.
    */
   readonly interrupt: (
     sessionID: SessionSchema.ID,
@@ -84,8 +91,12 @@ export interface Interface {
   /** Rechecks a held subagent report after blocking work settles or is cancelled. */
   readonly recheckSubagent?: (
     sessionID: SessionSchema.ID,
-    wake?: (sessionID: SessionSchema.ID) => Effect.Effect<void>,
+    options?: { readonly restart?: boolean; readonly poke?: () => boolean },
   ) => Effect.Effect<void>
+  /** Clears a ringing doorbell when the inbox has nothing drainable left. */
+  readonly silenceIdle?: (sessionID: SessionSchema.ID) => Effect.Effect<boolean>
+  /** Rechecks every held subagent report after blocking inbox work is cancelled. */
+  readonly recheckSubagentReports?: () => Effect.Effect<void>
   /** Restores held-report bookkeeping for a rehydrated unclaimed subagent row after restart. */
   readonly restoreHeldSubagent?: (sessionID: SessionSchema.ID, afterSeq?: number) => Effect.Effect<void>
   /** Stops a cancelled idle held subagent's tree and optionally delivers its cancelled report. */
@@ -122,6 +133,11 @@ export class Service extends Context.Service<Service, Interface>()("@opencode/Se
 
 type InterruptReason = "user" | "shutdown"
 
+/** Rolls back `Execution.Started` when a stop silenced the doorbell before the start could take it. */
+class Silenced {
+  readonly _tag = "Silenced" as const
+}
+
 export function terminal(exit: Exit.Exit<void, SessionRunner.RunError>, reason?: InterruptReason) {
   if (Exit.isSuccess(exit)) return { type: "succeeded" as const }
   if (Cause.hasInterrupts(exit.cause)) return { type: "interrupted" as const, reason: reason ?? "shutdown" }
@@ -151,7 +167,7 @@ export const layer = Layer.effect(
     const kv = yield* KV.Service
     const stopped = (sessionID: SessionSchema.ID) =>
       kv.get(STOPPED + sessionID).pipe(Effect.map((mark) => mark !== undefined))
-    const reportLifecycle = <A>(sessionID: SessionSchema.ID, effect: Effect.Effect<A>) =>
+    const logLifecycle = <A>(sessionID: SessionSchema.ID, effect: Effect.Effect<A>) =>
       effect.pipe(
         Effect.tapCause((cause) =>
           Cause.hasInterruptsOnly(cause)
@@ -160,21 +176,58 @@ export const layer = Layer.effect(
                 Effect.annotateLogs({ sessionID }),
               ),
         ),
-        Effect.asVoid,
       )
+    const reportLifecycle = <A>(sessionID: SessionSchema.ID, effect: Effect.Effect<A>) =>
+      logLifecycle(sessionID, effect).pipe(Effect.asVoid)
     // Write-ahead claim: starting records the durable intent that a turn is in flight, in the same
-    // transaction as the started event. Terminals release it — except shutdown interruption, which
-    // preserves the claim so the next server start resumes the turn. A claim that survives with no
-    // terminal is the signature of a process that died without teardown (crash, SIGKILL, eviction);
-    // recovery is a property of the database, never of a shutdown hook that may not run.
-    const claimOnCommit = (sessionID: SessionSchema.ID) => ({
-      commit: () => store.claim(sessionID),
+    // transaction as the started event, and moves the doorbell into it. Terminals release it —
+    // except shutdown interruption, which preserves the claim so the next server start resumes the
+    // turn. A claim that survives with no terminal is the signature of a process that died without
+    // teardown (crash, SIGKILL, eviction); recovery is a property of the database, never of a
+    // shutdown hook that may not run. An unforced start with nothing to take was silenced by a
+    // stop: it rolls back and publishes nothing.
+    // A start that a stop overtook (`live` is false) takes nothing: the doorbell belongs to the
+    // stop, and settlement reads it for any successor.
+    const claimOnCommit = (sessionID: SessionSchema.ID, force: boolean, live: () => boolean, continued: boolean) => ({
+      commit: () =>
+        Effect.gen(function* () {
+          // Continuing an interrupted turn keeps any doorbell admitted after the crash so a failed
+          // Continue does not strand queued work behind a parked prompt.
+          if (continued) {
+            yield* store.claim(sessionID)
+            return
+          }
+          if (!live()) {
+            if (!force) return yield* Effect.fail(new Silenced())
+            yield* store.claim(sessionID)
+            return
+          }
+          const taken = yield* SessionDoorbell.claimAndTake(db, sessionID, Date.now())
+          if (!force && !taken) return yield* Effect.fail(new Silenced())
+          if (!taken) yield* store.claim(sessionID)
+        }),
     })
+    // Clears a ringing doorbell when the inbox has nothing for it to drain, in one transaction so an
+    // admission either lands before the check (and keeps it ringing) or rings again after it.
+    const silenceIdle = (sessionID: SessionSchema.ID) =>
+      db
+        .transaction(() =>
+          Effect.gen(function* () {
+            if (!(yield* SessionDoorbell.peek(db, sessionID))) return false
+            const boundary = yield* SessionInbox.boundary(db, sessionID, "input")
+            if (boundary._tag !== "Empty") return false
+            yield* SessionDoorbell.silence(db, sessionID)
+            return true
+          }),
+        )
+        .pipe(Effect.orDie)
     // The report coordinator is built first so the run coordinator's hooks can use it, while its
-    // wake and draining dependencies bind late to the coordinator the hooks belong to.
+    // poke and draining dependencies bind late to the coordinator the hooks belong to.
     const holder: {
       coordinator?: SessionRunCoordinator.Coordinator<SessionSchema.ID, SessionRunner.RunError, InterruptReason>
     } = {}
+    const poke = (sessionID: SessionSchema.ID) =>
+      Effect.suspend(() => (holder.coordinator ? holder.coordinator.poke(sessionID) : Effect.void))
     const wake = (sessionID: SessionSchema.ID) =>
       Effect.suspend(() => (holder.coordinator ? holder.coordinator.wake(sessionID) : Effect.void))
     // A stopped Session keeps a notice for its next task instead of running on it (stop).
@@ -185,7 +238,8 @@ export const layer = Layer.effect(
       store,
       jobs,
       inbox,
-      wake,
+      poke,
+      ring: (sessionID) => SessionDoorbell.ring(db, sessionID),
       draining: Effect.suspend<ReadonlySet<SessionSchema.ID>, never, never>(() =>
         holder.coordinator ? holder.coordinator.draining : Effect.succeed(new Set<SessionSchema.ID>()),
       ),
@@ -315,13 +369,12 @@ export const layer = Layer.effect(
     )
     // Why a Session's execution is being interrupted, read from the coordinator once it exists.
     let interruption: (sessionID: SessionSchema.ID) => InterruptReason | undefined = () => undefined
-    // Stops a running execution as a user's stop, retiring its doorbells without resuming steering.
+    // Stops a running execution as a user's stop, silencing its doorbell without resuming control work.
     const stop = (sessionID: SessionSchema.ID, reason: InterruptReason) =>
       db
         .transaction(() =>
           Effect.gen(function* () {
-            if (!(yield* coordinator.isActive(sessionID)) || coordinator.interruption(sessionID)) return false
-            yield* SessionInbox.retireWakes(db, sessionID)
+            yield* SessionDoorbell.silence(db, sessionID)
             return yield* coordinator.interrupt(sessionID, reason)
           }),
         )
@@ -329,7 +382,6 @@ export const layer = Layer.effect(
     const drain = Effect.fnUntraced(function* (
       sessionID: SessionSchema.ID,
       at: SessionRunner.Position,
-      promotable: SessionInbox.Promotable,
     ): Effect.fn.Return<boolean, SessionRunner.RunError> {
       const session = yield* store.get(sessionID)
       if (!session) return yield* Effect.die(new Error(`Session not found: ${sessionID}`))
@@ -343,7 +395,7 @@ export const layer = Layer.effect(
           runner.drain({
             sessionID,
             at,
-            promotable,
+            promotable: "input",
             interruption: () => interruption(sessionID),
             onRunnable: onRunnable.get(sessionID),
             stopReason: (reason) => stop(sessionID, reason),
@@ -361,31 +413,44 @@ export const layer = Layer.effect(
       return yield* SessionRunner.DrainResult.$match(result, {
         Complete: () => Effect.succeed(false),
         TurnEnded: () => Effect.succeed(true),
-        Moved: (result) => drain(sessionID, result.at, promotable),
-        Reloaded: (result) => drain(sessionID, result.at, promotable),
+        Moved: (result) => drain(sessionID, result.at),
+        Reloaded: (result) => drain(sessionID, result.at),
       })
     })
     const coordinator = yield* SessionRunCoordinator.make<SessionSchema.ID, SessionRunner.RunError, InterruptReason>({
-      started: (sessionID) =>
-        reportLifecycle(
-          sessionID,
-          Effect.gen(function* () {
-            // Bind before the started publication yields to SQLite so a cancel arriving during
-            // that window still matches this generation.
-            const before = yield* jobs.currentGeneration(sessionID)
-            const event = yield* bus.publish(SessionEvent.Execution.Started, { sessionID }, claimOnCommit(sessionID))
-            const bound = before?.running ? before : yield* jobs.currentGeneration(sessionID)
-            subagentReport.started(sessionID, {
-              startedSeq: event.durable.seq,
-              boundGeneration: bound?.running ? bound.generation : undefined,
-            })
-          }),
-        ),
+      doorbell: {
+        ring: (sessionID) => SessionDoorbell.ring(db, sessionID),
+        peek: (sessionID) => SessionDoorbell.peek(db, sessionID),
+        // Serialized with `interrupt`'s transaction, so a stop either precedes the take (and the
+        // doorbell is the stop's) or follows it (and the taken work belongs to the stopped intent).
+        take: (sessionID, live) =>
+          db
+            .transaction(() =>
+              Effect.suspend(() => (live() ? SessionDoorbell.take(db, sessionID) : Effect.succeed(false))),
+            )
+            .pipe(Effect.orDie),
+      },
+      started: (sessionID, force, live, continued) =>
+        Effect.gen(function* () {
+          // Bind before the started publication yields to SQLite so a cancel arriving during
+          // that window still matches this generation.
+          const before = yield* jobs.currentGeneration(sessionID)
+          const event = yield* bus
+            .publish(SessionEvent.Execution.Started, { sessionID }, claimOnCommit(sessionID, force, live, continued))
+            .pipe(Effect.catchTag("Silenced", () => Effect.succeed(undefined)))
+          if (event === undefined) return "silenced" as const
+          const bound = before?.running ? before : yield* jobs.currentGeneration(sessionID)
+          subagentReport.started(sessionID, {
+            startedSeq: event.durable.seq,
+            boundGeneration: bound?.running ? bound.generation : undefined,
+          })
+          return true
+        }).pipe((effect) => logLifecycle(sessionID, effect)),
       // A drain starts on the next turn of the event loop, not inside the wake: loading the history
       // and building the request is one long synchronous stretch (tens to hundreds of ms on a large
       // session), and the events and replies of what woke it (an answer's message, its form closing)
       // would otherwise reach their clients only after it.
-      drain: (sessionID, force, promotable, continued) =>
+      drain: (sessionID, force, continued) =>
         nextTurn.pipe(
           Effect.andThen(
             Effect.gen(function* () {
@@ -400,17 +465,39 @@ export const layer = Layer.effect(
                 yield* Effect.suspend(() => holder.coordinator?.interrupt(sessionID, "user") ?? Effect.void)
                 return yield* Effect.never
               }
-              return yield* drain(
-                sessionID,
-                continued ? { _tag: "Continue", step: 1 } : { _tag: "Fresh", forced: force },
-                promotable,
-              )
+              const at: SessionRunner.Position = continued
+                ? { _tag: "Continue", step: 1 }
+                : { _tag: "Fresh", forced: force }
+              const reach = SessionRunner.reach(at, true, "input")
+              const before = yield* SessionInbox.boundary(db, sessionID, reach)
+              const exit = yield* drain(sessionID, at).pipe(Effect.exit)
+              if (Exit.isFailure(exit) && !Cause.hasInterrupts(exit.cause)) {
+                // A failed drain that consumed work can leave a control item or a queued prompt behind
+                // with no ring of its own, so settlement would end the busy period and strand it. Ring
+                // for it; an untouched head would only repeat what just failed. Serialized with stop
+                // in one transaction so a user interrupt that raced the failure cannot be re-rung.
+                yield* db
+                  .transaction(() =>
+                    Effect.gen(function* () {
+                      if (interruption(sessionID) !== undefined) return
+                      const after = yield* SessionInbox.boundary(db, sessionID, reach)
+                      if (
+                        SessionInbox.head(before)?.id !== SessionInbox.head(after)?.id &&
+                        SessionInbox.drainable(after)
+                      )
+                        yield* SessionDoorbell.ring(db, sessionID)
+                    }),
+                  )
+                  .pipe(Effect.orDie)
+              }
+              return yield* exit
             }),
           ),
         ),
       // Fork (turn ends when the model stops): input left at a root's turn end starts its next turn, as the ended
       // execution would have taken it.
       ready: (sessionID) => SessionInbox.has(db, sessionID, "input"),
+      silenceIdle,
       // One terminal observation per busy period, covering every coalesced drain.
       settled: (sessionID, exit, reason) =>
         reportLifecycle(
@@ -446,20 +533,22 @@ export const layer = Layer.effect(
       isActive: coordinator.isActive,
       interrupt: (sessionID, options) =>
         Effect.gen(function* () {
-          // The user stops pending doorbells along with the current execution. Serialize
-          // their retirement with report acknowledgement; later notices get fresh wakes.
-          const interrupted = yield* stop(sessionID, "user")
-          if (!options?.resume) return interrupted
-          // Resume steering input and between-turn control work from the interrupted
-          // intent. Queued next-turn prompts stay parked: a steer-scoped drain never
-          // promotes them, and a control item behind a queued prompt waits its turn.
-          // Interruption acknowledges before cleanup settles, so this wake usually lands
-          // on the stopping execution's doorbell and starts the successor at settle.
-          // Reading the inbox concurrently with the dying drain is safe: delivery consumes
-          // rows inside uninterruptible publications, so a steer row is either still
-          // promotable here or was fully delivered and needs no resumption.
-          const next = yield* SessionInbox.boundary(db, sessionID, "control")
-          if (next._tag === "Control" || next._tag === "Promote") yield* coordinator.wake(sessionID, "steer")
+          const { interrupted, resumable } = yield* db
+            .transaction(() =>
+              Effect.gen(function* () {
+                // `resume` checks the control boundary to decide whether to ring. Once rung, the
+                // boolean doorbell drains queued prompts in order after the control work finishes.
+                const next = options?.resume ? yield* SessionInbox.boundary(db, sessionID, "control") : undefined
+                const resumable = next?._tag === "Control" || next?._tag === "Promote"
+                yield* SessionDoorbell.silence(db, sessionID)
+                if (resumable) yield* SessionDoorbell.ring(db, sessionID)
+                return { interrupted: yield* coordinator.interrupt(sessionID, "user"), resumable }
+              }),
+            )
+            .pipe(Effect.orDie)
+          // An interrupted execution starts the successor when it settles. Otherwise the Session
+          // was idle, settling or already stopping: poke it so the ring is heard.
+          if (resumable) yield* coordinator.poke(sessionID)
           return interrupted
         }),
       // New work ends a stop: the mark goes before the run starts, so its period reports as any other.
@@ -485,13 +574,15 @@ export const layer = Layer.effect(
           ),
         ),
       wake: coordinator.wake,
+      poke: coordinator.poke,
       awaitIdle: coordinator.awaitIdle,
       stop: (sessionID) =>
         Effect.gen(function* () {
           // Marked first: a notice its cancelled work admits, or a report of its own subagents, must not wake it.
           yield* kv.set(STOPPED + sessionID, true)
           yield* jobs.cancelOwned(sessionID)
-          const interrupted = yield* coordinator.interrupt(sessionID, "user")
+          // The doorbell goes quiet with the interrupt, atomically, as `interrupt`'s does: nothing rung so far revives it.
+          const interrupted = yield* stop(sessionID, "user")
           yield* coordinator.awaitIdle(sessionID)
           // Fork (quiet reports): an idle child whose Job a quiet period left open settles as the stop's cancelled report.
           if (!interrupted && subagentReport.waiting(sessionID))
@@ -501,23 +592,29 @@ export const layer = Layer.effect(
         }),
       stopped,
       reported: subagentReport.wait,
-      recheckSubagent: (sessionID, wake) =>
-        subagentReport.recheck(sessionID, wake).pipe(
-          Effect.catchCause((cause) =>
-            Cause.hasInterruptsOnly(cause)
-              ? Effect.failCause(cause)
-              : Effect.logWarning("Failed to recheck held subagent", { sessionID, cause }).pipe(Effect.asVoid),
+      silenceIdle,
+      recheckSubagent: (sessionID, options) =>
+        subagentReport
+          .recheck(sessionID, options)
+          .pipe(
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.failCause(cause)
+                : Effect.logWarning("Failed to recheck held subagent", { sessionID, cause }).pipe(Effect.asVoid),
+            ),
           ),
-        ),
+      recheckSubagentReports: () => subagentReport.recheckAll(),
       restoreHeldSubagent: (sessionID, afterSeq) => subagentReport.restoreHeld(sessionID, afterSeq),
       cancelIdleSubagent: (sessionID, stop, options) =>
-        subagentReport.cancelIdle(sessionID, stop, options.report).pipe(
-          Effect.catchCause((cause) =>
-            Cause.hasInterruptsOnly(cause)
-              ? Effect.failCause(cause)
-              : Effect.logWarning("Failed to cancel held subagent", { sessionID, cause }).pipe(Effect.asVoid),
+        subagentReport
+          .cancelIdle(sessionID, stop, options.report)
+          .pipe(
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.failCause(cause)
+                : Effect.logWarning("Failed to cancel held subagent", { sessionID, cause }).pipe(Effect.asVoid),
+            ),
           ),
-        ),
     })
   }),
 )
@@ -551,9 +648,11 @@ export const noopLayer = Layer.succeed(
     resume: () => Effect.void,
     recover: () => Effect.void,
     wake: () => Effect.void,
+    poke: () => Effect.void,
     interrupt: () => Effect.succeed(false),
     awaitIdle: () => Effect.void,
     stop: () => Effect.succeed(false),
     stopped: () => Effect.succeed(false),
+    silenceIdle: () => Effect.succeed(false),
   }),
 )

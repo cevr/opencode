@@ -1,8 +1,8 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "823669b4-be8b-490d-a7e8-6d89cc81302a",
-  "prevIds": ["15f51b3c-5d85-4f77-81ff-4e6190a29239"],
+  "id": "84cdee43-fdf1-4e5d-a919-5e126244029f",
+  "prevIds": ["823669b4-be8b-490d-a7e8-6d89cc81302a"],
   "ddl": [
     {
       "name": "account_state",
@@ -2717,6 +2717,16 @@
       "table": "session_v2"
     },
     {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "false",
+      "generated": null,
+      "name": "doorbell",
+      "entityType": "columns",
+      "table": "session_v2"
+    },
+    {
       "type": "text",
       "notNull": true,
       "autoincrement": false,
@@ -3939,6 +3949,20 @@
       "where": "\"session_v2\".\"time_suspended\" is not null",
       "origin": "manual",
       "name": "session_v2_time_suspended_idx",
+      "entityType": "indexes",
+      "table": "session_v2"
+    },
+    {
+      "columns": [
+        {
+          "value": "id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": "\"session_v2\".\"doorbell\" = 1",
+      "origin": "manual",
+      "name": "session_v2_doorbell_idx",
       "entityType": "indexes",
       "table": "session_v2"
     },

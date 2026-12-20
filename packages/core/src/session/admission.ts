@@ -419,10 +419,13 @@ export const commit =
     readonly inputID: SessionMessage.ID
     /** How an archived session answers (`rule(source)`). */
     readonly rule: Rule
+    /** Rings the session's doorbell in this same transaction unless the input is held, so the wake commits with it. */
+    readonly ring?: Effect.Effect<void>
   }) =>
   () =>
     Effect.gen(function* () {
-      if ((yield* guard(input)) === "archived") yield* hold(input.db, input.sessionID, input.inputID)
+      if ((yield* guard(input)) === "archived") return yield* hold(input.db, input.sessionID, input.inputID)
+      if (input.ring) yield* input.ring
     })
 
 /** A ring was asked for inside an open transaction, whose commit it cannot see. */

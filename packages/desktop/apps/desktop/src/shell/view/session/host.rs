@@ -87,12 +87,16 @@ impl session_view::TimelineHost for App {
             && !*self.appearance_state.reduced_motion
     }
     fn smooth_scroll(&self) -> bool {
-        self.settings.smooth_timeline() && !*self.appearance_state.reduced_motion
+        session_view::TimelineHost::smooth_timeline(self)
     }
     fn timeline_tiles(&self) -> bool {
         self.settings.timeline_tiles()
     }
     fn timeline_highlighted_row(&self, session: &str) -> Option<&str> {
+        // `session_body` already tracks and stamps `highlighted_row(s, shown)` into `shown_extras`
+        // outside `session-content-*` and `timeline-fade-*`; pause tracking here so `&*app.route`
+        // and `TIMELINE_NAV` never subscribe parked tab regions to cross-tab switches.
+        let _paused = rune::tracked::Paused::new();
         plugin_host::services::timeline::highlighted_row(self, session)
     }
     fn timeline_detail(&self) -> session_view::detail::Detail {
@@ -148,6 +152,23 @@ impl session_view::TimelineHost for App {
         let _paused = rune::tracked::Paused::new();
         crate::session::meta::flags::full_codemode(self, session)
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mcp_apps_enabled(&self, session: &str) -> bool {
+        let _paused = rune::tracked::Paused::new();
+        crate::session::meta::flags::mcp_apps(self, session)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mcp_apps_stamp(&self, session: &str) -> u64 {
+        crate::surfaces::mcp_apps::stamp(self, session)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn render_mcp_apps(&self, p: &palette::Pal, session: &str, call: &session_view::tools::Call<'_>) -> Option<rune::El> {
+        crate::surfaces::mcp_apps::render(self, p, session, call)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mcp_apps_height(&self, session: &str, call: &session_view::tools::Call<'_>) -> f32 {
+        crate::surfaces::mcp_apps::height(self, session, call)
+    }
     fn flatten_code_mode(&self) -> bool {
         self.settings.new_code_mode_timeline()
     }
@@ -156,6 +177,12 @@ impl session_view::TimelineHost for App {
     }
     fn code_wrap_overrides(&self) -> Option<&std::collections::HashMap<String, bool>> {
         state::code_wrap_overrides(self)
+    }
+    fn code_wrap_session_stamp(&self, session: &str) -> u64 {
+        self.kernel.slots.untracked(&CODE_WRAP).session_stamp(session)
+    }
+    fn code_wrap_row_info(&self, row_key: &str) -> (u64, bool) {
+        self.kernel.slots.untracked(&CODE_WRAP).row_info(row_key)
     }
     fn set_code_wrap_override(&mut self, key: String, value: Option<bool>) {
         if self.kernel.slots.untracked(&CODE_WRAP).get(&key) == value {
@@ -230,6 +257,9 @@ impl session_view::TimelineHost for App {
     }
     fn transcript_changed_from(&self, session: &str, since: u64) -> Option<usize> {
         App::transcript_changed_from(self, session, since)
+    }
+    fn transcript_change_since(&self, session: &str, since: u64) -> Option<(usize, usize)> {
+        App::transcript_change_since(self, session, since)
     }
     fn transcript_source_id(&self) -> u64 {
         rune::Tracked::id(&self.transcripts)
@@ -353,6 +383,9 @@ impl session_view::TimelineHost for App {
     fn ends_mut(&mut self) -> &mut jump::Ends {
         &mut self.timeline_fx.ends
     }
+    fn invalidate_jump_controls(&self, id: &str) -> bool {
+        crate::view::invalidate_session_jump_controls_for(self, id)
+    }
     fn math_client(&self) -> Option<&rune_kit::math::Client> {
         Some(self.kernel.slots.untracked(&crate::app::MATH))
     }
@@ -456,6 +489,13 @@ impl session_view::TimelineHost for App {
     fn reply_index(&self, session: &str) -> Option<&session_view::media::index::ReplyIndex> {
         crate::session::media::index(self, session)
     }
+    fn open_turn_media(&mut self, session: &str, messages: &[String], tx: &mut Tx) -> bool {
+        if self.active_session_id() != Some(session) || self.reply_index(session).is_none() {
+            return false;
+        }
+        let Ok(ids) = serde_json::to_string(messages) else { return false };
+        plugin_host::open_link(self, &format!("opencode-media:{ids}"), tx)
+    }
     fn reply_link_help(url: &str) -> Option<String> {
         crate::files::split::link_tip(url)
     }
@@ -547,6 +587,18 @@ impl session_view::TimelineHost for App {
     }
     fn subagent_waiting(&self, child: &str) -> bool {
         state::subagent_waiting(self, child)
+    }
+    fn has_running_subagent(&self, session: &str) -> bool {
+        let _paused = rune::tracked::Paused::new();
+        agent_rows::has_shown_running_subagent_row(self, session)
+    }
+    fn drawn_running_subagent(&self, session: &str, wake_on_match: bool) -> Option<bool> {
+        let _paused = rune::tracked::Paused::new();
+        let running = agent_rows::has_drawn_running_subagent_row(self, session);
+        if running && wake_on_match {
+            agent_rows::wake_for_reentered_row(self);
+        }
+        Some(running)
     }
     fn shell_job_running(&self, shell: &str) -> bool {
         self.running_jobs_untracked().any(|j| {

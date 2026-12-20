@@ -133,5 +133,5 @@ export const deliver = Effect.fnUntraced(function* <E>(
       background: true,
     },
   })
-  if (input.notificationID) yield* jobs.completeBackground(input.notificationID, recovery.parentSessionID)
+  if (input.notificationID) yield* jobs.completeBackground(input.notificationID)
 })

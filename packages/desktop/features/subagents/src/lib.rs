@@ -19,6 +19,7 @@ pub use cache::running_subagents;
 pub use marks::SubagentFailures;
 
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use opencode_kit::model::{SessionInfo, Transcript};
 use rune::{Edge, Effect, El, KeyEvent, Reveal, SpringPair, Transition, Tx, col, el, row, text};
@@ -28,7 +29,7 @@ use session_view::inline::InlineSwap;
 use session_view::odometer::odometer;
 use session_view::palette::{Elevate as _, Pal};
 use session_view::roll::SLIDE;
-use session_view::style::{INSTANT, UI, activity_ring_sized, activity_ring_static};
+use session_view::style::{UI, activity_ring_sized, activity_ring_static};
 
 pub use session_view::knobs::{CAPSULE_FILL, CAPSULE_RADIUS, CAPSULE_RING};
 pub use session_view::subagent_card::{elapsed, run_time};
@@ -384,7 +385,7 @@ pub fn counts(host: &dyn SubagentsHost, id: &str) -> (usize, usize, usize) {
 /// The session's counts as the shells, background jobs (scripts and media generations) and
 /// subagents stand right now.
 pub(crate) fn live_counts(host: &dyn SubagentsHost, id: &str) -> (usize, usize, usize) {
-    let subs = running_subagents(host, id);
+    let subs = cache::running_subagents_rc(host, id);
     let scr = jobs::scripts(host, id);
     let media = jobs::media(host, id);
     let sh = shells::running_for(host, id);
@@ -560,8 +561,7 @@ pub fn chip_with_knobs(knobs: &Knobs, p: &Pal, key: &str, label: String, open: b
         .box_shadow(thin(far))
         .box_shadow(thin(near))
         .box_shadow(ring)
-        .box_shadow(thin(edge))
-        .hover_motion(INSTANT, INSTANT);
+        .box_shadow(thin(edge));
     if open { chip } else { chip.hover(p.hover).press(p.pressed) }
 }
 
@@ -586,7 +586,7 @@ pub fn panel<H: SubagentsHost + 'static>(host: &H, p: &Pal, id: &str) -> Option<
     let layout = prepare_panel_layout(host, id)?;
     let clock = panel_clock(host);
     let mut list = col().key("activity-list").w_full().padding(PANEL_PAD);
-    for it in &layout.items {
+    for it in layout.items.iter() {
         let (parent, child, title, agent) = (id.to_owned(), it.session.clone(), it.label.clone(), it.agent.clone());
         let (visible, hover, stop_key) = (child.clone(), child.clone(), child.clone());
         let name = subagent_name(it);
@@ -624,7 +624,7 @@ pub fn panel<H: SubagentsHost + 'static>(host: &H, p: &Pal, id: &str) -> Option<
 }
 
 struct PanelLayout {
-    items: Vec<Running>,
+    items: Rc<[Running]>,
     scripts: Vec<jobs::Script>,
     media: Vec<jobs::Media>,
     shell_items: Vec<Shell>,
@@ -640,7 +640,7 @@ pub(crate) fn panel_width() -> f32 {
 }
 
 fn prepare_panel_layout(host: &dyn SubagentsHost, id: &str) -> Option<PanelLayout> {
-    let items = running_subagents(host, id);
+    let items = cache::running_subagents_rc(host, id);
     let scripts = jobs::scripts(host, id);
     let media = jobs::media(host, id);
     let shell_items: Vec<Shell> = shells::running_for(host, id).into_iter().cloned().collect();
@@ -698,7 +698,6 @@ fn build_subagent_row_shell(p: &Pal, it: &Running, name: String, model: Option<&
         .radius(ROW_RADIUS)
         .focus_default(p)
         .hover(p.row_active)
-        .hover_motion(INSTANT, INSTANT)
         .hover_group_focus()
         .child(leading)
         // A `general` row's task sits right after the leading glyph; a named agent's compact badge

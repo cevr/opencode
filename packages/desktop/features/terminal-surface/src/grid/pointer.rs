@@ -27,6 +27,7 @@ pub(super) struct ViewportInput {
     pub tab_id: String,
     pub cell_w: f32,
     pub cell_h: f32,
+    pub avail_h: f32,
     pub cw_px: u32,
     pub ch_px: u32,
     pub cols_cap: u16,
@@ -46,6 +47,12 @@ pub(super) struct ViewportInput {
 impl ViewportInput {
     fn cell(&self, x: f32, y: f32) -> (f32, f32, u16, u16) {
         super::cell::cell_at(x, y, self.origin, (self.cell_w, self.cell_h), (self.cols_cap, self.rows_cap))
+    }
+
+    fn cell_with_offset(&self, x: f32, y: f32, row_offset: u16) -> (f32, f32, u16, u16) {
+        let (lx, ly, col, row) = self.cell(x, y);
+        let row = row.saturating_add(row_offset).min(self.rows_cap.saturating_sub(1));
+        (lx, ly + f32::from(row_offset) * self.cell_h, col, row)
     }
 
     /// Maps logical text-origin `(lx, ly)` and clamped `(col, row)` into the physical cell-pixel
@@ -71,10 +78,6 @@ impl ViewportInput {
             ((f32::from(col) + 0.5) * cw, (f32::from(row) + 0.5) * ch)
         }
     }
-}
-
-fn primary_link_mod(mods: rune::Mods) -> bool {
-    if cfg!(target_os = "macos") { mods.cmd } else { mods.ctrl }
 }
 
 #[inline]
@@ -157,14 +160,15 @@ enum DragOutcome {
 
 fn handle_drag(host: &mut dyn TerminalSurfaceHost, input: &ViewportInput, d: &mut Drag, tx: &mut Tx) {
     tx.instant();
-    let already_focused = ops::terminal_tab_untracked(host, &input.ws_key, &input.tab_id)
-        .is_some_and(|t| tab_is_already_focused(host, input, t, tx));
+    let (already_focused, row_offset) = ops::terminal_tab_untracked(host, &input.ws_key, &input.tab_id)
+        .map_or((false, 0), |t| (tab_is_already_focused(host, input, t, tx), t.retained.row_offset.get()));
     let mut needs_outer = !already_focused;
     if needs_outer {
         ops::focus_terminal_surface(host);
     }
-    let (lx, ly, col, row) = input.cell(d.x, d.y);
+    let (lx, ly, col, row) = input.cell_with_offset(d.x, d.y, row_offset);
     let mods = tx.mods();
+    let primary_mod = links::primary_link_mod(mods, tx.key_platform());
     let button = tx.button();
     let outcome = {
         let pane = host.terminal_untracked();
@@ -258,7 +262,7 @@ fn handle_drag(host: &mut dyn TerminalSurfaceHost, input: &ViewportInput, d: &mu
                 // as Desktop's click handler does whatever is selected (`terminal.tsx:312-340`).
                 Phase::Down
                     if mods.shift
-                        && !primary_link_mod(mods)
+                        && !primary_mod
                         && !mods.alt
                         && d.clicks == 1
                         && t.session.selected_text().is_some()
@@ -303,7 +307,7 @@ fn handle_drag(host: &mut dyn TerminalSurfaceHost, input: &ViewportInput, d: &mu
                     // Ctrl+click (⌘-click on macOS) or Shift+click follows a link: the cell's OSC 8
                     // target, else an address (or a file reference with Ctrl/⌘) under the pointer.
                     // Shift routes web links to the system browser (`terminal-key-event.ts:44,51`).
-                    let follow = !mods.alt && (primary_link_mod(mods) || mods.shift);
+                    let follow = !mods.alt && (primary_mod || mods.shift);
                     if prev_drag.is_selecting() && !extending && d.clicks == 1 && d.dx.hypot(d.dy) <= 3.0 && follow {
                         follow_link = true;
                     } else if t.retained.has_rendered_quote_corner()
@@ -317,7 +321,7 @@ fn handle_drag(host: &mut dyn TerminalSurfaceHost, input: &ViewportInput, d: &mu
             // A drag held at or past the text's top or bottom edge scrolls the terminal
             // ([`poll_edge_scroll`]) until it moves back inside or lets go.
             if held {
-                let dir = edge::edge_dir(d.y - input.origin.1, f32::from(input.rows_cap) * input.cell_h);
+                let dir = edge::edge_dir(d.y - input.origin.1, input.avail_h);
                 let next_edge = match t.edge_scroll.get() {
                     _ if dir == 0 => None,
                     Some(e) if e.dir == dir => Some(e),
@@ -370,10 +374,15 @@ pub(crate) fn poll_edge_scroll(host: &mut dyn TerminalSurfaceHost, tx: &mut Tx) 
             }
             if now >= e.due {
                 let snap = t.session.peek();
+                let last_row = snap.rows.saturating_sub(1);
+                let row_off = t.retained.row_offset.get();
+                let vis = crate::retained::effective_vis_rows(&snap, t.retained.vis_rows.get());
+                let top_row = row_off.min(last_row);
+                let bot_row = row_off.saturating_add(vis.saturating_sub(1)).min(last_row);
                 let end = if e.dir < 0 {
-                    GridPoint::Viewport { col: 0, row: 0 }
+                    GridPoint::Viewport { col: 0, row: top_row }
                 } else {
-                    GridPoint::Viewport { col: snap.cols.saturating_sub(1), row: snap.rows.saturating_sub(1) }
+                    GridPoint::Viewport { col: snap.cols.saturating_sub(1), row: bot_row }
                 };
                 t.session.scroll(ScrollOp::Delta(isize::from(e.dir) * edge::LINES));
                 match drag {
@@ -403,7 +412,7 @@ fn handle_wheel(host: &mut dyn TerminalSurfaceHost, input: &ViewportInput, ev: W
     if snap.mouse_tracking && !ev.mods.shift {
         if ev.dy.abs() >= 0.5 {
             let btn = if ev.dy > 0.0 { MouseBtn::WheelUp } else { MouseBtn::WheelDown };
-            let (lx, ly, col, row) = input.cell(ev.x, ev.y);
+            let (lx, ly, col, row) = input.cell_with_offset(ev.x, ev.y, t.retained.row_offset.get());
             let (x_px, y_px) = input.mouse_px(lx, ly, col, row);
             t.session.send_mouse(MouseInput {
                 kind: MouseKind::Press,
@@ -460,7 +469,6 @@ fn handle_secondary_press(host: &mut dyn TerminalSurfaceHost, input: &ViewportIn
 }
 
 fn handle_pointer_move(host: &mut dyn TerminalSurfaceHost, input: &ViewportInput, p: PointerEvent, tx: &mut Tx) {
-    let (lx, ly, col, row) = input.cell(p.x, p.y);
     let mods = tx.mods();
     {
         let pane = host.terminal_untracked();
@@ -471,6 +479,7 @@ fn handle_pointer_move(host: &mut dyn TerminalSurfaceHost, input: &ViewportInput
             tx.live_only();
             return;
         }
+        let (lx, ly, col, row) = input.cell_with_offset(p.x, p.y, t.retained.row_offset.get());
         if input.reports && !mods.shift {
             if !input.motion {
                 tx.live_only();
@@ -499,7 +508,7 @@ fn handle_pointer_move(host: &mut dyn TerminalSurfaceHost, input: &ViewportInput
             return;
         }
         let prev_hover = t.hover.get();
-        let primary = primary_link_mod(mods);
+        let primary = links::primary_link_mod(mods, tx.key_platform());
         // Fast path: when Shift URL probing is unnecessary and the hovered cell + follow state are
         // unchanged, skip locking `session.peek()`, `links::span()`, and `terminal_mut()`.
         if mods.alt || primary || !mods.shift {
@@ -702,8 +711,7 @@ fn scrollbar_shell(p: &Pal, track_h: f32, thumb_y: f32, thumb_h: f32) -> El {
                 .size(4.0, thumb_h)
                 .radius(2.0)
                 .fill(p.icon_muted.alpha(0.55))
-                .hover(p.icon.alpha(0.8))
-                .hover_motion(INSTANT, INSTANT),
+                .hover(p.icon.alpha(0.8)),
         )
 }
 

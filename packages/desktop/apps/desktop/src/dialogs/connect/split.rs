@@ -60,13 +60,13 @@ pub(crate) struct ConnectDialogsModule {
     close_connect_detached: fn(&mut App, &mut Tx),
     key_connect: fn(&mut App, &KeyEvent, &mut Tx) -> bool,
     catalogs_changed_on: fn(&mut App, &ServerKey, &mut Tx),
-    pub(super) execute_connect_request: fn(&Server, ConnectRequest) -> ConnectReply,
+    pub(super) execute_connect_request: fn(&Server, ConnectRequest) -> opencode_kit::async_task::BoxFuture<'_, ConnectReply>,
     pub(super) apply_connect_reply_on: fn(&mut App, &ServerKey, ConnectReply, &mut Tx),
     toggle_mcp_dialog: fn(&mut App, &mut Tx),
     pub(super) open_mcp_dialog: fn(&mut App, &mut Tx),
     pub(super) close_mcp_for_server: fn(&mut App, &ServerKey, bool, &mut Tx),
     key_mcp: fn(&mut App, &KeyEvent, &mut Tx) -> bool,
-    pub(super) execute_mcp_request: fn(&Server, McpRequest) -> McpReply,
+    pub(super) execute_mcp_request: fn(&Server, McpRequest) -> opencode_kit::async_task::BoxFuture<'_, McpReply>,
     pub(super) apply_mcp_reply_on: fn(&mut App, &ServerKey, McpReply, &mut Tx),
     render_overlay: fn(&App, &Pal, &Cx<App>, SplitOverlay) -> Vec<El>,
     dismiss_overlay: fn(&mut App, &mut Tx, SplitOverlay),
@@ -143,7 +143,7 @@ pub(crate) async fn load_connect_dialogs_module() -> ConnectDialogsModule {
         close_connect_detached: |s, tx| connect_close_detached_impl(s, tx),
         key_connect: |s, ev, tx| connect_key(s, ev, tx),
         catalogs_changed_on: |s, server, tx| catalogs_changed_on(s, server, tx),
-        execute_connect_request: connect_execute_request,
+        execute_connect_request: |srv, req| Box::pin(connect_execute_request(srv, req)),
         apply_connect_reply_on: |s, server, reply, tx| connect_apply_reply_on(s, server, reply, tx),
         toggle_mcp_dialog: |s, tx| mcp_toggle_dialog(s, tx),
         open_mcp_dialog: |s, tx| {
@@ -152,7 +152,7 @@ pub(crate) async fn load_connect_dialogs_module() -> ConnectDialogsModule {
         },
         close_mcp_for_server: |s, server, permanent, tx| mcp_close_for_server_impl(s, server, permanent, tx),
         key_mcp: |s, ev, tx| mcp_key(s, ev, tx),
-        execute_mcp_request: mcp_execute_request,
+        execute_mcp_request: |srv, req| Box::pin(mcp_execute_request(srv, req)),
         apply_mcp_reply_on: |s, server, reply, tx| mcp_apply_reply_on(s, server, reply, tx),
         render_overlay: render_overlay_impl,
         dismiss_overlay: dismiss_overlay_impl,
@@ -204,6 +204,11 @@ pub(super) fn enqueue_deferred(s: &mut App, action: PendingConnectAction) {
 
 fn split_needs_poll(s: &App) -> bool {
     s.kernel.slots.try_untracked(&CONNECT_SPLIT).is_some_and(ConnectSplit::needs_poll)
+}
+
+#[inline]
+pub(crate) fn is_idle(s: &App) -> bool {
+    !any_direct_open_untracked(s) && !split_needs_poll(s)
 }
 
 #[cfg(all(target_arch = "wasm32", rune_wasm_split))]
@@ -299,7 +304,7 @@ pub(super) fn start_or_enqueue(s: &mut App, action: Option<PendingConnectAction>
     #[cfg(not(all(target_arch = "wasm32", rune_wasm_split)))]
     drain_with_opt_tx(s, tx);
     #[cfg(all(target_arch = "wasm32", rune_wasm_split))]
-    if ready_module(s).is_some() { drain_with_opt_tx(s, tx); } else { wake_app(s); }
+    if ready_module(s).is_some() { drain_with_opt_tx(s, tx); } else if changed { wake_app(s); }
 }
 
 fn drain_with_opt_tx(s: &mut App, tx: Option<&mut Tx>) {
@@ -657,6 +662,16 @@ pub(crate) fn key_mcp(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     false
+}
+
+/// Whether `which` is currently open or showing a lazy-loading fallback placeholder.
+pub(crate) fn is_overlay_open(s: &App, which: SplitOverlay) -> bool {
+    let split = s.kernel.slots.get(&CONNECT_SPLIT);
+    if split.slot.value().is_some() {
+        has_direct_open(s, which)
+    } else {
+        split.pending_modal.which() == Some(which) || has_direct_open(s, which)
+    }
 }
 
 /// Renders a Connect or MCP overlay through [`LazyView`], showing a themed `oc-2` modal skeleton

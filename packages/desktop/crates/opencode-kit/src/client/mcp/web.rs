@@ -367,7 +367,7 @@ impl Drop for FetchAbortGuard {
     }
 }
 
-enum Ticket { Unsupported, Failed, Interrupted, Shutdown }
+enum Ticket { Unsupported, LocationNotFound, Failed, Interrupted, Shutdown }
 enum StepOutcome { Done, Interrupted, Shutdown }
 
 /// Dials, serves and redials with backoff until the handle closes or the app stops taking calls.
@@ -425,6 +425,7 @@ pub(super) fn start(server: Server, options: ClientMcpOptions, calls: CallSink, 
                         }
                     }
                     Err(Ticket::Unsupported) => apply_event(&control, Event::TokenUnsupported),
+                    Err(Ticket::LocationNotFound) => apply_event(&control, Event::Shutdown),
                     Err(Ticket::Failed) => apply_event(&control, Event::TokenFailed),
                     Err(Ticket::Interrupted) => {}
                     Err(Ticket::Shutdown) => apply_event(&control, Event::Shutdown),
@@ -721,7 +722,10 @@ async fn fetch_ticket(server: &Server, options: &ClientMcpOptions, control: &Rc<
     let response = await_abortable(window.fetch_with_request(&request), started, &guard, control, shared).await?;
     let response = response.dyn_into::<web_sys::Response>().map_err(|_| Ticket::Failed)?;
     let status = response.status();
-    if response.type_() == web_sys::ResponseType::Opaqueredirect || (300..400).contains(&status) {
+    if response.type_() == web_sys::ResponseType::Opaqueredirect
+        || response.redirected()
+        || (300..400).contains(&status)
+    {
         crate::servers::probe::note_intercepted(&server.base);
         return Err(Ticket::Failed);
     }
@@ -734,7 +738,7 @@ async fn fetch_ticket(server: &Server, options: &ClientMcpOptions, control: &Rc<
                 if let Some(body) = text.as_string().and_then(|t| serde_json::from_str::<Value>(&t).ok())
                     && body["_tag"].as_str() == Some("LocationNotFoundError")
                 {
-                    return Err(Ticket::Failed);
+                    return Err(Ticket::LocationNotFound);
                 }
             }
         }
@@ -744,7 +748,15 @@ async fn fetch_ticket(server: &Server, options: &ClientMcpOptions, control: &Rc<
     }
     if !response.ok() {
         if matches!(status, 401 | 403) {
-            crate::client::web::handle_auth_status(server, status, false);
+            let remaining_ms = remaining_fetch_ms(started, &guard, control, shared)?.min(2_000);
+            let _ = crate::client::web::handle_fetch_auth_response(
+                server,
+                &response,
+                false,
+                std::time::Duration::from_millis(remaining_ms),
+                &guard.abort,
+            )
+            .await;
         }
         // Leave `guard.finished = false` so `Drop` aborts the unread error body immediately.
         return Err(Ticket::Failed);

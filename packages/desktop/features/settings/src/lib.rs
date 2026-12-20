@@ -90,7 +90,7 @@ pub struct Settings {
     pub terminal_font_name: String,
     /// Desktop's base UI font size in px (`appearance.fontSize`, default 14, clamped 10..=24).
     pub font_size: u16,
-    /// Rune records the last minute of frames for ⌘⇧⌥R (`glitch`); on by default.
+    /// Rune records the last minute of frames for ⌘⇧⌥R (`glitch`); off by default.
     pub record_glitches: bool,
     /// One side panel open state for every session tab instead of one per tab (`general.sharedSidePanel`, #64950).
     pub shared_side_panel: bool,
@@ -108,12 +108,6 @@ pub struct Settings {
     pub new_code_mode_timeline: Option<bool>,
     /// Experimental › Media in the timeline (`general.transcriptMedia`, `opencode#68464`).
     pub transcript_media: Option<bool>,
-    /// Experimental › Model favorites preset menu (`general.modelPresets`, `opencode#69456`).
-    pub model_presets: Option<bool>,
-    /// Experimental › Model favorites in one list (`modelPresetsList`, Rune's own, on by default
-    /// while it is tried): the preset menu lists favorites, recent models and every model in one
-    /// list, with no Favorites and All views (`session_view::pickers::presets::list`).
-    pub model_presets_list: Option<bool>,
     /// Experimental › Model roles (`general.modelRoles`, `opencode#69420`): dedicated Settings ›
     /// Roles page for assigning models to subagents and background tasks.
     pub model_roles: Option<bool>,
@@ -124,6 +118,9 @@ pub struct Settings {
     pub sources: Option<bool>,
     /// Experimental › Find previews (`findPreviews`, default false): hover match count to preview.
     pub find_previews: Option<bool>,
+    /// Experimental › Unified search (`unifiedSearch`, on by default in dev builds): one Search
+    /// dialog with type tabs, a typed project filter and project drill-in.
+    pub unified_search: Option<bool>,
     /// macOS: Option in the terminal is Meta (Esc and the key, for a shell's word motions) instead
     /// of typing the layout's character. Off by default.
     pub terminal_option_meta: bool,
@@ -213,7 +210,7 @@ impl Default for Settings {
             code_font_name: String::new(),
             terminal_font_name: String::new(),
             font_size: FONT_SIZE_DEFAULT,
-            record_glitches: true,
+            record_glitches: false,
             shared_side_panel: false,
             smooth_timeline: None,
             readability: None,
@@ -221,12 +218,11 @@ impl Default for Settings {
             snooze_tabs: None,
             new_code_mode_timeline: None,
             transcript_media: None,
-            model_presets: None,
-            model_presets_list: None,
             model_roles: None,
             timeline_tiles: None,
             sources: None,
             find_previews: None,
+            unified_search: None,
             terminal_option_meta: false,
             terminal_marks: Vec::new(),
             terminal_leader_key: None,
@@ -275,12 +271,11 @@ impl Settings {
             if let Some(on) = self.snooze_tabs { m.insert("snoozeTabs".into(), json!(on)); }
             if let Some(on) = self.new_code_mode_timeline { m.insert("newCodeModeTimeline".into(), json!(on)); }
             if let Some(on) = self.transcript_media { m.insert("transcriptMedia".into(), json!(on)); }
-            if let Some(on) = self.model_presets { m.insert("modelPresets".into(), json!(if on { "group" } else { "off" })); }
-            if let Some(on) = self.model_presets_list { m.insert("modelPresetsList".into(), json!(on)); }
             if let Some(on) = self.model_roles { m.insert("modelRoles".into(), json!(on)); }
             if let Some(on) = self.timeline_tiles { m.insert("timelineTiles".into(), json!(on)); }
             if let Some(on) = self.sources { m.insert("sources".into(), json!(on)); }
             if let Some(on) = self.find_previews { m.insert("findPreviews".into(), json!(on)); }
+            if let Some(on) = self.unified_search { m.insert("unifiedSearch".into(), json!(on)); }
         }
         v
     }
@@ -363,7 +358,7 @@ impl Settings {
                 .or_else(|| v["appearance"]["fontSize"].as_f64())
                 .filter(|n| n.is_finite())
                 .map_or(FONT_SIZE_DEFAULT, clamp_font_size),
-            record_glitches: v["developer"]["rewind"].as_bool().unwrap_or(true),
+            record_glitches: v["developer"]["rewind"].as_bool().unwrap_or(d.record_glitches),
             shared_side_panel: v["sharedSidePanel"].as_bool().unwrap_or(false),
             smooth_timeline: v["smoothTimelineV2"].as_bool(),
             readability: v["readability"].as_bool(),
@@ -371,12 +366,11 @@ impl Settings {
             snooze_tabs: v["snoozeTabs"].as_bool(),
             new_code_mode_timeline: v["newCodeModeTimeline"].as_bool(),
             transcript_media: v["transcriptMedia"].as_bool(),
-            model_presets: v["modelPresets"].as_str().map(|s| s != "off").or_else(|| v["modelPresets"].as_bool()),
-            model_presets_list: v["modelPresetsList"].as_bool(),
             model_roles: v["modelRoles"].as_bool(),
             timeline_tiles: v["timelineTiles"].as_bool(),
             sources: v["sources"].as_bool(),
             find_previews: v["findPreviews"].as_bool(),
+            unified_search: v["unifiedSearch"].as_bool(),
             terminal_option_meta: v["terminal"]["optionAsMeta"].as_bool().unwrap_or(false),
             terminal_marks: strings(&v["terminal"]["marks"]),
             terminal_leader_key: parse_leader_key(v["terminal"]["leaderKey"].as_str()),
@@ -411,7 +405,7 @@ impl Settings {
             spellcheck_languages: strings(&v["spellcheckLanguages"]),
             chatgpt_welcome_seen: v["chatgptPlanWelcomeSeen"].as_bool().unwrap_or(false),
             sounds: if v["sounds"].is_object() { Sounds::from_json(&v["sounds"]) } else { Sounds::default() },
-            keybinds: v["keybinds"].as_object().map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect()).unwrap_or_default(),
+            keybinds: parse_keybinds(&v["keybinds"]),
             keep_screen_active: v["keepScreenActive"].as_bool().unwrap_or(false),
             timeline_detail: opencode_runtime::detail::Detail::from_json(&v["timelineDetail"]),
             timeline_width: TimelineWidth::parse(v["timelineWidth"].as_str()),
@@ -420,29 +414,21 @@ impl Settings {
             wrap_code_blocks: v["wrapCodeBlocks"].as_bool().unwrap_or(false),
             scroll_to_bottom_on_submit: v["scrollToBottomOnSubmit"].as_bool().unwrap_or(d.scroll_to_bottom_on_submit),
             file_links: FileLinks::parse(v["fileLinks"].as_str()),
-            new_navigation: new_navigation::NavigationSettings::from_json(
-                if v["newNavigation"].is_object() {
-                    &v["newNavigation"]
-                } else if v["navigation"].is_object() {
-                    &v["navigation"]
-                } else {
-                    &v["newNavigation"]
-                },
-            ),
+            new_navigation: new_navigation::NavigationSettings::from_json(&v["newNavigation"]),
         }
     }
 
     /// Search lives on Home and the sidebar has no Search button: the Sidebar's list
     /// (`settings/model.tsx:659`, `opencode#67795`).
     pub fn home_search(&self) -> bool {
-        self.new_navigation.mode == crate::new_navigation::NavMode::Sessions
+        self.new_navigation.recent_list()
     }
 
-    /// The shell layout: top tabs only for Tabs at the top, else the side column.
+    /// The shell layout: top tabs for Tabs, the side column for the Sidebar.
     pub fn effective_tab_layout(&self) -> TabLayout {
-        match (self.new_navigation.mode, self.new_navigation.tab_position) {
-            (new_navigation::NavMode::Tabs, new_navigation::TabPosition::Top) => TabLayout::Horizontal,
-            _ => TabLayout::Vertical,
+        match self.new_navigation.mode {
+            new_navigation::NavMode::Tabs => TabLayout::Horizontal,
+            new_navigation::NavMode::Sessions => TabLayout::Vertical,
         }
     }
 
@@ -543,12 +529,33 @@ fn parse_leader_key(raw: Option<&str>) -> Option<String> {
     s.parse::<rune::Chord>().ok().map(|c| c.to_string())
 }
 
-/// A saved theme id: one of Desktop's, or a plugin's (`<plugin>:<id>`), kept as written since
-/// plugins register their themes after the settings load.
+/// Accepts any safe saved theme id — bundled, plugin (`<plugin>:<id>`), or custom theme loaded
+/// from disk (including spaces and non-ASCII filenames) — while rejecting empty strings, control
+/// characters, oversized values, and `CONTRAST`.
+fn is_valid_theme_id(id: &str) -> bool {
+    !id.is_empty()
+        && id != opencode_ui::themes::CONTRAST
+        && id.len() <= 128
+        && !id.chars().any(char::is_control)
+}
+
+/// A saved theme id: one of Desktop's, a plugin's (`<plugin>:<id>`), or a custom theme loaded
+/// from user/project config dirs, kept as written so startup and project switches preserve the
+/// selection until custom/plugin themes register (`packages/ui/src/theme/context.tsx:460-462`).
 fn theme_id(id: &str) -> String {
-    if id.contains(':') { return id.to_owned(); }
-    let all = opencode_ui::themes::all();
-    all.get(opencode_ui::themes::index(id)).map_or_else(|| opencode_ui::themes::DEFAULT.to_owned(), |t| t.id.clone())
+    let trimmed = id.trim();
+    if trimmed.is_empty()
+        || trimmed == opencode_ui::themes::DEFAULT
+        || trimmed == opencode_ui::themes::CONTRAST
+    {
+        return opencode_ui::themes::DEFAULT.to_owned();
+    }
+    // Check syntax before calling `themes::all()` so persisted valid ids do not parse the bundled
+    // themes catalog on startup (while still accepting any already-registered id outside that rule).
+    if is_valid_theme_id(trimmed) || opencode_ui::themes::all().iter().any(|t| t.id == trimmed) {
+        return trimmed.to_owned();
+    }
+    opencode_ui::themes::DEFAULT.to_owned()
 }
 
 /// The preferences, from memory (the boot packet before the first frame): Desktop's
@@ -625,9 +632,6 @@ pub fn close_settings(host: &mut dyn SettingsHost) {
         p.console_expanded = false;
     }
     pages::go_usage::close(host);
-    if was_open && host.settings_pages().page == pages::Page::General {
-        pages::sidebar_nav::commit_show_days_on_leave(host);
-    }
     if was_open && host.settings_pages().page == pages::Page::Appearance {
         pages::appearance::commit_terminal_font_on_leave(host);
     }
@@ -673,6 +677,25 @@ pub fn set_terminal_placement(host: &mut dyn SettingsHost, placement: DockPlacem
     change_settings(host, |s| s.terminal_placement = placement);
 }
 
+fn parse_keybinds(v: &Value) -> BTreeMap<String, String> {
+    let Some(map) = v.as_object() else {
+        return BTreeMap::new();
+    };
+    map.iter()
+        .filter_map(|(k, val)| {
+            let key = k.trim();
+            let spec = val.as_str()?.trim();
+            let valid = !key.is_empty()
+                && !spec.is_empty()
+                && key.len() <= 128
+                && spec.len() <= 256
+                && !key.chars().any(char::is_control)
+                && !spec.chars().any(char::is_control);
+            valid.then(|| (key.to_owned(), spec.to_owned()))
+        })
+        .collect()
+}
+
 /// Settings' keys: the shortcut being recorded takes every key; Escape steps back through
 /// search and then leaves; mod+f focuses the search (`settings.search.focus`).
 pub fn settings_key(host: &mut dyn SettingsHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -705,7 +728,7 @@ pub fn back_to_app(host: &mut dyn SettingsHost, tx: &mut Tx) {
 pub fn toggle_settings(host: &mut dyn SettingsHost, tx: &mut Tx) {
     tx.instant();
     if host.settings_open() {
-        close_settings(host);
+        back_to_app(host, tx);
     } else {
         open_settings_tx(host, pages::Page::General, tx);
         host.on_toggle_settings_opened(tx);

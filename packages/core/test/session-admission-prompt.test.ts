@@ -49,6 +49,8 @@ const execution = Layer.succeed(
     resume: () => Effect.void,
     interrupt: () => Effect.succeed(false),
     wake: (sessionID) => Effect.sync(() => void wakes.push(sessionID)),
+    // A user's prompt rings its doorbell with its admission and pokes: the same wake, for this test.
+    poke: (sessionID) => Effect.sync(() => void wakes.push(sessionID)),
     awaitIdle: () => Effect.void,
     stop: () => Effect.succeed(false),
     stopped: () => Effect.succeed(false),
@@ -88,7 +90,14 @@ const locations = makeGlobalNode({
 
 const it = testEffect(
   AppNodeBuilder.build(
-    LayerNode.group([Database.node, Bus.node, SessionProjector.node, SessionStore.node, SessionInbox.node, Session.node]),
+    LayerNode.group([
+      Database.node,
+      Bus.node,
+      SessionProjector.node,
+      SessionStore.node,
+      SessionInbox.node,
+      Session.node,
+    ]),
     [
       database(),
       Bus.node.replace(Bus.configured({ persist: true })),

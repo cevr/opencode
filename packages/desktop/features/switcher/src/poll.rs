@@ -15,8 +15,8 @@ use crate::shown::{Effect, Event, LOADING_AFTER, Shown};
 use crate::{Reply, Restore, SwitcherHost, restore_replied_on, search, servers};
 
 /// Searches workspace files via `/api/fs/find`, at most `limit` of them.
-pub fn fetch_live_find(server: &Server, directory: &str, query: &str, limit: usize) -> Vec<String> {
-    let Ok(raw) = opencode_kit::servers::fs::find_paths(server, directory, query, true, Some(limit)) else {
+pub async fn fetch_live_find(server: &Server, directory: &str, query: &str, limit: usize) -> Vec<String> {
+    let Ok(raw) = opencode_kit::servers::fs::find_paths(server, directory, query, true, Some(limit)).await else {
         return Vec::new();
     };
     let mut seen = BTreeSet::new();
@@ -43,7 +43,7 @@ pub fn poll(host: &mut dyn SwitcherHost, tx: &mut Tx, local_answers: bool) -> bo
             Ok(sessions) => {
                 if current && !sessions.is_empty() {
                     let sw = host.switcher_mut();
-                    upsert_latest(&mut sw.loaded, sessions, |a, b| a.id == b.id, |s| s.updated);
+                    upsert_latest(&mut sw.loaded, sessions, |s| s.id.clone(), |s| s.updated);
                     sw.loaded_rev = sw.loaded_rev.wrapping_add(1);
                 }
                 search::Event::Answered { attempt: reply.attempt, items: Vec::new() }
@@ -156,7 +156,8 @@ fn query_step(host: &mut dyn SwitcherHost, now: f64, tx: &mut Tx) -> bool {
     }
     // A new query starts from the top.
     tx.scroll_to_y("switcher-scroll", 0.0);
-    let ask = asks_sessions(host, &q);
+    // A search narrowed to another server's project asks that server alone (`servers.rs`).
+    let ask = asks_sessions(host, &q) && crate::scope::active(host).is_none_or(|f| f.server == host.active_server());
     // Typed searches wait for a pause; empty queries and exact session IDs resolve right away (`palette.ts:374-378`).
     let wait = !q.is_empty() && crate::parse_session_id(&q).is_none();
     sessions_step(host, search::Event::Query { query: q.clone(), ask, wait, now }, tx);
@@ -178,7 +179,8 @@ fn sessions_step(host: &mut dyn SwitcherHost, event: search::Event<()>, tx: &mut
             search::Effect::Fetch { attempt, query } => {
                 let Some(server) = host.live_server() else { continue };
                 let asked = Listed::asked(host.switcher().mode);
-                host.switcher_mut().fetch.request(query, move |q| Reply { attempt, items: servers::found(&server, &q, asked) });
+                let project = crate::scope::active(host).map(|f| f.id.clone());
+                host.switcher_mut().fetch.request(query, move |q| async move { Reply { attempt, items: servers::found(&server, &q, asked, project.as_deref()).await } });
             }
         }
     }
@@ -233,7 +235,7 @@ fn files_step(host: &mut dyn SwitcherHost, event: search::Event<String>, tx: &mu
                     continue;
                 };
                 let dir = host.session(&sid).map(|s| s.directory.clone()).unwrap_or_default();
-                host.switcher_mut().files_fetch.request(query, move |q| Reply { attempt, items: Ok(fetch_live_find(&server, &dir, &q, 100)) });
+                host.switcher_mut().files_fetch.request(query, move |q| async move { Reply { attempt, items: Ok(fetch_live_find(&server, &dir, &q, 100).await) } });
             }
         }
     }

@@ -492,9 +492,9 @@ const EndpointPluginList = (raw: RawClient["server.plugin"]) => (input?: PluginL
 
 const EndpointPluginGui = (raw: RawClient["server.plugin"]) => (input: PluginGuiInput) =>
   preserveEffect<PluginGuiOutput>()(
-    raw["plugin.gui"]({ query: { location: input["location"], id: input["id"] } }).pipe(
-      Effect.mapError(mapClientError),
-    ),
+    raw["plugin.gui"]({
+      query: { location: input["location"], id: input["id"], include: input["include"], revision: input["revision"] },
+    }).pipe(Effect.mapError(mapClientError)),
   )
 
 const EndpointPluginCheck = (raw: RawClient["server.plugin"]) => (input?: PluginCheckInput) =>
@@ -1142,6 +1142,7 @@ const EndpointExperimentalGenerateTranscription =
         payload: {
           model: input["model"],
           audio: input["audio"],
+          images: input["images"],
           language: input["language"],
           prompt: input["prompt"],
           timestamps: input["timestamps"],
@@ -2092,7 +2093,9 @@ const EndpointExperimentalJobList = (raw: RawClient["server.experimental"]) => (
 
 const EndpointExperimentalJobCancel = (raw: RawClient["server.experimental"]) => (input: ExperimentalJobCancelInput) =>
   preserveEffect<ExperimentalJobCancelOutput>()(
-    raw["job.cancel"]({ params: { id: input["id"] } }).pipe(Effect.mapError(mapClientError)),
+    raw["job.cancel"]({ params: { id: input["id"] }, query: { quiet: input["quiet"] } }).pipe(
+      Effect.mapError(mapClientError),
+    ),
   )
 
 const EndpointExperimentalMachineList = (raw: RawClient["server.experimental"]) => () =>

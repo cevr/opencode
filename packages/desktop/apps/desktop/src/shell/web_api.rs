@@ -175,7 +175,6 @@ fn any_settings_focused(sp: &crate::settings::pages::State) -> bool {
         || sp.projects.filter.focused
         || sp.project.name.focused
         || sp.project.startup.focused
-        || sp.nav_show_days.focused
         || sp.secrets.editor.as_ref().is_some_and(|ed| ed.name.focused || ed.value.focused)
 }
 
@@ -188,7 +187,6 @@ fn blur_settings_inputs(sp: &mut crate::settings::pages::State) {
     sp.projects.filter.focused = false;
     sp.project.name.focused = false;
     sp.project.startup.focused = false;
-    sp.nav_show_days.focused = false;
     sp.secrets.blur();
 }
 
@@ -223,9 +221,6 @@ pub fn dismiss_touch_keyboard(s: &mut App) -> bool {
         |sg| sg.search.focused,
         |sg| sg.search.focused = false,
     );
-    if s.kernel.slots.try_untracked(&crate::settings::SETTINGS_PAGES).is_some_and(|sp| sp.nav_show_days.focused) {
-        crate::settings::pages::sidebar_nav::commit_show_days_on_leave(s);
-    }
     changed |= blur_slot(
         s,
         &crate::settings::SETTINGS_PAGES,
@@ -238,18 +233,8 @@ pub fn dismiss_touch_keyboard(s: &mut App) -> bool {
         |f| f.input.focused,
         |f| f.input.focused = false,
     );
-    changed |= blur_slot(
-        s,
-        &crate::switcher::SWITCHER,
-        |sw| sw.search.focused,
-        |sw| sw.search.focused = false,
-    );
-    changed |= blur_slot(
-        s,
-        &crate::project_switcher::PROJECT_SWITCHER,
-        |ps| ps.search.focused,
-        |ps| ps.search.focused = false,
-    );
+    changed |= crate::workspace::search::split::blur(s, crate::workspace::search::split::Target::Switcher);
+    changed |= crate::workspace::search::split::blur(s, crate::workspace::search::split::Target::Project);
     // Modal rename dialog uses explicit Save/Cancel actions (no blur-commit); leave inline
     // `m.edit` to Rune's own editor blur handling.
     changed |= blur_slot(
@@ -368,12 +353,7 @@ pub fn dismiss_touch_keyboard(s: &mut App) -> bool {
             }
         },
     );
-    changed |= blur_slot(
-        s,
-        &crate::automations::AUTOMATIONS,
-        |a| a.query.focused,
-        |a| a.query.focused = false,
-    );
+    changed |= crate::automations::split::blur_query(s);
     if crate::plugin_host::field_focused(s) {
         crate::plugin_host::blur_fields(s);
         changed = true;

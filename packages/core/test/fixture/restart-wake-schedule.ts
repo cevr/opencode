@@ -149,6 +149,13 @@ const gates = () => {
       ),
     reach: (name: string) => Deferred.await(of(reached, name)).pipe(Effect.timeout("5 seconds"), Effect.orDie),
     release: (name: string) => Deferred.succeed(of(released, name), undefined),
+    /**
+     * At close, lets go every gate the dead server stopped at: one inside an uninterruptible region (a restart notice's
+     * admission, which a crash froze after its commit) would otherwise hold its scope's close forever.
+     */
+    releaseAll: Effect.suspend(() =>
+      Effect.forEach([...reached.keys()], (name) => Deferred.succeed(of(released, name), undefined), { discard: true }),
+    ),
   }
 }
 
@@ -378,13 +385,15 @@ const run = Effect.fnUntraced(function* (id: string, scenario: Scenario) {
       if ((yield* SessionInbox.list(database.db, notice.owner)).some((item) => item.id === notice.id))
         broken.push(`${notice.id} not taken by the next prompt's turn`)
       const owed = !(marks.quiet === "archive" && notice.owner === first && !admitted.has(notice.id))
-      if ((taken.get(notice.id) ?? 0) !== Number(owed)) broken.push(`${notice.id} taken ${taken.get(notice.id) ?? 0} times`)
+      if ((taken.get(notice.id) ?? 0) !== Number(owed))
+        broken.push(`${notice.id} taken ${taken.get(notice.id) ?? 0} times`)
     }
   }
 
   for (const scope of scopes) yield* Scope.close(scope, Exit.void)
   g.state.crashed = true
   g.state.closing = true
+  yield* g.releaseAll
   yield* Scope.close(firstScope, Exit.void)
   return broken.length === 0 ? undefined : [...new Set(broken)].join("; ")
 })
@@ -435,7 +444,10 @@ function build(
     readonly drain: (sessionID: Session.ID) => Effect.Effect<void>
     readonly jobs: Job.Interface
     readonly kv: KV.Interface
-    readonly admitted?: (input: { readonly id?: string; readonly metadata?: Record<string, unknown> }) => Effect.Effect<void>
+    readonly admitted?: (input: {
+      readonly id?: string
+      readonly metadata?: Record<string, unknown>
+    }) => Effect.Effect<void>
     // The dead server's wakes, recovers and resumes go nowhere after its crash.
     readonly frozen?: <A, E>(effect: Effect.Effect<A, E>) => Effect.Effect<A, E>
   },
@@ -454,6 +466,7 @@ function build(
         return SessionExecution.Service.of({
           ...real,
           wake: (sessionID) => frozen(real.wake(sessionID)),
+          poke: (sessionID) => frozen(real.poke(sessionID)),
           recover: (sessionID, recovery) => frozen(real.recover(sessionID, recovery)),
           resume: (sessionID) => frozen(real.resume(sessionID)),
         })

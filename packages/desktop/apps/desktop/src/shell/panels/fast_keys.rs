@@ -46,6 +46,7 @@ pub(super) struct PanelsPollFastKey {
     store_gen: u64,
     console_ver: u64,
     updater_rev: u64,
+    mcp_apps_panel_ver: u64,
     half_fp: u64,
     locale: usize,
     pub(super) browser_dep: BrowserDepStamp,
@@ -186,6 +187,7 @@ pub(super) fn capture_panels_poll_fast_key(app: &App) -> PanelsPollFastKey {
         store_gen: crate::plugin_host::services::store::generation(),
         console_ver: crate::plugin_host::console::version(),
         updater_rev: crate::updater::revision_untracked(app),
+        mcp_apps_panel_ver: crate::surfaces::mcp_apps::panel_version(app),
         half_fp,
         locale: opencode_i18n::I18N.locale_untracked(),
         browser_dep: crate::plugin_host::native::browser::dep_fast_stamp(app),
@@ -426,7 +428,7 @@ pub(super) fn capture_watched_fast_key(app: &App, signal_mask: u32) -> WatchedFa
             (0, 0)
         },
         sessions: sessions_watched_stamp(app, signal_mask),
-        projects: if watch_sessions { tracked_stamp(&app.projects) } else { (0, 0) },
+        projects: if watch_sessions { crate::session_cost::projects_structural_version(app) } else { (0, 0) },
         running: if signal_mask & (WATCH_SESSIONS | WATCH_TIMELINE) != 0 {
             tracked_stamp(&app.running)
         } else {
@@ -601,7 +603,7 @@ pub(super) fn plugin_watched_stamp(app: &App) -> (u64, u32) {
     }
     if mask & WATCH_SESSIONS != 0 {
         (
-            tracked_stamp(&app.projects),
+            crate::session_cost::projects_structural_version(app),
             tracked_stamp(&app.context_windows),
             tracked_stamp(&app.requests),
             tracked_stamp(&app.pending),
