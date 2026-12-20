@@ -525,11 +525,22 @@ test("the overlay lists an open fold reaching into the view, with its header abo
     await scrollUntil("down", () => overlay() === "" && row("Later prompt 15") >= 0)
     await scrollUntil("up", () => /Folds 1: header=-\d+/.test(overlay()))
 
-    // Its toggle folds it, and the folded row lands in view.
-    await app.mockMouse.click(10, row("Folds 1"))
-    // It lands on the viewport's top row.
+    // The viewport's top row is the overlay's.
+    const top = row("Folds 1")
+    // toggle(3) folds it, and the folded row lands three rows down, below what an overlay that tall covers.
+    await app.mockMouse.click(60, top)
     await app.waitForFrame((frame) => !frame.includes("Folds ") && frame.includes("+ 12 commands"))
-    expect(row("+ 12 commands")).toBeLessThan(2)
+    expect(row("+ 12 commands")).toBe(top + 3)
+    // The transcript is still taller than the view: the fold did not just bring its end into view.
+    expect(row("Later prompt 15")).toBe(-1)
+
+    // Opened again and scrolled past its header, toggle() lands the folded row on the viewport's top row.
+    await app.mockMouse.click(4, row("+ 12 commands"))
+    await app.waitForFrame((frame) => frame.includes("− 12 commands") && frame.includes("Folds 1"))
+    await scrollUntil("down", () => /Folds 1: header=-\d+/.test(overlay()))
+    await app.mockMouse.click(10, row("Folds 1"))
+    await app.waitForFrame((frame) => !frame.includes("Folds ") && frame.includes("+ 12 commands"))
+    expect(row("+ 12 commands")).toBe(top)
   } finally {
     await fixture[Symbol.asyncDispose]()
   }

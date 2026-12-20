@@ -786,9 +786,9 @@ export function Session(props: {
         const header = node.y - scroll.viewport.y
         const last = header + node.height - 1
         if (last < 0 || header >= height || !groupExpanded(groupID, "activity")) return []
-        const toggle = () => {
+        const toggle = (covered?: number) => {
           if (fold.anchor.isDestroyed) return
-          setGroupExpanded(groupID, false, fold.anchor)
+          setGroupExpanded(groupID, false, fold.anchor, covered)
         }
         return [{ id: groupID, header, last, words: fold.words(), narrow: fold.narrow(), toggle }]
       }),
@@ -1382,7 +1382,8 @@ export function Session(props: {
     }),
   )
 
-  const setGroupExpanded = (id: string, expanded: boolean, anchor?: Renderable | null) => {
+  /** `covered`: rows a plugin's overlay covers at the viewport's top, which a header scrolled to the top lands below. */
+  const setGroupExpanded = (id: string, expanded: boolean, anchor?: Renderable | null, covered = 0) => {
     // The reader's choice wins over Find's until it comes to another match.
     if (foundMessage() === id) setFoundMessage(undefined)
     const last = rows.findLast((row) => row.type !== "assistant-footer" && row.type !== "turn-usage")
@@ -1393,7 +1394,11 @@ export function Session(props: {
     const following = (compaction || (last?.type === "group" && groupID(last, 0) === id)) && !isAwayFromBottom()
     // A compaction that opens there reads from its start, and one closed from inside goes back to its line.
     const top = !!anchor && (anchor.y < scroll.viewport.y || (following && compaction && expanded))
-    if (top) scroll.scrollChildIntoView(anchor, { align: "start" })
+    if (top) {
+      scroll.scrollChildIntoView(anchor, { align: "start" })
+      const below = Math.min(Math.max(0, Math.floor(covered)), Math.max(0, scroll.viewport.height - 1))
+      if (below > 0) scroll.scrollTop = Math.max(0, scroll.scrollTop - below)
+    }
     // Keeps the toggled disclosure's header on its viewport row through the next layout.
     if (anchor && !top && !following) afterLayout(scroll.anchor(anchor))
     sessionTabs.setGroupExpanded(sessionID, id, expanded)

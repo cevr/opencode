@@ -233,8 +233,11 @@ export interface TranscriptOverlayFold {
   readonly words: string
   /** The shortest form of the same words, for a narrow row. */
   readonly narrow: string
-  /** Folds it; a header above the viewport scrolls the folded row to the viewport's top. */
-  readonly toggle: () => void
+  /**
+   * Folds it. A header above the viewport scrolls the folded row to viewport row `covered` (default 0, the top;
+   * clamped to the viewport), so an overlay covering the top `covered` rows leaves it in view.
+   */
+  readonly toggle: (covered?: number) => void
 }
 
 /** A tab of the background-work panel (Down on an empty prompt): the host's and the plugins' (`ui.composerTab`). */
