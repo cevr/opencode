@@ -8491,6 +8491,33 @@ describe("SessionRunnerLLM", () => {
     })
   }
 
+  // Fork (a parent waits on its own background work): a turn that started background work whose end notice wakes the
+  // session (here a subagent) may end with an empty reply; its report starts the next turn, so the reply is not nudged.
+  scenario("ends the turn on an empty stop reply while its own background work runs", function* (s) {
+    const jobs = yield* Job.Service
+    const childID = Session.ID.make("ses_empty_reply_child")
+    yield* insertSession(childID, sessionID)
+    yield* jobs.start({
+      id: childID,
+      type: "subagent",
+      recovery: {
+        kind: "subagent",
+        parentSessionID: sessionID,
+        childSessionID: childID,
+        agent: "general",
+        description: "code-reviewer",
+      },
+      run: Effect.never,
+    })
+    yield* jobs.background(childID)
+    yield* s.llm.push(TestLLM.stop())
+
+    yield* s.runPrompt("Have a reviewer check it")
+
+    expect(s.requests).toHaveLength(1)
+    expect((yield* s.context).filter((message) => message.type === "synthetic")).toEqual([])
+  })
+
   scenario("caps empty stop continuations and resets for new input", function* (s) {
     const empty = () =>
       TestLLM.stop(

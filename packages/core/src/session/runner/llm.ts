@@ -1126,6 +1126,12 @@ const layer = Layer.effect(
               before.content.some((part) => part.type === "text" && part.text.trim() !== "")
             )
               return false
+            // Fork (a parent waits on its own background work): with its own subagent, script, image, video or attached
+            // shell still running, the turn may end saying nothing; that work's end notice starts the next turn.
+            const own = (yield* SessionBackground.outstanding(jobs, store, sessionID)).filter(
+              (work) => work.sessionID === sessionID && !(work.kind === "shell" && work.detached === true),
+            )
+            if (own.length > 0) return false
             if (exhausted)
               return yield* new StepFailedError({
                 error: {
