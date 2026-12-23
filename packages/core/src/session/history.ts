@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gte, inArray, lt, or, sql } from "drizzle-orm"
+import { and, asc, desc, eq, gte, lt, or, sql } from "drizzle-orm"
 import { Message } from "@opencode/ai/effect"
 import { Effect, Option, Schema, SchemaGetter } from "effect"
 import type { Credential } from "@opencode/schema/credential"
@@ -14,6 +14,7 @@ import { Instructions } from "../instructions/index.js"
 import { InstructionState } from "./instruction-state.js"
 import { SessionBlob } from "./blob.js"
 import { SessionHistoryCache } from "./history-cache.js"
+import { SessionReads } from "./reads.js"
 import { SessionRecentText } from "./recent-text.js"
 import { SessionMessageTable, SessionPartTable } from "./sql.js"
 import { SessionStored } from "./stored.js"
@@ -140,13 +141,7 @@ export const withParts = Effect.fnUntraced(function* (
   if (assistantIDs.length === 0) return rows
   const partsByMessage = new Map<SessionMessage.ID, Array<(typeof SessionPartTable.$inferSelect)["data"]>>()
   for (const ids of DatabaseBatch.batches(assistantIDs, 1)) {
-    const partRows = yield* db
-      .select()
-      .from(SessionPartTable)
-      .where(inArray(SessionPartTable.message_id, ids))
-      .orderBy(asc(SessionPartTable.message_id), asc(SessionPartTable.ordinal))
-      .all()
-      .pipe(Effect.orDie)
+    const partRows = yield* SessionReads.parts(db, ids.length).all(SessionReads.partValues(ids)).pipe(Effect.orDie)
     for (const part of partRows) {
       const list = partsByMessage.get(part.message_id)
       if (list) list.push(part.data)
