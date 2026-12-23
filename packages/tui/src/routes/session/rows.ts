@@ -9,7 +9,6 @@ import {
   completePrevious,
   groupRefs,
   hasMessage,
-  hasPart,
   messagePath,
   partitionPending,
   partPath,
@@ -25,6 +24,7 @@ import {
   defaultVerbosity,
 } from "./grouping/session"
 import { groupID } from "./anchors"
+import { createRowIndex } from "./row-index"
 import { stretches, type StretchRole } from "./grouping/stretch"
 export type { CacheUsage, PartRef, SessionRow } from "./grouping/session"
 
@@ -62,6 +62,18 @@ export function createSessionRows(
   const revertBoundary = () => data.session.get(sessionID())?.revert?.messageID
   const turnTokens = () => Boolean(config.data.debug?.turn_tokens)
   const verbosity = () => config.data.session?.verbosity ?? defaultVerbosity
+
+  const runningCompactions = createMemo(
+    () =>
+      data.session.message
+        .list(sessionID())
+        .flatMap((message) => (message.type === "compaction" && message.status === "running" ? [message.id] : [])),
+    [],
+    { equals: sameKeys },
+  )
+  const rowIndex = createRowIndex(() =>
+    [...data.session.pending.list(sessionID()).map((item) => item.id), ...runningCompactions()].filter(isPending),
+  )
 
   function reduce() {
     const messages = data.session.message.list(sessionID())
@@ -103,6 +115,7 @@ export function createSessionRows(
     const before = rows.length
     batch(() => {
       const next = reduce()
+      rowIndex.reset(next)
       const current = unwrap(rows)
       let same = 0
       while (same < current.length && same < next.length && sameRow(current[same]!, next[same]!)) same++
@@ -214,6 +227,7 @@ export function createSessionRows(
           message?.type === "compaction" && pending ? queuedStart(draft) : pending ? draft.length : queuedStart(draft)
         if (!pending) completePrevious(draft, index)
         draft.splice(index, 0, { type: "message", messageID })
+        rowIndex.addMessage(messageID)
       }),
     )
 
@@ -221,7 +235,7 @@ export function createSessionRows(
   // footer, reduceSessionRows `joinStretches`) draws at once, then joins that row once the store holds it, as a full
   // reduce places it.
   const startsStretchRow = (ref: PartRef, part: AppendPart) => {
-    if (verbosity() !== "low" || !activityItem() || hasPart(rows, ref)) return false
+    if (verbosity() !== "low" || !activityItem() || rowIndex.hasPart(ref)) return false
     if (partPath(part, "low")[0] !== "activity") return false
     const previous = rows[queuedStart(rows) - 1]
     return !(previous?.type === "group" && previous.kind === "activity")
@@ -229,14 +243,18 @@ export function createSessionRows(
 
   const appendPart = (ref: PartRef, part: AppendPart) => {
     if (startsStretchRow(ref, part)) queueMicrotask(rebuild)
+    const placed = rowIndex.hasPart(ref)
+    if (placed && (part.type !== "reasoning" || part.time?.completed === undefined)) return
+    // An activity row holds its thoughts in a subgroup, which has no end of its own to mark.
+    if (placed && partPath(part, verbosity())[0] !== "reasoning") return
     setRows(
       produce((draft) => {
-        if (!hasPart(draft, ref)) {
+        if (!placed) {
           append(draft, ref, part, queuedStart(draft), verbosity())
+          rowIndex.addPart(ref)
           return
         }
-        if (part.type !== "reasoning" || part.time?.completed === undefined) return
-        const row = draft.find(
+        const row = draft.findLast(
           (row) =>
             row.type === "group" &&
             row.kind === "reasoning" &&
@@ -271,12 +289,7 @@ export function createSessionRows(
     return message?.type === "compaction" && message.status === "running"
   }
 
-  const queuedStart = (rows: SessionRow[]) => {
-    const index = rows.findIndex(
-      (row) => row.type === "compaction-queued" || (row.type === "message" && isPending(row.messageID)),
-    )
-    return index === -1 ? rows.length : index
-  }
+  const queuedStart = (rows: SessionRow[]) => rowIndex.queuedStart(rows)
 
   const message = (event: { id: string; data: { sessionID: string } }) => {
     if (event.data.sessionID === sessionID()) appendMessage(event.id.replace(/^evt_/, "msg_"))
