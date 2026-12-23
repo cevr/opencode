@@ -1,13 +1,12 @@
 export * as SessionStore from "./store.js"
 
-import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, or, sql, type SQL } from "drizzle-orm"
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, sql, type SQL } from "drizzle-orm"
 import { Context, Effect, Layer, Option, Schema } from "effect"
 import { Model } from "@opencode/schema/model"
 import { Project } from "@opencode/schema/project"
 import { Workspace } from "@opencode/schema/workspace"
 import { AbsolutePath, PositiveInt, RelativePath } from "@opencode/schema/schema"
 import { Database } from "../database/database.js"
-import { ProjectTable } from "../project/sql.js"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { SessionHistory } from "./history.js"
 import { MessageDecodeError } from "./error.js"
@@ -16,6 +15,7 @@ import { Session } from "@opencode/schema/session"
 import { SessionMessageTable, SessionPartTable, SessionTable } from "./sql.js"
 import { JobTable } from "../job/sql.js"
 import { fromRow } from "./info.js"
+import { SessionReads } from "./reads.js"
 import { StepReads } from "../step-reads.js"
 import { SessionOutline } from "./outline.js"
 import { LiveText } from "./runner/live-text.js"
@@ -172,49 +172,32 @@ const layer = Layer.effect(
       const requestedOrder = input.order ?? "desc"
       const order = direction === "previous" ? (requestedOrder === "asc" ? "desc" : "asc") : requestedOrder
       const anchor = input.cursor
-        ? yield* db
-            .select({ seq: SessionMessageTable.seq })
-            .from(SessionMessageTable)
-            .where(
-              and(eq(SessionMessageTable.session_id, input.sessionID), eq(SessionMessageTable.id, input.cursor.id)),
-            )
-            .get()
+        ? yield* SessionReads.messageSeq(db, "id")
+            .get({ sessionID: input.sessionID, id: input.cursor.id })
             .pipe(Effect.orDie)
         : undefined
       if (input.cursor && !anchor) return []
-      const boundary = anchor
-        ? order === "asc"
-          ? gt(SessionMessageTable.seq, anchor.seq)
-          : lt(SessionMessageTable.seq, anchor.seq)
-        : undefined
-      const query = db
-        .select()
-        .from(SessionMessageTable)
-        .where(
-          and(
-            eq(SessionMessageTable.session_id, input.sessionID),
-            boundary,
-            input.type === undefined ? undefined : eq(SessionMessageTable.type, input.type),
-          ),
-        )
-        .orderBy(order === "asc" ? asc(SessionMessageTable.seq) : desc(SessionMessageTable.seq))
-      const rows = yield* (input.limit === undefined ? query.all() : query.limit(input.limit).all()).pipe(Effect.orDie)
+      const rows = yield* SessionReads.messages(db, {
+        order,
+        anchor: anchor !== undefined,
+        type: input.type !== undefined,
+        limit: input.limit !== undefined,
+      })
+        .all({ sessionID: input.sessionID, anchor: anchor?.seq, type: input.type, limit: input.limit })
+        .pipe(Effect.orDie)
       return direction === "previous" ? rows.toReversed() : rows
     })
 
     const messageRow = (messageID: SessionMessage.ID) =>
-      db.select().from(SessionMessageTable).where(eq(SessionMessageTable.id, messageID)).get().pipe(Effect.orDie)
+      SessionReads.message(db, "id").get({ id: messageID }).pipe(Effect.orDie)
 
     return Service.of({
       // Fork (Step reads): a Step's preparation reads its Session once.
       get: (sessionID) =>
         StepReads.read(
           `session:${sessionID}`,
-          db
-            .select()
-            .from(SessionTable)
-            .where(eq(SessionTable.id, sessionID))
-            .get()
+          SessionReads.session(db, "id")
+            .get({ id: sessionID })
             .pipe(
               Effect.orDie,
               Effect.map((row) => (row ? fromRow(row) : undefined)),
@@ -224,54 +207,33 @@ const layer = Layer.effect(
         const direction = input.anchor?.direction ?? "next"
         const requestedOrder = input.order ?? "desc"
         const order = direction === "previous" ? (requestedOrder === "asc" ? "desc" : "asc") : requestedOrder
-        const sortColumn = SessionTable.time_updated
-        const conditions: SQL[] = []
-        if ("directory" in input) conditions.push(eq(SessionTable.directory, input.directory))
-        if (input.workspaceID) conditions.push(eq(SessionTable.workspace_id, input.workspaceID))
-        if ("project" in input) conditions.push(eq(SessionTable.project_id, input.project))
-        if ("project" in input && input.subpath !== undefined) {
-          const exact = eq(SessionTable.path, input.subpath)
-          // V1 could leave path unset. Only the project's own directory proves that such a row is at the root.
-          const root =
-            input.subpath === ""
-              ? db
-                  .select({ worktree: ProjectTable.worktree })
-                  .from(ProjectTable)
-                  .where(eq(ProjectTable.id, input.project))
-              : undefined
-          conditions.push(root ? or(exact, and(isNull(SessionTable.path), eq(SessionTable.directory, root)))! : exact)
-        }
-        if (input.search) conditions.push(sql`${SessionTable.title} GLOB ${titlePattern(input.search)}`)
-        if (input.parentID !== undefined)
-          conditions.push(
-            input.parentID === null ? isNull(SessionTable.parent_id) : eq(SessionTable.parent_id, input.parentID),
-          )
-        if (input.archived !== undefined)
-          conditions.push(input.archived ? isNotNull(SessionTable.time_archived) : isNull(SessionTable.time_archived))
-        if (input.anchor) {
-          conditions.push(
-            order === "asc"
-              ? or(
-                  gt(sortColumn, input.anchor.time),
-                  and(eq(sortColumn, input.anchor.time), gt(SessionTable.id, input.anchor.id)),
-                )!
-              : or(
-                  lt(sortColumn, input.anchor.time),
-                  and(eq(sortColumn, input.anchor.time), lt(SessionTable.id, input.anchor.id)),
-                )!,
-          )
-        }
-        const query = db
-          .select()
-          .from(SessionTable)
-          .where(conditions.length > 0 ? and(...conditions) : undefined)
-          .orderBy(
-            order === "asc" ? asc(sortColumn) : desc(sortColumn),
-            order === "asc" ? asc(SessionTable.id) : desc(SessionTable.id),
-          )
-        const rows = yield* (input.limit === undefined ? query.all() : query.limit(input.limit).all()).pipe(
-          Effect.orDie,
-        )
+        const directory = "directory" in input ? input.directory : undefined
+        const project = "project" in input ? input.project : undefined
+        const subpath = "project" in input ? input.subpath : undefined
+        const rows = yield* SessionReads.list(db, {
+          order,
+          directory: "directory" in input,
+          workspace: Boolean(input.workspaceID),
+          project: "project" in input,
+          subpath: subpath === undefined ? "none" : subpath === "" ? "root" : "exact",
+          search: Boolean(input.search),
+          parent: input.parentID === undefined ? "any" : input.parentID === null ? "null" : "id",
+          archived: input.archived === undefined ? "any" : input.archived ? "yes" : "no",
+          anchor: input.anchor !== undefined,
+          limit: input.limit !== undefined,
+        })
+          .all({
+            directory,
+            workspaceID: input.workspaceID,
+            project,
+            subpath,
+            search: input.search ? titlePattern(input.search) : undefined,
+            parentID: input.parentID,
+            anchorTime: input.anchor?.time,
+            anchorID: input.anchor?.id,
+            limit: input.limit,
+          })
+          .pipe(Effect.orDie)
         return (direction === "previous" ? rows.toReversed() : rows).map((row) => fromRow(row))
       }),
       descendants: Effect.fn("SessionStore.descendants")(function* (sessionID) {

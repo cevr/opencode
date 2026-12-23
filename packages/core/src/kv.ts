@@ -3,6 +3,7 @@ export * as KV from "./kv.js"
 import { and, asc, eq, gt, gte, lt, sql } from "drizzle-orm"
 import { Context, Effect, Layer, Option, Schema } from "effect"
 import { Database } from "./database/database.js"
+import { PreparedRead } from "./database/prepared-read.js"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { KVTable } from "./kv/sql.js"
 
@@ -52,8 +53,33 @@ export const scanAll = Effect.fn("KV.scanAll")(function* (kv: Interface, prefix:
   }
 })
 
-// Keep Drizzle's single JSON.parse, but isolate parse failures to the row being decoded.
-const decoded = sql<string>`${KVTable.value}`.mapWith(Option.liftThrowable(KVTable.value.mapFromDriverValue))
+// Drizzle decodes a column inside the row mapper; decoding here instead isolates a parse failure to its row and leaves
+// a scan's look-ahead row undecoded.
+const decode = Option.liftThrowable((value: string) => KVTable.value.mapFromDriverValue(value) as Value)
+const stored = sql<string>`${KVTable.value}`
+
+// Fork (reads prepare once): one query per database and shape.
+const getQuery = PreparedRead.define((db, _: "key") =>
+  db
+    .select({ value: stored })
+    .from(KVTable)
+    .where(eq(KVTable.key, sql.placeholder("key"))),
+)
+const scanQuery = PreparedRead.define(
+  (db, shape: { readonly prefix: boolean; readonly end: boolean; readonly after: boolean }) =>
+    db
+      .select({ key: KVTable.key, value: stored })
+      .from(KVTable)
+      .where(
+        and(
+          shape.prefix ? gte(KVTable.key, sql.placeholder("prefix")) : undefined,
+          shape.end ? lt(KVTable.key, sql.placeholder("end")) : undefined,
+          shape.after ? gt(KVTable.key, sql.placeholder("after")) : undefined,
+        ),
+      )
+      .orderBy(asc(KVTable.key))
+      .limit(sql.placeholder("limit")),
+)
 
 const layer = Layer.effect(
   Service,
@@ -61,14 +87,10 @@ const layer = Layer.effect(
     const db = (yield* Database.Service).db
     return Service.of({
       get: Effect.fn("KV.get")(function* (key, options) {
-        const row = yield* db
-          .select({ value: decoded })
-          .from(KVTable)
-          .where(eq(KVTable.key, key))
-          .get()
-          .pipe(Effect.orDie)
+        const row = yield* getQuery(db, "key").get({ key }).pipe(Effect.orDie)
         if (!row) return
-        if (Option.isSome(row.value)) return row.value.value
+        const value = decode(row.value)
+        if (Option.isSome(value)) return value.value
         yield* Effect.logWarning("Invalid JSON in KV entry", { key })
         return options?.onInvalid
       }),
@@ -106,27 +128,22 @@ const layer = Layer.effect(
       scan: Effect.fn("KV.scan")(function* (options) {
         const limit = Number.isNaN(options.limit) ? 100 : Math.min(Math.max(Math.floor(options.limit ?? 100), 1), 1000)
         const end = prefixEnd(options.prefix)
-        const rows = yield* db
-          .select({ key: KVTable.key, value: decoded })
-          .from(KVTable)
-          .where(
-            and(
-              options.prefix === "" ? undefined : gte(KVTable.key, options.prefix),
-              end === undefined ? undefined : lt(KVTable.key, end),
-              options.after === undefined ? undefined : gt(KVTable.key, options.after),
-            ),
-          )
-          .orderBy(asc(KVTable.key))
-          .limit(limit + 1)
-          .all()
+        const { prefix, after } = options
+        const rows = yield* scanQuery(db, {
+          prefix: prefix !== "",
+          end: end !== undefined,
+          after: after !== undefined,
+        })
+          .all({ prefix, end, after, limit: limit + 1 })
           .pipe(Effect.orDie)
         const entries: Entry[] = []
         for (const row of rows.slice(0, limit)) {
-          if (Option.isNone(row.value)) {
+          const value = decode(row.value)
+          if (Option.isNone(value)) {
             yield* Effect.logWarning("Invalid JSON in KV entry", { key: row.key })
             continue
           }
-          entries.push({ key: row.key, value: row.value.value })
+          entries.push({ key: row.key, value: value.value })
         }
         if (rows.length <= limit) return { entries }
         return { entries, next: rows[limit - 1].key }
