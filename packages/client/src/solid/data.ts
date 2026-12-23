@@ -781,6 +781,8 @@ export function createData(config: CreateDataInput) {
     return current
   }
 
+  const listWatchers = new Set<(sessionID: string) => void>()
+
   // Register one session into the family index. Idempotent: syncing an
   // existing session never duplicates its ID. When a tentative family keyed by
   // sessionID exists (descendants arrived while sessionID's own info was
@@ -809,6 +811,7 @@ export function createData(config: CreateDataInput) {
         if (!unwrap(family).includes(sessionID)) family.push(sessionID)
       }),
     )
+    listWatchers.forEach((watcher) => watcher(sessionID))
   }
 
   function evictSession(sessionID: string) {
@@ -897,6 +900,7 @@ export function createData(config: CreateDataInput) {
         }
       }),
     )
+    listWatchers.forEach((watcher) => watcher(sessionID))
   }
 
   // Which Sessions run is mirrored from lifecycle events, so a turn that ends while the event stream is down (a
@@ -1913,6 +1917,11 @@ export function createData(config: CreateDataInput) {
       },
       get(sessionID: string) {
         return store.session.info[sessionID]
+      },
+      /** Calls back with each session the list gains or loses, so a reader can follow it without walking the list. */
+      watch(watcher: (sessionID: string) => void) {
+        listWatchers.add(watcher)
+        return () => void listWatchers.delete(watcher)
       },
       missing(sessionID: string) {
         return Boolean(store.session.missing[sessionID])
