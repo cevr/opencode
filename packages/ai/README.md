@@ -2191,6 +2191,8 @@ Prompt caching is **on by default**. Every `LLMRequest` resolves to `cache: "aut
 
 `"auto"` places up to four breakpoints — the last tool definition, the first system part, the last system part when distinct, and the final message boundary. These expose successively larger reusable prefixes for tool definitions, system instructions, and the active conversation. The rolling final-message boundary advances on every request so recent conversation prefixes remain reusable during tool loops.
 
+Anthropic looks back only about 20 content blocks from a breakpoint for an earlier cache entry. When a turn adds many blocks (more than 10, a safe margin), `"auto"` also marks the message the previous request ended at, so the turn still reads the earlier conversation. When there are not enough slots, the first system part gives up its breakpoint for that request. Models that take no breakpoints on tools (Qwen) keep only the final message boundary.
+
 Tools precede every system and conversation block in the provider prefix, so tool definitions must remain byte-stable and deterministically ordered for downstream breakpoints to remain reusable.
 
 Requests below a provider's minimum cacheable size simply do not produce a reusable cache entry.

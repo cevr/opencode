@@ -580,7 +580,9 @@ export class CacheHint extends Schema.Class<CacheHint>("AI.CacheHint")({
 // usual. `"auto"` is the default for agent loops — it places
 // breakpoints at the last tool definition, the first and last distinct system
 // parts, and the conversation tail so recent prefixes remain reusable during
-// tool loops.
+// tool loops. After a turn that adds many blocks it also marks the previous
+// request's tail, which takes the first system part's breakpoint when the
+// budget is full.
 //
 // Pass `"none"` to opt out entirely (the legacy behavior). In the object form,
 // a key that is set replaces that placement (`false` turns it off) and an

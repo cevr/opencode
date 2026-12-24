@@ -8,6 +8,13 @@
 // advancing the tail after each tool result keeps recent conversation prefixes
 // reusable during long agent runs.
 //
+// Anthropic looks back only about 20 content blocks from a breakpoint for an
+// earlier cache entry, so a tail that moved further than that misses the entry
+// the previous request wrote. A turn that adds many blocks therefore also marks
+// the previous request's tail. The first system part gives up its slot when
+// there are not enough: the last system part still finds, by the same lookback,
+// the entry an earlier request wrote there.
+//
 // Manual `cache: CacheHint` placements on individual parts are preserved and
 // count against the model's breakpoint budget; auto only fills remaining slots.
 import {
@@ -31,20 +38,28 @@ import {
 import { effortUpdate } from "./effort-updates.js"
 import { toolsUpdate } from "./tool-updates.js"
 
-const AUTO: CachePolicyObject = {
-  tools: true,
-  system: true,
-  messages: { tail: 1 },
+/** A policy's placements. `"request-tails"`: the tail, and the previous request's tail when it is out of the tail's reach. */
+interface Placements extends Omit<CachePolicyObject, "messages"> {
+  readonly messages?: CachePolicyObject["messages"] | "request-tails"
 }
 
-const NONE: CachePolicyObject = {}
+const AUTO: Placements = {
+  tools: true,
+  system: true,
+  messages: "request-tails",
+}
+
+/** For models that take no breakpoint on tools (Qwen): only the conversation tail. */
+const AUTO_WITHOUT_TOOLS: Placements = { ...AUTO, messages: { tail: 1 } }
+
+const NONE: Placements = {}
 
 // Resolution rules, given the route's automatic placements:
 //   - undefined   → "auto" — caching is on by default.
 //   - "auto"      → the automatic placements.
 //   - "none"      → no auto placement; manual `CacheHint`s still flow.
 //   - object form → each key that is set replaces that placement; omitted keys keep the automatic one.
-const resolve = (auto: CachePolicyObject, policy: CachePolicy | undefined): CachePolicyObject => {
+const resolve = (auto: Placements, policy: CachePolicy | undefined): Placements => {
   if (policy === "none") return NONE
   if (typeof policy !== "object") return auto
   return {
@@ -100,16 +115,16 @@ const countToolHints = (tools: ReadonlyArray<ToolEntry>): number =>
     0,
   )
 
-const markSystemBoundaries = (system: LLMRequest["system"], hint: CacheHint, budget: Budget): LLMRequest["system"] => {
-  if (system.length === 0) return system
-  let changed = false
-  const next = system.map((part, index) => {
-    if ((index !== 0 && index !== system.length - 1) || part.cache || budget.remaining === 0) return part
-    budget.remaining -= 1
-    changed = true
-    return { ...part, cache: hint }
-  })
-  return changed ? next : system
+const markSystemAt = (
+  system: LLMRequest["system"],
+  index: number,
+  hint: CacheHint,
+  budget: Budget,
+): LLMRequest["system"] => {
+  const target = system[index]
+  if (target === undefined || target.cache || budget.remaining === 0) return system
+  budget.remaining -= 1
+  return system.with(index, { ...target, cache: hint })
 }
 
 const lastIndexOfRole = (messages: ReadonlyArray<Message>, role: Message["role"]): number =>
@@ -187,6 +202,23 @@ const markMessages = (
 
 const isMarker = (message: Message) => effortUpdate(message) !== undefined || toolsUpdate(message) !== undefined
 
+// Half of Anthropic's lookback of 20 blocks. Only an estimate of the distance is known here (protocols drop, move and
+// nest blocks), and a breakpoint placed early costs nothing.
+const REACH = 10
+
+// The message the previous request ended at, or -1 when the tail's own lookback reaches it or the model has not replied
+// yet. It is the last message before the latest reply. An assistant message at the tail is no such reply but text this
+// request ends on (a last-step prompt), so the search starts before it.
+const unreachedPreviousTail = (messages: ReadonlyArray<Message>): number => {
+  const tail = messages.findLastIndex((message) => !isMarker(message))
+  const reply = messages.findLastIndex((message, index) => index < tail && message.role === "assistant")
+  const previous = messages.findLastIndex((message, index) => index < reply && !isMarker(message))
+  if (previous === -1) return -1
+  let blocks = 0
+  for (let index = previous; index <= tail && blocks <= REACH; index++) blocks += messages[index]!.content.length
+  return blocks > REACH ? previous : -1
+}
+
 const countHints = (request: LLMRequest) =>
   countToolHints(request.tools) +
   request.system.reduce((count, part) => count + (part.cache === undefined ? 0 : 1), 0) +
@@ -208,9 +240,18 @@ export const applyCachePolicy = (request: LLMRequest): LLMRequest => {
   const hint = makeHint(requestTTL(request))
   const cap = (explicit === true ? undefined : explicit?.maxBreakpoints) ?? 4
   const budget = { remaining: Math.max(0, cap - countHints(request)) }
+  const previous = policy.messages === "request-tails" ? unreachedPreviousTail(request.messages) : -1
+  const markFirstSystem = (system: LLMRequest["system"]) =>
+    policy.system ? markSystemAt(system, 0, hint, budget) : system
+
+  // Slots go in this order. The first system part comes last once there is a previous tail to mark.
   const tools = policy.tools ? markLastTool(request.tools, hint, budget) : request.tools
-  const system = policy.system ? markSystemBoundaries(request.system, hint, budget) : request.system
-  const messages = policy.messages ? markMessages(request.messages, policy.messages, hint, budget) : request.messages
+  const opened = previous === -1 ? markFirstSystem(request.system) : request.system
+  const closed = policy.system ? markSystemAt(opened, opened.length - 1, hint, budget) : opened
+  const strategy = policy.messages === "request-tails" ? { tail: 1 } : policy.messages
+  const tailed = strategy ? markMessages(request.messages, strategy, hint, budget) : request.messages
+  const messages = markMessageAt(tailed, previous, hint, budget)
+  const system = previous === -1 ? closed : markFirstSystem(closed)
 
   if (tools === request.tools && system === request.system && messages === request.messages) return request
   return { ...request, tools, system, messages }
@@ -231,10 +272,10 @@ export const explicitCache = (request: LLMRequest): Explicit => {
 // Models whose endpoint ignores inline markers (OpenAI's implicit prefix caching, Gemini's implicit and out-of-band
 // CachedContent) take no explicit cache, so the whole pass is skipped for them. A request policy only places markers
 // on the targets the model takes.
-const selectPolicy = (explicit: Explicit, policy: CachePolicy | undefined): CachePolicyObject => {
+const selectPolicy = (explicit: Explicit, policy: CachePolicy | undefined): Placements => {
   if (explicit === undefined) return NONE
-  const placed = resolve(AUTO, policy)
   const targets = explicit === true ? undefined : explicit.targets
+  const placed = resolve(targets === undefined || targets.includes("tools") ? AUTO : AUTO_WITHOUT_TOOLS, policy)
   if (targets === undefined) return placed
   return {
     tools: targets.includes("tools") && placed.tools,
