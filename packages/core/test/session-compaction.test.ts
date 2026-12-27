@@ -42,7 +42,7 @@ import { AbsolutePath } from "@opencode/core/schema"
 import { Money } from "@opencode/schema/money"
 import { Skill } from "@opencode/schema/skill"
 import { Shell } from "@opencode/schema/shell"
-import { DateTime, Deferred, Effect, Fiber, Layer, Logger, Schema, Stream, Tracer } from "effect"
+import { DateTime, Deferred, Effect, Exit, Fiber, Layer, Logger, Schema, Stream, Tracer } from "effect"
 import { TestClock } from "effect/testing"
 import { asc, eq, inArray, sql } from "drizzle-orm"
 import { testEffect } from "./lib/effect"
@@ -1801,6 +1801,66 @@ for (const { trigger, held } of [
               "[User]: Second question\n\n[Assistant]: Second answer\n\n[User]: Third question\n\n[Assistant]: Third answer",
           },
         },
+      ])
+    }),
+  )
+}
+
+for (const { hook, wait, wins } of [
+  { hook: "never answers", wait: Effect.never, wins: "held" },
+  {
+    hook: "never answers and cannot be interrupted",
+    wait: Effect.uninterruptible(Effect.sleep("1 hour")),
+    wins: "held",
+  },
+  { hook: "answers just inside the bound", wait: Effect.sleep("9999 millis"), wins: "supplied" },
+] as const) {
+  it.effect(`the ${wins} checkpoint is used when the compaction hook ${hook}`, () =>
+    Effect.gen(function* () {
+      requests = []
+      const hooks = yield* PluginHooks.Service
+      const store = yield* SessionStore.Service
+      const compaction = yield* SessionCompaction.Service
+      const sessionID = Session.ID.create()
+      const session = yield* insertSession(sessionID)
+      const history = precomputeHistory()
+      yield* storeMessages(sessionID, history.due)
+      yield* compaction.precompute(Effect.succeed(loaded(session, history.near)))
+      yield* Effect.yieldNow
+      expect(requests).toHaveLength(1)
+
+      const keepID = history.near[2].id
+      const asked = yield* Deferred.make<void>()
+      let interrupted = false
+      yield* hooks.register("session", "compaction", (event) =>
+        Deferred.succeed(asked, undefined).pipe(
+          Effect.andThen(wait),
+          Effect.onInterrupt(() => Effect.sync(() => (interrupted = true))),
+          Effect.andThen(
+            Effect.sync(() => void (event.result = { summary: "supplied checkpoint", metadata: { keepID } })),
+          ),
+        ),
+      )
+      const logs: unknown[] = []
+      const running = yield* compaction
+        .compact({ reason: "auto", context: loaded(session, history.due) })
+        .pipe(Effect.provide(Logger.layer([Logger.make((options) => logs.push(options.message))])), Effect.forkChild)
+      yield* Deferred.await(asked)
+      yield* TestClock.adjust("9998 millis")
+      expect(running.pollUnsafe()).toBeUndefined()
+      yield* TestClock.adjust("2 millis")
+      const ended = running.pollUnsafe()
+      // Lets the hook that cannot be interrupted end, whatever the outcome.
+      yield* TestClock.adjust("1 hour")
+      expect(ended).toEqual(Exit.succeed({ status: "completed" }))
+
+      expect(requests).toHaveLength(1)
+      expect(interrupted).toBe(wins === "held")
+      expect(JSON.stringify(logs).split("compaction hook did not answer")).toHaveLength(wins === "held" ? 2 : 1)
+      expect(yield* store.context(sessionID)).toMatchObject([
+        wins === "held"
+          ? { type: "compaction", summary: "## Objective\n- manual summary", metadata: { keepID: history.anchor.id } }
+          : { type: "compaction", summary: "supplied checkpoint", metadata: { keepID } },
       ])
     }),
   )

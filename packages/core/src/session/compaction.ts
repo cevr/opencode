@@ -24,6 +24,7 @@ import {
   Fiber,
   FiberMap,
   Layer,
+  Option,
   Result,
   Scope,
   Stream,
@@ -219,6 +220,11 @@ const CACHE_MARGIN = 30_000
 const PRECOMPUTED_TAIL_SHARE = 0.4
 /** Failed background summaries after which no new one starts until the next compaction. */
 const PRECOMPUTE_MAX_FAILURES = 2
+/**
+ * How long compaction hooks may take to supply a checkpoint before the held summary is swapped in without them. Only
+ * hooks run in this time, no model, so it is short; a hook that gives up by itself after 5 s still gets to answer.
+ */
+const SUPPLIED_CHECKPOINT_WAIT = 10_000
 
 const SUMMARY_TEMPLATE = `You MUST use this format for your response (you may omit sections that aren't applicable). Do not include the <template> tags in your response.
 <template>
@@ -607,7 +613,7 @@ export const layer = Layer.effect(
       const supplied =
         ready && Exit.isFailure(ready)
           ? undefined
-          : yield* suppliedCheckpoint(context, budget).pipe(Effect.onInterrupt(() => Fiber.interrupt(held.fiber)))
+          : yield* suppliedInTime(context, budget).pipe(Effect.onInterrupt(() => Fiber.interrupt(held.fiber)))
       if (supplied) {
         yield* Effect.logInfo("background compaction discarded", {
           sessionID: context.session.id,
@@ -641,7 +647,6 @@ export const layer = Layer.effect(
       budget: number,
     ): Effect.fn.Return<Result | undefined> {
       const model = context.model
-      if (!(yield* hooks.has("session", "compaction", model.ref.providerID))) return undefined
       const split = splitConversation(context.messages, state.get().keep)
       if (!split) return undefined
       const base = transcript(context, context.messages)
@@ -674,6 +679,24 @@ export const layer = Layer.effect(
         )
       if (!event?.result) return undefined
       return withKeepID(yield* fromHook(context, event.result), split.keepID)
+    })
+
+    /** The supplied checkpoint, or none once the hooks have taken `SUPPLIED_CHECKPOINT_WAIT`. */
+    const suppliedInTime = Effect.fnUntraced(function* (context: SessionContext.Loaded, budget: number) {
+      if (!(yield* hooks.has("session", "compaction", context.model.ref.providerID))) return undefined
+      // In its own fiber, so that a hook slow to stop, or one that cannot be interrupted, does not hold the compaction.
+      const asking = yield* suppliedCheckpoint(context, budget).pipe(Effect.forkIn(scope))
+      const answer = yield* Fiber.join(asking).pipe(
+        Effect.timeoutOption(SUPPLIED_CHECKPOINT_WAIT),
+        Effect.onInterrupt(() => Fiber.interrupt(asking)),
+      )
+      if (Option.isSome(answer)) return answer.value
+      yield* Effect.logWarning("compaction hook did not answer", {
+        sessionID: context.session.id,
+        waited: SUPPLIED_CHECKPOINT_WAIT,
+      })
+      asking.interruptUnsafe()
+      return undefined
     })
 
     const due = (context: SessionContext.Loaded, ceiling: number, estimate?: Estimate) => {
