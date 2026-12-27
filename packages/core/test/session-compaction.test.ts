@@ -1009,7 +1009,10 @@ it.effect("an agent's compaction window starts automatic compaction, and the tai
       ...loaded(session, messages),
       agent: {
         id: Agent.defaultID,
-        info: { ...info, request: { ...info.request, settings: window === undefined ? {} : { compactionWindow: window } } },
+        info: {
+          ...info,
+          request: { ...info.request, settings: window === undefined ? {} : { compactionWindow: window } },
+        },
       },
     })
 
@@ -1594,6 +1597,26 @@ idleTests.effect("idle compaction leaves a ready summary unused while background
   }),
 )
 
+idleTests.effect("a cold resume takes the checkpoint a hook supplies over the idle summary", () =>
+  Effect.gen(function* () {
+    const { prepare, context, resume } = yield* idleFixture()
+    const hooks = yield* PluginHooks.Service
+    const store = yield* SessionStore.Service
+    yield* prepare()
+    yield* TestClock.adjust("1 minute")
+    expect(requests).toHaveLength(1)
+    yield* hooks.register("session", "compaction", (event) =>
+      Effect.sync(() => void (event.result = { summary: "supplied checkpoint" })),
+    )
+    yield* TestClock.adjust("6 minutes")
+    expect(yield* resume()).toBeTrue()
+    expect(requests).toHaveLength(1)
+    expect(yield* store.context(context.session.id)).toMatchObject([
+      { type: "compaction", summary: "supplied checkpoint" },
+    ])
+  }),
+)
+
 it.effect("idle compaction requires the experimental flag", () =>
   Effect.gen(function* () {
     const { prepare } = yield* idleFixture()
@@ -1695,6 +1718,93 @@ it.effect("automatic compaction swaps in the background summary without another 
     )
   }),
 )
+
+for (const hook of ["supplies nothing", "dies"] as const) {
+  it.effect(`a background summary is swapped in when the compaction hook ${hook}`, () =>
+    Effect.gen(function* () {
+      requests = []
+      const hooks = yield* PluginHooks.Service
+      const store = yield* SessionStore.Service
+      const compaction = yield* SessionCompaction.Service
+      const sessionID = Session.ID.create()
+      const session = yield* insertSession(sessionID)
+      const history = precomputeHistory()
+      yield* storeMessages(sessionID, history.due)
+      yield* compaction.precompute(Effect.succeed(loaded(session, history.near)))
+      yield* Effect.yieldNow
+      yield* hooks.register("session", "compaction", () =>
+        hook === "dies" ? Effect.die("hook exploded") : Effect.void,
+      )
+
+      expect(yield* compaction.compact({ reason: "auto", context: loaded(session, history.due) })).toEqual({
+        status: "completed",
+      })
+      expect(requests).toHaveLength(1)
+      expect(yield* store.context(sessionID)).toMatchObject([
+        { type: "compaction", summary: "## Objective\n- manual summary", metadata: { keepID: history.anchor.id } },
+      ])
+    }),
+  )
+}
+
+for (const { trigger, held } of [
+  { trigger: "auto", held: "ready" },
+  { trigger: "manual", held: "ready" },
+  { trigger: "auto", held: "still being written" },
+] as const) {
+  it.effect(`a checkpoint a hook supplies replaces a background summary (${trigger}, ${held})`, () =>
+    Effect.gen(function* () {
+      requests = []
+      const hooks = yield* PluginHooks.Service
+      const store = yield* SessionStore.Service
+      const compaction = yield* SessionCompaction.Service
+      const sessionID = Session.ID.create()
+      const session = yield* insertSession(sessionID)
+      const history = precomputeHistory()
+      yield* storeMessages(sessionID, history.due)
+      let interrupted = false
+      if (held !== "ready")
+        beforeResponse = Effect.never.pipe(Effect.onInterrupt(() => Effect.sync(() => (interrupted = true))))
+      yield* Effect.addFinalizer(() => Effect.sync(() => (beforeResponse = Effect.void)))
+
+      yield* compaction.precompute(Effect.succeed(loaded(session, history.near)))
+      yield* Effect.yieldNow
+      expect(requests).toHaveLength(1)
+
+      // Keeps from the second question on; the held summary would keep only from the answer after it.
+      const keepID = history.near[2].id
+      const asked: number[] = []
+      yield* hooks.register("session", "compaction", (event) =>
+        Effect.sync(() => {
+          asked.push(event.messages.length)
+          event.result = { summary: "supplied checkpoint", metadata: { keepID } }
+        }),
+      )
+      const logs: unknown[] = []
+      const context = loaded(session, history.due)
+      const outcome = yield* (
+        trigger === "auto" ? compaction.compact({ reason: "auto", context }) : compactManually(session, history.due)
+      ).pipe(Effect.provide(Logger.layer([Logger.make((options) => logs.push(options.message))])))
+      expect(outcome).toEqual({ status: "completed" })
+
+      expect(requests).toHaveLength(1)
+      expect(asked).toEqual([history.due.length])
+      expect(interrupted).toBe(held !== "ready")
+      expect(JSON.stringify(logs)).toContain("a view supplies the checkpoint")
+      expect(yield* store.context(sessionID)).toMatchObject([
+        {
+          type: "compaction",
+          summary: "supplied checkpoint",
+          metadata: {
+            keepID,
+            recent:
+              "[User]: Second question\n\n[Assistant]: Second answer\n\n[User]: Third question\n\n[Assistant]: Third answer",
+          },
+        },
+      ])
+    }),
+  )
+}
 
 it.effect("a swapped-in background summary runs the compaction ended hook once it is recorded", () =>
   Effect.gen(function* () {

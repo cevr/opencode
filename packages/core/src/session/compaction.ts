@@ -44,6 +44,7 @@ import { SessionCompactionSubagents } from "./compaction-subagents.js"
 import type { SessionContext } from "./context.js"
 import { SessionEvent } from "./event.js"
 import { SessionHistory } from "./history.js"
+import { SessionHookMessage } from "./hook-message.js"
 import type { SessionMessage } from "./message.js"
 import { SessionModelRequest } from "./model-request.js"
 import { SessionRunnerModel } from "./runner/model.js"
@@ -579,6 +580,9 @@ export const layer = Layer.effect(
      * tail is short. Waits for a summary still being written. Undefined, after stopping the background work, when it
      * cannot be used; compaction then summarizes as usual. A summary is plain text, so it serves any model, but a
      * session that switched to native compaction compacts natively.
+     *
+     * A checkpoint a compaction hook supplies now wins over the held one: the hook chose its kept range for this
+     * conversation, and the held summary would drop what lies between that range and its own.
      */
     const usePrecomputed = Effect.fnUntraced(function* (
       trigger: Trigger,
@@ -598,6 +602,22 @@ export const layer = Layer.effect(
         return undefined
       }
 
+      const ready = held.fiber.pollUnsafe()
+      // After a failed one, compaction summarizes as usual, which asks the hooks itself.
+      const supplied =
+        ready && Exit.isFailure(ready)
+          ? undefined
+          : yield* suppliedCheckpoint(context, budget).pipe(Effect.onInterrupt(() => Fiber.interrupt(held.fiber)))
+      if (supplied) {
+        yield* Effect.logInfo("background compaction discarded", {
+          sessionID: context.session.id,
+          keepID: held.keepID,
+          reason: "a view supplies the checkpoint",
+        })
+        yield* Fiber.interrupt(held.fiber)
+        return supplied
+      }
+
       const pending = held.fiber.pollUnsafe() === undefined
       const waitStarted = yield* Clock.currentTimeMillis
       const exit = yield* Fiber.await(held.fiber).pipe(Effect.onInterrupt(() => Fiber.interrupt(held.fiber)))
@@ -610,6 +630,50 @@ export const layer = Layer.effect(
       // Background calls were billed as they finished; the compaction's message still shows what it cost.
       held.usage.forEach((usage) => addSpent(context.session.id, usage))
       return { ...exit.value, metadata: { keepID: held.keepID, ...exit.value.metadata } }
+    })
+
+    /**
+     * The checkpoint a compaction hook supplies for this conversation, if any. Only the hooks run: no request is
+     * prepared, so nothing is routed, sent or billed when none does. A hook that dies leaves the held summary in use.
+     */
+    const suppliedCheckpoint = Effect.fnUntraced(function* (
+      context: SessionContext.Loaded,
+      budget: number,
+    ): Effect.fn.Return<Result | undefined> {
+      const model = context.model
+      if (!(yield* hooks.has("session", "compaction", model.ref.providerID))) return undefined
+      const split = splitConversation(context.messages, state.get().keep)
+      if (!split) return undefined
+      const base = transcript(context, context.messages)
+      const event = yield* hooks
+        .trigger("session", "compaction", {
+          sessionID: context.session.id,
+          agent: context.agent.id,
+          model: model.ref,
+          system: base.system,
+          messages: base.messages.map(SessionHookMessage.toHook),
+          options: {
+            maxTokens: SessionModelRequest.outputLimit(model.limit, { measured: budget, estimated: 0 }),
+          },
+          // Hooks may edit schemas in place, and the definitions are shared across requests.
+          tools: Object.fromEntries(
+            context.tools.definitions.map((tool) => [
+              tool.name,
+              { description: tool.description, input: structuredClone(tool.inputSchema) },
+            ]),
+          ),
+        })
+        .pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterrupts(cause)
+              ? Effect.failCause(cause)
+              : Effect.logWarning("compaction hook failed", { sessionID: context.session.id, cause }).pipe(
+                  Effect.as(undefined),
+                ),
+          ),
+        )
+      if (!event?.result) return undefined
+      return withKeepID(yield* fromHook(context, event.result), split.keepID)
     })
 
     const due = (context: SessionContext.Loaded, ceiling: number, estimate?: Estimate) => {
@@ -724,9 +788,7 @@ export const layer = Layer.effect(
         },
         background,
       )
-      if (!keepID) return result
-      // A compaction hook may choose its own kept range.
-      return { ...result, metadata: { keepID, ...result.metadata } }
+      return withKeepID(result, keepID)
     })
 
     /**
@@ -1211,6 +1273,10 @@ const heldIndex = (held: Precomputed, context: SessionContext.Loaded) => {
 /** Estimated text a swapped-in summary keeps verbatim: every message from `index` on. */
 const tailTokens = (context: SessionContext.Loaded, index: number) =>
   Token.estimate(context.messages.slice(index).map(SessionRecentText.messageToText).filter(Boolean).join("\n\n"))
+
+/** Keeps the messages from `keepID` on beside the summary, unless a compaction hook chose its own kept range. */
+const withKeepID = (result: Result, keepID: SessionMessage.ID | undefined): Result =>
+  keepID ? { ...result, metadata: { keepID, ...result.metadata } } : result
 
 const tailLimit = (budget: number) => Math.floor(budget * PRECOMPUTED_TAIL_SHARE)
 
