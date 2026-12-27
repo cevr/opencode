@@ -613,7 +613,10 @@ export const layer = Layer.effect(
       const supplied =
         ready && Exit.isFailure(ready)
           ? undefined
-          : yield* suppliedInTime(context, budget).pipe(Effect.onInterrupt(() => Fiber.interrupt(held.fiber)))
+          : yield* suppliedInTime(context, budget).pipe(
+              // Not waited for: writing the summary runs hooks too, and one may ignore the interruption.
+              Effect.onInterrupt(() => Effect.sync(() => held.fiber.interruptUnsafe())),
+            )
       if (supplied) {
         yield* Effect.logInfo("background compaction discarded", {
           sessionID: context.session.id,
@@ -688,7 +691,7 @@ export const layer = Layer.effect(
       const asking = yield* suppliedCheckpoint(context, budget).pipe(Effect.forkIn(scope))
       const answer = yield* Fiber.join(asking).pipe(
         Effect.timeoutOption(SUPPLIED_CHECKPOINT_WAIT),
-        Effect.onInterrupt(() => Fiber.interrupt(asking)),
+        Effect.onInterrupt(() => Effect.sync(() => asking.interruptUnsafe())),
       )
       if (Option.isSome(answer)) return answer.value
       yield* Effect.logWarning("compaction hook did not answer", {

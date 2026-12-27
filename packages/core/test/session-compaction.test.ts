@@ -1866,6 +1866,52 @@ for (const { hook, wait, wins } of [
   )
 }
 
+for (const { stuck, wait, writing } of [
+  { stuck: "the hook", wait: Effect.uninterruptible(Effect.sleep("1 hour")), writing: Effect.void },
+  { stuck: "the held summary", wait: Effect.never, writing: Effect.uninterruptible(Effect.sleep("1 hour")) },
+] as const) {
+  it.effect(`interrupting the wait for a hook's checkpoint ends the compaction when ${stuck} ignores it`, () =>
+    Effect.gen(function* () {
+      requests = []
+      beforeResponse = writing
+      const hooks = yield* PluginHooks.Service
+      const store = yield* SessionStore.Service
+      const compaction = yield* SessionCompaction.Service
+      const sessionID = Session.ID.create()
+      const session = yield* insertSession(sessionID)
+      const history = precomputeHistory()
+      yield* storeMessages(sessionID, history.due)
+      yield* compaction.precompute(Effect.succeed(loaded(session, history.near)))
+      yield* Effect.yieldNow
+      expect(requests).toHaveLength(1)
+
+      const asked = yield* Deferred.make<void>()
+      const hook = yield* hooks.register("session", "compaction", () =>
+        Deferred.succeed(asked, undefined).pipe(Effect.andThen(wait)),
+      )
+      const context = loaded(session, history.due)
+      const running = yield* compaction.compact({ reason: "auto", context }).pipe(Effect.forkChild)
+      yield* Deferred.await(asked)
+      yield* TestClock.adjust("3 seconds")
+      expect(running.pollUnsafe()).toBeUndefined()
+      running.interruptUnsafe()
+      yield* TestClock.adjust(0)
+      const ended = running.pollUnsafe()
+      // Lets whatever ignores the interruption end, whatever the outcome.
+      yield* TestClock.adjust("1 hour")
+      expect(ended && Exit.hasInterrupts(ended)).toBe(true)
+
+      // The held summary went with the interrupted compaction: the next one writes its own.
+      yield* hook.dispose
+      beforeResponse = Effect.void
+      expect(yield* compaction.compact({ reason: "auto", context })).toEqual({ status: "completed" })
+      expect(requests).toHaveLength(2)
+      expect(JSON.stringify(requests[1].messages)).toContain("Third answer")
+      expect((yield* store.context(sessionID)).at(-1)).toMatchObject({ type: "compaction", status: "completed" })
+    }).pipe(Effect.ensuring(Effect.sync(() => (beforeResponse = Effect.void)))),
+  )
+}
+
 it.effect("a swapped-in background summary runs the compaction ended hook once it is recorded", () =>
   Effect.gen(function* () {
     requests = []
