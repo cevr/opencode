@@ -5,6 +5,7 @@ import type { Context } from "@opencode/plugin/effect/plugin"
 import type { SessionHooks } from "@opencode/plugin/effect/session"
 import { Effect, Predicate, Schema } from "effect"
 import { Agent } from "../../agent.js"
+import { CodeModeAgents } from "../../codemode/agents.js"
 import { Config } from "../../config.js"
 import { ExternalAgent } from "../../external-agent.js"
 import { Job } from "../../job.js"
@@ -156,6 +157,16 @@ export const Plugin = {
                 return yield* new ToolFailure({
                   message: `Session ${existing.id} is not a child of the current session`,
                 })
+              // A Code Mode agent() child is closed when its call returns and can't be prompted again; refuse it
+              // before switching its agent or model so a closed child is left as it was.
+              if (
+                existing !== undefined &&
+                (CodeModeAgents.isClosedWorker(existing.id, existing.metadata) ||
+                  CodeModeAgents.isStopping(existing.id))
+              )
+                return yield* new ToolFailure({
+                  message: `Session ${existing.id} is a closed Code Mode agent() child and can't be continued. Start a new subagent instead (omit sessionID).`,
+                })
               const override = input.model === undefined ? undefined : yield* resolveModel(input.model)
               // Continuing with a different agent switches the child, mirroring create semantics
               // where an explicit model wins over the agent's configured model, which wins over the inherited one.
@@ -186,7 +197,7 @@ export const Plugin = {
 
               // A subagent is an independent conversation; don't implicitly inherit persistent reasoning.
               const inherited =
-                parent.model?.providerID === "openai" && parent.model.variant === "persistent"
+                parent.model?.variant === "persistent"
                   ? Model.Ref.make({ id: parent.model.id, providerID: parent.model.providerID })
                   : parent.model
               const model = override ?? agent.model ?? inherited

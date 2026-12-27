@@ -23,6 +23,9 @@ type Item = {
   part: SessionMessageAssistantReasoning | SessionMessageAssistantTool
 }
 
+/** Whether a session is still running, for subagents whose tool call returned while the child works on. */
+type SessionRunning = (sessionID: string) => boolean
+
 /**
  * Summary for an activity group's subtree; permission-blocked tools are left out.
  * With nothing to count yet, a live thought labels it "Thinking…"; a code cell that has called nothing yet leaves it
@@ -37,6 +40,7 @@ export function summarizeActivity(
   closed: boolean,
   activityItem?: ActivityItem,
   width?: number,
+  running: SessionRunning = () => false,
 ) {
   const entries: SessionEntry[] = []
   visitEntries(node.children, (entry) => entries.push(entry))
@@ -59,8 +63,8 @@ export function summarizeActivity(
     return nouns.length > 0 ? [nouns] : []
   })
   const stretch = activityItem !== undefined
-  const summary = activitySummary(items, files.size, closed, notices, width, stretch)
-  const thinking = items.find((item) => item.part.type === "reasoning" && isActive(item, closed))
+  const summary = activitySummary(items, files.size, closed, running, notices, width, stretch)
+  const thinking = items.find((item) => item.part.type === "reasoning" && isActive(item, closed, running))
   if (stretch) return { ...summary, spinner: false }
   const label = summary.label || (thinking ? busyLabel(thinking.part) : "")
   return {
@@ -95,6 +99,7 @@ export function activitySummary(
   items: readonly Item[],
   instructions: number,
   closed = false,
+  running: SessionRunning = () => false,
   notices: readonly (ActivityNoun | readonly ActivityNoun[])[] = [],
   width?: number,
   live = false,
@@ -110,14 +115,14 @@ export function activitySummary(
   items.forEach((item) => {
     if (item.part.type === "reasoning") {
       // Redacted-only reasoning renders nothing, so it isn't a visible thought.
-      if ((live || !isActive(item, closed)) && reasoningContent(item.part)) counts.thought++
+      if ((live || !isActive(item, closed, running)) && reasoningContent(item.part)) counts.thought++
       return
     }
     const calls = cellCalls(item.part)
     if (calls) {
       calls.forEach((call) => count(call.tool))
       // With no nested calls to count, a finished cell counts as itself.
-      if (calls.length === 0 && !isActive(item, closed)) counts.tool++
+      if (calls.length === 0 && !isActive(item, closed, running)) counts.tool++
       return
     }
     count(item.part.name)
@@ -141,7 +146,7 @@ export function activitySummary(
   return {
     label: pieces.map((piece) => piece.text).join(", "),
     pieces,
-    active: items.some((item) => isActive(item, closed)),
+    active: items.some((item) => isActive(item, closed, running)),
   }
 }
 
@@ -185,8 +190,12 @@ function cellCalls(part: SessionMessageAssistantTool) {
   return executeCalls(part.state.metadata?.[name === "execute" ? "toolCalls" : "operations"])
 }
 
-function isActive(item: Item, closed: boolean) {
+function isActive(item: Item, closed: boolean, running: SessionRunning) {
   if (item.part.type === "reasoning")
     return !closed && item.part.time?.completed === undefined && item.message.time.completed === undefined
-  return item.part.state.status === "streaming" || item.part.state.status === "running"
+  if (item.part.state.status === "streaming" || item.part.state.status === "running") return true
+  // A subagent's call completes once the child starts; it stays active while the child session runs.
+  if (item.part.state.status !== "completed" || canonicalToolName(item.part.name) !== "subagent") return false
+  const sessionID = item.part.state.metadata?.sessionID
+  return typeof sessionID === "string" && running(sessionID)
 }

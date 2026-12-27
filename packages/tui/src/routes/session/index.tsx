@@ -638,13 +638,17 @@ export function Session(props: {
   const revealOlderRows = (scrollBy = 0) => {
     const current = hidden()
     if (revealingOlderRows || !scroll || scroll.isDestroyed || scroll.scrollTop > scroll.viewport.height) return false
-    if (current === 0) return prependHistory(scrollBy)
+    // Older rows land on the lines the top of the transcript took, so a full page passes that much less: no line of
+    // theirs goes by unseen.
+    const start = transcriptStart ? transcriptStart.y + transcriptStart.height - scroll.viewport.y : 0
+    const amount = Math.max(scrollBy, Math.min(0, Math.max(0, start) - scroll.viewport.height))
+    if (current === 0) return prependHistory(amount)
     revealingOlderRows = true
     scroll.stickyScroll = false
     pinAbove()
     setHiddenRows(rowsBefore(weights(), current, TRANSCRIPT_BACKFILL_CHUNK))
     afterLayout(() => {
-      scroll.scrollBy(scrollBy)
+      scroll.scrollBy(amount)
       scroll.stickyScroll = !navigationMessage()
       revealingOlderRows = false
     })
@@ -1482,14 +1486,14 @@ export function Session(props: {
       title: "Page up",
       group: "Session",
       palette: undefined,
-      run: () => moveTranscript(-paged().height / 2),
+      run: () => moveTranscript(-paged().height),
     },
     {
       id: "session.page.down",
       title: "Page down",
       group: "Session",
       palette: undefined,
-      run: () => moveTranscript(paged().height / 2),
+      run: () => moveTranscript(paged().height),
     },
     {
       id: "session.line.up",
@@ -1510,14 +1514,14 @@ export function Session(props: {
       title: "Half page up",
       group: "Session",
       palette: undefined,
-      run: () => moveTranscript(-paged().height / 4),
+      run: () => moveTranscript(-paged().height / 2),
     },
     {
       id: "session.half.page.down",
       title: "Half page down",
       group: "Session",
       palette: undefined,
-      run: () => moveTranscript(paged().height / 4),
+      run: () => moveTranscript(paged().height / 2),
     },
   ]
 
@@ -2407,6 +2411,7 @@ function transcriptRowMessageID(row: GapRow) {
 
 function SessionRowView(props: SessionRowViewProps) {
   const plugins = usePlugin()
+  const data = useData()
   const [target, setTarget] = createSignal<BoxRenderable>()
   useEntryAnchor({
     entry: () => (props.row.type === "group" ? undefined : props.row),
@@ -2434,6 +2439,7 @@ function SessionRowView(props: SessionRowViewProps) {
               entry={(entry, images) => <SessionEntryView row={entry} message={props.message} images={images} />}
               images={(tools) => <ToolImages tools={tools()} />}
               gap={rowGap}
+              running={(sessionID) => data.session.status(sessionID) === "running"}
             />
           )}
         </Match>

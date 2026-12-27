@@ -310,12 +310,6 @@ import type {
   ExperimentalArtifactsDeleteOutput,
   ExperimentalArtifactsViewInput,
   ExperimentalArtifactsViewOutput,
-  ExperimentalSecretListInput,
-  ExperimentalSecretListOutput,
-  ExperimentalSecretSetInput,
-  ExperimentalSecretSetOutput,
-  ExperimentalSecretRemoveInput,
-  ExperimentalSecretRemoveOutput,
   ExperimentalJobListInput,
   ExperimentalJobListOutput,
   ExperimentalJobCancelInput,
@@ -359,7 +353,6 @@ import type {
   ExperimentalSpaceUnsubscribeInput,
   ExperimentalSpaceUnsubscribeOutput,
   ExperimentalSpaceResetOutput,
-  ExperimentalLocationScratchOutput,
   ShellListInput,
   ShellListOutput,
   ShellCreateInput,
@@ -2090,49 +2083,6 @@ export function make(options: ClientOptions) {
             requestOptions,
           ),
       },
-      secret: {
-        list: (input?: ExperimentalSecretListInput, requestOptions?: RequestOptions) =>
-          request<{ readonly data: ExperimentalSecretListOutput }>(
-            {
-              method: "GET",
-              path: `/api/experimental/secret`,
-              query: { projectID: input?.["projectID"], scope: input?.["scope"] },
-              successStatus: 200,
-              declaredStatuses: [400, 401, 403],
-              empty: false,
-            },
-            requestOptions,
-          ).then((value) => value.data),
-        set: (input: ExperimentalSecretSetInput, requestOptions?: RequestOptions) =>
-          request<{ readonly data: ExperimentalSecretSetOutput }>(
-            {
-              method: "PUT",
-              path: `/api/experimental/secret`,
-              body: {
-                name: input["name"],
-                value: input["value"],
-                scope: input["scope"],
-                projectID: input["projectID"],
-              },
-              successStatus: 200,
-              declaredStatuses: [400, 401, 403],
-              empty: false,
-            },
-            requestOptions,
-          ).then((value) => value.data),
-        remove: (input: ExperimentalSecretRemoveInput, requestOptions?: RequestOptions) =>
-          request<ExperimentalSecretRemoveOutput>(
-            {
-              method: "DELETE",
-              path: `/api/experimental/secret`,
-              query: { name: input["name"], scope: input["scope"], projectID: input["projectID"] },
-              successStatus: 204,
-              declaredStatuses: [400, 401, 403],
-              empty: true,
-            },
-            requestOptions,
-          ),
-      },
       job: {
         list: (input?: ExperimentalJobListInput, requestOptions?: RequestOptions) =>
           request<{ readonly data: ExperimentalJobListOutput }>(
@@ -2429,19 +2379,6 @@ export function make(options: ClientOptions) {
               successStatus: 204,
               declaredStatuses: [400, 401],
               empty: true,
-            },
-            requestOptions,
-          ),
-      },
-      location: {
-        scratch: (requestOptions?: RequestOptions) =>
-          request<ExperimentalLocationScratchOutput>(
-            {
-              method: "POST",
-              path: `/api/experimental/location/scratch`,
-              successStatus: 200,
-              declaredStatuses: [400, 401, 403, 404, 503],
-              empty: false,
             },
             requestOptions,
           ),

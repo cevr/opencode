@@ -54,6 +54,27 @@ const cancelHook = (
     yield* execution.cancelIdleSubagent(id, stop, { report: caller })
   })
 
+const jobSpec = (
+  jobs: Job.Interface,
+  execution: SessionExecution.Interface,
+  recovery: Recovery,
+  options?: {
+    readonly notificationID?: Job.Background["notificationID"]
+    readonly stopTree?: StopTree
+  },
+) => {
+  const id = recovery.childSessionID
+  return {
+    id,
+    type: "subagent" as const,
+    title: recovery.description,
+    recovery,
+    ...(options?.notificationID === undefined ? {} : { notificationID: options.notificationID }),
+    background: true as const,
+    cancel: cancelHook(jobs, execution, id, options?.stopTree),
+  }
+}
+
 /** Starts a child on a new task: new work, so it ends a stop of the child. */
 export function start(
   jobs: Job.Interface,
@@ -94,15 +115,7 @@ function run(
 ) {
   const id = recovery.childSessionID
   return jobs.start({
-    id,
-    type: "subagent",
-    title: recovery.description,
-    metadata: options?.notificationID === undefined ? {} : undefined,
-    recovery,
-    notificationID: options?.notificationID,
-    background: true,
-    // Only an explicit caller cancel releases the child's claim. A server shutdown
-    // interrupts this job but must leave the child resumable on the next start.
+    ...jobSpec(jobs, execution, recovery, options),
     run: interruptOnCancel(
       jobs,
       execution,
@@ -118,7 +131,6 @@ function run(
         return ""
       }),
     ),
-    cancel: cancelHook(jobs, execution, id, options?.stopTree),
   })
 }
 
@@ -134,19 +146,14 @@ export function rehydrate(
 ) {
   const id = recovery.childSessionID
   return jobs.rehydrate({
-    id,
-    type: "subagent",
-    title: recovery.description,
-    recovery,
+    ...jobSpec(jobs, execution, recovery, options),
     notificationID: options.notificationID,
-    background: true,
     held: true,
     run: interruptOnCancel(
       jobs,
       execution,
       id,
     )(jobs.awaitHeld(id).pipe(Effect.as(""))),
-    cancel: cancelHook(jobs, execution, id, options.stopTree),
   })
 }
 

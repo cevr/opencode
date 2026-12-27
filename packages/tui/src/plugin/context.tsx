@@ -108,7 +108,7 @@ type Registration = {
 type Desired = Pick<Registration, "plugin" | "source" | "target" | "version" | "options"> & { enabled: boolean }
 type Trace = <T>(stage: string, tags: LogTags, task: () => Promise<T>) => Promise<T>
 
-const PluginContext = createContext<Value>()
+export const PluginContext = createContext<Value>()
 
 const noPickerActions = (): readonly RegisteredModelPickerAction[] => []
 // The mounted provider's picker actions. Dialogs render beside the provider, outside its context, so the host's model
@@ -871,4 +871,9 @@ export function usePlugin() {
   const value = useContext(PluginContext)
   if (!value) throw new Error("PluginProvider is missing")
   return value
+}
+
+/** The active plugin context, or none when a component renders outside a PluginProvider. */
+export function useOptionalPlugin() {
+  return useContext(PluginContext)
 }

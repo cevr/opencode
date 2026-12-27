@@ -72,6 +72,9 @@ const HOLD_MIN_MS = 1_000
 const CONTINUE_AFTER_EMPTY_RESPONSE =
   "Your previous response had no visible output. Continue and produce a visible response."
 
+const CONTINUE_AFTER_RELOAD =
+  "The location reloaded while you were working. The user did not stop the turn or reject the tool use. Continue from where you left off without repeating completed work."
+
 const hasVisibleAssistantOutput = (message: SessionMessage.Assistant) =>
   message.content.some((part) => part.type === "tool" || (part.type === "text" && part.text.trim() !== ""))
 
@@ -312,15 +315,6 @@ const layer = Layer.effect(
                   const state = yield* begin
                   const selected = yield* prepareContext(sessionID, state.route)
                   const scope = entering && at._tag !== "Continue" ? promotable : "steer"
-                  // Keep new input (especially attachments) out of the checkpoint's text-only recent history.
-                  if (
-                    pending._tag === "Promote" &&
-                    at._tag !== "Continue" &&
-                    (yield* compaction.resume(sessionID, context.load(selected)))
-                  ) {
-                    mediaLimits.clearSession(sessionID)
-                    return undefined
-                  }
                   // Before the prompt this step delivers, so taking back an interrupted prompt still finds it unanswered.
                   yield* recordStep(
                     sessionID,
@@ -333,13 +327,11 @@ const layer = Layer.effect(
                   const promoted = yield* inbox.promote(sessionID, scope, hooks, at._tag !== "Continue")
                   // A control admitted during context preparation owns this boundary.
                   if (promoted === undefined) return undefined
-                  if (promoted > 0 && !selected.session.parentID && SessionTitle.isUntitled(selected.session))
-                    yield* FiberMap.run(titles, sessionID, title.generate(sessionID), {
-                      onlyIfMissing: true,
-                    })
+                  const untitled =
+                    promoted > 0 && !selected.session.parentID && SessionTitle.isUntitled(selected.session)
                   if (promoted > 0) step = 1
                   // The Step loads its model and history itself, so a routing hold waits there, after delivery.
-                  return { _tag: "Ready" as const, selection: selected, state, reads }
+                  return { _tag: "Ready" as const, selection: selected, state, reads, untitled }
                 }).pipe(
                   Effect.provideService(StepReads.Current, reads),
                   Effect.onExit((exit) => (Exit.isSuccess(exit) && exit.value ? Effect.void : StepReads.close(reads))),
@@ -387,8 +379,13 @@ const layer = Layer.effect(
         hooked = false
         const continuing = yield* Effect.gen(function* () {
           const external = yield* externalOf(next.selection.session, next.selection.agent.id)
-          if (!external) return yield* runStep(next.selection, step, next.state, input.interruption, input.stopReason)
+          const titling = next.untitled
+            ? FiberMap.run(titles, input.sessionID, title.generate(input.sessionID), { onlyIfMissing: true })
+            : Effect.void
+          if (!external)
+            return yield* runStep(next.selection, step, next.state, input.interruption, input.stopReason, titling)
           yield* StepReads.closeCurrent
+          yield* titling
           return yield* runExternal(next.selection, external, next.state)
         }).pipe(Effect.provideService(StepReads.Current, next.reads), Effect.ensuring(StepReads.close(next.reads)))
         // Completed: the next Step routes on its own.
@@ -802,6 +799,8 @@ const layer = Layer.effect(
       state: StepState,
       interruption: DrainInput["interruption"],
       stopReason: DrainInput["stopReason"],
+      /** Starts the session's title, once the Step's model is resolved: an unavailable model fails before any title request. */
+      titling: Effect.Effect<unknown>,
     ) {
       const sessionID = first.session.id
       let assistantMessageID = state.message
@@ -833,6 +832,7 @@ const layer = Layer.effect(
           ...(hold ? { hold } : {}),
         })
       let immediate = false
+      let titled = false
       // Holds the Step until `until` (at least HOLD_MIN_MS away), recorded before the wait so a restart honors it.
       const hold = Effect.fnUntraced(function* (input: {
         readonly agent: Agent.ID
@@ -872,6 +872,8 @@ const layer = Layer.effect(
           })
           continue
         }
+        if (!titled) yield* titling
+        titled = true
         const checked = routed
         const checkedEstimate = SessionCompaction.estimatePrompt(checked)
         // A routing hook's ask to compact first is honored once per Step; a later ask in the Step is ignored.
@@ -922,7 +924,7 @@ const layer = Layer.effect(
         }
         compactedSinceStep = false
         const estimate = loaded === checked ? checkedEstimate : SessionCompaction.estimatePrompt(loaded)
-        yield* compaction.precompute(Effect.succeed(loaded), { estimate })
+        yield* compaction.precompute(Effect.succeed(loaded), estimate)
         const stepLimitReached = loaded.agent.info.steps !== undefined && step >= loaded.agent.info.steps
         const endsTurnTool =
           (yield* flags.enabled("codemode_agents")) &&
@@ -1043,9 +1045,17 @@ const layer = Layer.effect(
             if (!outcome.needsContinuation)
               yield* compaction.precompute(
                 store.context(sessionID).pipe(Effect.map((messages) => ({ ...loaded, messages }))),
-                { idle: outcome.cache },
               )
             return outcome.needsContinuation
+          }),
+          Reloaded: Effect.fn("SessionRunner.continueReload")(function* () {
+            yield* bus.publish(SessionEvent.Synthetic, {
+              sessionID,
+              text: CONTINUE_AFTER_RELOAD,
+              description: "Continuing after reload",
+              metadata: { notice: "reload" },
+            })
+            return true
           }),
           Retry: Effect.fnUntraced(function* (outcome) {
             retryAttempt = outcome.decision.attempt
@@ -1115,7 +1125,9 @@ const layer = Layer.effect(
               recent.length === 3 &&
               recent.every(
                 (message) =>
-                  message.type === "assistant" && message.finish === "stop" && !hasVisibleAssistantOutput(message),
+                  message.type === "assistant" &&
+                  (message.finish === "stop" || message.finish === "tool-calls") &&
+                  !hasVisibleAssistantOutput(message),
               )
             // Fork (report after cancel): an empty reply to a notice (a shell's end, a background result) that came
             // after the model already answered, with no user input since, has nothing to add; the turn ends as it is.
@@ -1209,7 +1221,14 @@ const layer = Layer.effect(
     })
 
     return Service.of({
-      drain: (input) => drain(input).pipe(Effect.annotateSpans("session.id", input.sessionID)),
+      drain: (input) =>
+        drain(input).pipe(
+          // Stopping the Session stops its background summary too, which would otherwise keep retrying the provider.
+          Effect.onInterrupt(() =>
+            input.interruption?.() === "user" ? compaction.cancel(input.sessionID) : Effect.void,
+          ),
+          Effect.annotateSpans("session.id", input.sessionID),
+        ),
     })
   }),
 )

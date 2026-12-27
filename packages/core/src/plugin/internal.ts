@@ -17,7 +17,6 @@ import { Command } from "../command.js"
 import { Config } from "../config.js"
 import { Credential } from "../credential.js"
 import { Database } from "../database/database.js"
-import { EnvSecret } from "../env-secret.js"
 import { aiClient, aiHttpClient } from "../effect/app-node-platform.js"
 import { ConfigAgentPlugin } from "../config/plugin/agent.js"
 import { ConfigCommandPlugin } from "../config/plugin/command.js"
@@ -81,7 +80,6 @@ import { SkillDiscovery } from "../skill/discovery.js"
 import { Watcher } from "../filesystem/watcher.js"
 import { PatchTool } from "../tool/plugin/patch.js"
 import { EditTool } from "../tool/plugin/edit.js"
-import { EnvSecretTool } from "../tool/plugin/env-secret.js"
 import { GlobTool } from "../tool/plugin/glob.js"
 import { GrepTool } from "../tool/plugin/grep.js"
 import { ClassifyTool } from "../tool/plugin/classify.js"
@@ -131,6 +129,7 @@ import { ProviderRefresh } from "./provider/refresh.js"
 import { GatewayDiscoveryPlugin } from "./provider/discovery.js"
 import { DynamicProviderPlugin } from "./provider/dynamic.js"
 import { OpencodePlugin } from "./provider/opencode.js"
+import { ClaudeWebSearch } from "./provider/claude-agent/claude/websearch.js"
 import { WebSearchPlugins } from "./websearch/index.js"
 import { SkillPlugin } from "./skill.js"
 import { McpSkillPlugin } from "./mcp-skill.js"
@@ -151,6 +150,7 @@ const nodes = [
   AppProcess.node,
   BrowserTunnelGateway.node,
   BlobStore.node,
+  ClaudeWebSearch.node,
   CodeModeAgents.node,
   CodeModeRepl.node,
   Provider.node,
@@ -159,7 +159,6 @@ const nodes = [
   Config.node,
   Credential.node,
   Database.node,
-  EnvSecret.node,
   Bus.node,
   Environment.node,
   FileAccess.node,
@@ -168,6 +167,7 @@ const nodes = [
   Flag.node,
   Formatter.node,
   Generate.node,
+  GoalPlugin.locksNode,
   LocationWatcherPolicy.node,
   FileSystem.node,
   FSUtil.node,
@@ -248,7 +248,6 @@ const pre = [
   VerbosityPlugin.Plugin,
   IdentityPlugin.Plugin,
   EditTool.Plugin,
-  EnvSecretTool.Plugin,
   GlobTool.Plugin,
   GrepTool.Plugin,
   ImageGenerateTool.Plugin,
@@ -277,6 +276,11 @@ const pre = [
   WebSearchTool.Plugin,
   WriteTool.Plugin,
   WarmingPlugin.Plugin,
+  // After built-in skill plugins and before external plugins, so plugin `skill.transform` callbacks see disk and MCP
+  // skills while `ConfigPolicyPlugin` in `post` still enforces `skill.use` rules last.
+  ConfigSkillPlugin.CompatibilityPlugin,
+  ConfigSkillPlugin.Plugin,
+  McpSkillPlugin.Plugin,
 ] as const satisfies readonly InternalPlugin[]
 
 const post = [
@@ -293,9 +297,6 @@ const post = [
   ConfigSessionSearchPlugin.Plugin,
   ConfigObservers.snapshot,
   ConfigObservers.toolOutput,
-  ConfigSkillPlugin.CompatibilityPlugin,
-  ConfigSkillPlugin.Plugin,
-  McpSkillPlugin.Plugin,
   ConfigIdentityPlugin.Plugin,
   ConfigProviderPlugin.Plugin,
   // After config's plugin, so the providers it discovers for already carry their configured settings and headers.

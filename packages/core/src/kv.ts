@@ -81,6 +81,12 @@ const scanQuery = PreparedRead.define(
       .limit(sql.placeholder("limit")),
 )
 
+const readValue = Effect.fnUntraced(function* (key: string, value: Option.Option<Value>) {
+  if (Option.isSome(value)) return Option.some(value.value)
+  yield* Effect.logWarning("Invalid JSON in KV entry", { key })
+  return Option.none<Value>()
+})
+
 const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
@@ -89,10 +95,8 @@ const layer = Layer.effect(
       get: Effect.fn("KV.get")(function* (key, options) {
         const row = yield* getQuery(db, "key").get({ key }).pipe(Effect.orDie)
         if (!row) return
-        const value = decode(row.value)
-        if (Option.isSome(value)) return value.value
-        yield* Effect.logWarning("Invalid JSON in KV entry", { key })
-        return options?.onInvalid
+        const value = yield* readValue(key, decode(row.value))
+        return Option.isSome(value) ? value.value : options?.onInvalid
       }),
       set: Effect.fn("KV.set")(function* (key, value) {
         yield* db
@@ -138,12 +142,8 @@ const layer = Layer.effect(
           .pipe(Effect.orDie)
         const entries: Entry[] = []
         for (const row of rows.slice(0, limit)) {
-          const value = decode(row.value)
-          if (Option.isNone(value)) {
-            yield* Effect.logWarning("Invalid JSON in KV entry", { key: row.key })
-            continue
-          }
-          entries.push({ key: row.key, value: value.value })
+          const value = yield* readValue(row.key, decode(row.value))
+          if (Option.isSome(value)) entries.push({ key: row.key, value: value.value })
         }
         if (rows.length <= limit) return { entries }
         return { entries, next: rows[limit - 1].key }

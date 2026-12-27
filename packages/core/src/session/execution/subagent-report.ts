@@ -144,6 +144,19 @@ type PostCommit =
   | { readonly type: "cleanup"; readonly notificationID: SessionMessage.ID }
   | { readonly type: "deliver"; readonly report: Job.SubagentOutboxReport }
 
+const buildReport = (
+  jobState: Job.SubagentReportState,
+  recovery: Extract<Job.Recovery, { kind: "subagent" }>,
+  resolved: { readonly status: Exclude<Job.Status, "running">; readonly body: string },
+  outstanding: ReadonlyArray<SessionBackground.OutstandingItem>,
+): Job.SubagentOutboxReport => ({
+  notificationID: jobState.mode === "background" ? jobState.notificationID : SessionMessage.ID.create(),
+  recovery: { ...recovery, outstanding },
+  status: resolved.status,
+  ...(resolved.status === "completed" ? { output: resolved.body } : { error: resolved.body }),
+  ...(jobState.mode === "background" ? { startedAt: jobState.startedAt } : {}),
+})
+
 export const make = (deps: Deps) => {
   const stopped = deps.stopped ?? (() => Effect.succeed(false))
   const periods = new Map<SessionSchema.ID, Period>()
@@ -223,7 +236,9 @@ export const make = (deps: Deps) => {
         .pipe(Effect.result)
       if (Result.isFailure(assistants)) return { status: "error", body: assistants.failure.message }
       if (assistants.success.length > 0) {
-        return { status: "completed", body: SubagentCompletion.texts(assistants.success) }
+        // Without a start boundary (e.g. a cursorless row restored on restart), avoid replaying the whole session.
+        const selected = startedSeq === undefined ? assistants.success.slice(-1) : assistants.success
+        return { status: "completed", body: SubagentCompletion.texts(selected) }
       }
       if (mode === "background") return { status: "completed", body: SubagentCompletion.NO_TEXT }
       return undefined
@@ -496,13 +511,7 @@ export const make = (deps: Deps) => {
               agent: child.agent ?? "subagent",
               description: child.title ?? "Subagent",
             }
-      const report: Job.SubagentOutboxReport = {
-        notificationID: jobState.mode === "background" ? jobState.notificationID : SessionMessage.ID.create(),
-        recovery: { ...recovery, outstanding: [] },
-        status: resolved.status,
-        ...(resolved.status === "completed" ? { output: resolved.body } : { error: resolved.body }),
-        ...(jobState.mode === "background" ? { startedAt: jobState.startedAt } : {}),
-      }
+      const report = buildReport(jobState, recovery, resolved, [])
       yield* deps.jobs.recordSubagentReport(report)
       held.delete(sessionID)
       yield* deliverReport(report, true, options.poke === undefined ? undefined : { poke: options.poke })
@@ -622,18 +631,15 @@ export const make = (deps: Deps) => {
     // joinEnabled acquires the Session's Location instance; root sessions, non-reporting
     // children, and failed turns whose Location is not already live skip it so a stuck
     // Location cannot deadlock settlement.
-    const join =
-      priorHeld !== undefined
-        ? yield* joinEnabled(initial ?? sessionID)
-        : observedJoin !== undefined
-          ? observedJoin
-          : reportEligible && initial
-            ? shouldHoldOutcome(outcome)
-              ? yield* joinEnabled(initial)
-              : outcome.type === "failed"
-                ? yield* joinEnabled(initial, { requireLive: true })
-                : false
-            : false
+    const resolveJoin = Effect.fnUntraced(function* () {
+      if (priorHeld !== undefined) return yield* joinEnabled(initial ?? sessionID)
+      if (observedJoin !== undefined) return observedJoin
+      if (!reportEligible || !initial) return false
+      if (shouldHoldOutcome(outcome)) return yield* joinEnabled(initial)
+      if (outcome.type === "failed") return yield* joinEnabled(initial, { requireLive: true })
+      return false
+    })
+    const join = yield* resolveJoin()
     if (!join) {
       if (priorHeld) held.delete(sessionID)
       return yield* prepareFork(sessionID, outcome, period, initial)
@@ -744,13 +750,7 @@ export const make = (deps: Deps) => {
                 agent: child.agent ?? "subagent",
                 description: child.title ?? "Subagent",
               }
-        const report: Job.SubagentOutboxReport = {
-          notificationID: jobState.mode === "background" ? jobState.notificationID : SessionMessage.ID.create(),
-          recovery: { ...recovery, outstanding: running },
-          status: resolved.status,
-          ...(resolved.status === "completed" ? { output: resolved.body } : { error: resolved.body }),
-          ...(jobState.mode === "background" ? { startedAt: jobState.startedAt } : {}),
-        }
+        const report = buildReport(jobState, recovery, resolved, running)
         yield* deps.jobs.recordSubagentReport(report)
         // Fork (report after cancel): the parent is given this period's report: a task after it is owed a new one.
         if (seq !== undefined) yield* told.set(sessionID, seq)

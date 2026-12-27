@@ -298,6 +298,31 @@ export const createLocalCapture = Effect.fnUntraced(function* (storagePath: stri
           : Buffer.alloc(0)
       return head.length === 0 ? tail : Buffer.concat([head, tail])
     })
+  const append = (chunk: Uint8Array) =>
+    Effect.callback<void>((resume) => {
+      const target = stream
+      const ready = target.write(chunk)
+      scan(chunk)
+      if (ready || target.destroyed || outputError !== undefined) {
+        resume(Effect.void)
+        return
+      }
+      const off = () => {
+        target.off("drain", done)
+        target.off("error", done)
+        target.off("close", done)
+      }
+      // Wait for the file to drain so a slow destination stops the producer instead of buffering in memory.
+      const done = () => {
+        off()
+        resume(Effect.void)
+      }
+      target.once("drain", done)
+      target.once("error", done)
+      target.once("close", done)
+      return Effect.sync(off)
+    })
+
   return {
     ...store,
     // Before any rotation the store reads the one file as upstream does.
@@ -330,8 +355,7 @@ export const createLocalCapture = Effect.fnUntraced(function* (storagePath: stri
           base = size
           stream = openStream()
         }
-        stream.write(chunk)
-        scan(chunk)
+        yield* append(chunk)
       }),
     dispose: () => Effect.suspend(() => closeStream(stream)),
   }

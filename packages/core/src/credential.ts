@@ -34,6 +34,21 @@ export const Event = Credential.Event
 export const expiring = (value: OAuth, now: number, margin: Duration.Input = Duration.minutes(5)) =>
   value.expires !== 0 && value.expires <= now + Duration.toMillis(margin)
 
+/**
+ * The credential a refused refresh leaves: still selected, so no other account takes over, but unusable until a new
+ * sign-in replaces it.
+ */
+export const invalidated = (credential: OAuth): OAuth => ({
+  ...credential,
+  access: "",
+  refresh: "",
+  expires: 0,
+  metadata: { ...credential.metadata, rejected: true },
+})
+
+/** Whether a refused refresh left this credential unusable; see {@link invalidated}. */
+export const isInvalidated = (value: Value) => value.type === "oauth" && value.metadata?.rejected === true
+
 export class Info extends Schema.Class<Info>("Credential.Info")({
   id: ID,
   integrationID: Integration.ID,
@@ -53,7 +68,7 @@ export interface Interface {
    * refreshes a credential one at a time, and concurrent callers share the running refresh, including its
    * failure. The row is read again under the lock: if `stale` is false, another caller already refreshed it and
    * that row is returned. If the row changes while `refresh` runs, the stored row wins. Resolves undefined when
-   * the credential is gone.
+   * the credential is gone. A caller fails after 30 seconds, but a refresh that answers later is still saved.
    */
   readonly refresh: (
     id: ID,
@@ -146,8 +161,11 @@ const layer = Layer.effect(
     const lock = (id: ID, operation: Effect.Effect<OAuth | undefined, unknown>) =>
       Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
+          // A caller waits at most 30 seconds; the refresh itself keeps running and saves its result.
+          const join = (fiber: Fiber.Fiber<OAuth | undefined, unknown>) =>
+            restore(Fiber.join(fiber).pipe(Effect.timeout("30 seconds")))
           const current = pending.get(id)
-          if (current) return yield* restore(Fiber.join(current))
+          if (current) return yield* join(current)
           // The global scope owns the operation, not the first Session or Location waiting for it.
           // The file lock extends this to other processes sharing the database.
           const fiber = yield* operation.pipe(
@@ -156,7 +174,7 @@ const layer = Layer.effect(
             Effect.forkIn(scope),
           )
           pending.set(id, fiber)
-          return yield* restore(Fiber.join(fiber))
+          return yield* join(fiber)
         }),
       )
 
@@ -171,7 +189,10 @@ const layer = Layer.effect(
               yield* Effect.logInfo("credential refresh skipped", { credentialID: id, reason: "already_refreshed" })
               return current.value
             }
-            const value = yield* input.refresh(current.value).pipe(Effect.timeout("30 seconds"))
+            // Callers stop waiting after 30 seconds, but the refresh runs on: its request may already have reached a
+            // server that rotates refresh tokens, so its result must still be saved. This longer bound only frees the
+            // lock when the token endpoint never answers.
+            const value = yield* input.refresh(current.value).pipe(Effect.timeout("5 minutes"))
             const latest = yield* service.get(id)
             if (latest?.value.type !== "oauth") return undefined
             if (latest.value.access !== current.value.access || latest.value.refresh !== current.value.refresh) {

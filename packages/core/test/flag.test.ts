@@ -38,9 +38,7 @@ const every = (
   ...Record.map(ConfigFlag.registry, () => state),
   todo: { enabled: false, source: "default" },
   codemode_wait: { enabled: false, source: "default" },
-  env_secrets: { enabled: false, source: "default" },
   model_speeds: { enabled: false, source: "default" },
-  idle_compaction: { enabled: false, source: "default" },
   opencode_api: local,
 })
 
@@ -56,7 +54,7 @@ describe("Flag.resolve", () => {
     )
   })
 
-  test.each(["todo", "codemode_wait", "env_secrets", "model_speeds", "idle_compaction"] as const)(
+  test.each(["todo", "codemode_wait", "model_speeds"] as const)(
     "%s is opt-in only: on only when named in OPENCODE_FLAGS or experimental.%s",
     (key) => {
       expect(Flag.resolve({ entries: [], channel: "dev", overrides: "all" })[key]).toEqual({
@@ -151,12 +149,28 @@ describe("Flag.resolve", () => {
     ])
   })
 
-  test("reads experimental from the highest-priority document that sets it, as before", () => {
+  test("reads each experimental flag from the highest-priority document that sets that key", () => {
     const flags = Flag.resolve({
-      entries: [document({ full_codemode: true }), document({ subagent_depth: 2 }), document()],
+      entries: [
+        document({ full_codemode: true, machines: false, artifacts: true }),
+        document({ subagent_depth: 2, todo: true, artifacts: false }),
+        document({}),
+        document(),
+      ],
       channel: "latest",
     })
-    expect([flags.full_codemode.enabled, flags.full_codemode.source]).toEqual([false, "default"])
+    expect(flags.full_codemode).toEqual({ enabled: true, source: "config" })
+    expect(flags.machines).toEqual({ enabled: false, source: "config" })
+    expect(flags.todo).toEqual({ enabled: true, source: "config" })
+    expect(flags.artifacts).toEqual({ enabled: false, source: "config" })
+    expect(flags.media_blob).toEqual({ enabled: false, source: "default" })
+
+    const dev = Flag.resolve({
+      entries: [document({ machines: false }), document({ todo: true })],
+      channel: "dev",
+    })
+    expect(dev.machines).toEqual({ enabled: false, source: "config" })
+    expect(dev.todo).toEqual({ enabled: true, source: "config" })
   })
 
   test("OPENCODE_FLAGS=all turns every flag on, and a -key in the same list still wins", () => {
@@ -199,6 +213,9 @@ describe("Flag.resolve", () => {
     expect(Flag.resolve({ entries: [global, document({ all_flags: false })], channel: "latest" })).toEqual(
       every({ enabled: false, source: "default" }),
     )
+    expect(
+      Flag.resolve({ entries: [document({ full_codemode: false }), document({ all_flags: true })], channel: "latest" }),
+    ).toEqual({ ...every({ enabled: true, source: "config" }), full_codemode: { enabled: false, source: "config" } })
   })
 })
 

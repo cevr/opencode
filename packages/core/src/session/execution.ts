@@ -9,6 +9,7 @@ import { Job } from "../job.js"
 import { Instance } from "../instance/service.js"
 import { KV } from "../kv.js"
 import { SessionBackground } from "./background.js"
+import { SessionCompaction } from "./compaction.js"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import type { StepFailedError } from "./error.js"
 import { SessionDoorbell } from "./doorbell.js"
@@ -367,6 +368,22 @@ export const layer = Layer.effect(
       jobs.onSettled(() => subagentReport.recheckAll()),
       (unsubscribe) => unsubscribe,
     )
+    // Stops the Session's background summary without booting an instance that holds none. Forked, so an interrupt
+    // never waits on an instance still booting, but only after reading the Session: a removal deletes it next.
+    const cancelCompaction = (sessionID: SessionSchema.ID) =>
+      Effect.gen(function* () {
+        const session = yield* store.get(sessionID)
+        if (!session) return
+        yield* Effect.gen(function* () {
+          if (instances.live && !(yield* instances.live(session))) return
+          yield* SessionCompaction.Service.use((compaction) => compaction.cancel(sessionID)).pipe(
+            instances.provide(session),
+          )
+        }).pipe(
+          Effect.ignoreCause({ log: "Warn", message: "Failed to stop background compaction" }),
+          Effect.forkIn(scope),
+        )
+      })
     // Why a Session's execution is being interrupted, read from the coordinator once it exists.
     let interruption: (sessionID: SessionSchema.ID) => InterruptReason | undefined = () => undefined
     // Stops a running execution as a user's stop, silencing its doorbell without resuming control work.
@@ -549,6 +566,8 @@ export const layer = Layer.effect(
           // An interrupted execution starts the successor when it settles. Otherwise the Session
           // was idle, settling or already stopping: poke it so the ring is heard.
           if (resumable) yield* coordinator.poke(sessionID)
+          // A background summary outlives the turn that started it, so stop it even when the Session is idle.
+          yield* cancelCompaction(sessionID)
           return interrupted
         }),
       // New work ends a stop: the mark goes before the run starts, so its period reports as any other.

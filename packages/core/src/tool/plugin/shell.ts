@@ -34,6 +34,7 @@ import { Workspace } from "../../workspace.js"
 import { toolFailure } from "../runtime.js"
 
 export const name = "shell"
+export const CODEMODE_MAX_BYTES = 1024 * 1024 // 1 MiB
 // How long a call the user interrupted waits for its stopped command to exit before settling with the output so far.
 const INTERRUPT_WAIT = "500 millis"
 // How long a foreground command runs before it moves to the background and its call returns its handle (upstream's
@@ -323,8 +324,12 @@ const settledHandle = (ended: Settled): Handle => ({
 })
 
 // Waits for the command to end and reads what it printed.
-const finished = Effect.fnUntraced(function* (shell: Shell.Interface, info: ShellSchema.Info) {
-  const result = yield* shell.result(info)
+const finished = Effect.fnUntraced(function* (
+  shell: Shell.Interface,
+  info: ShellSchema.Info,
+  options?: Shell.ResultOptions,
+) {
+  const result = yield* shell.result(info, options)
   if (!result.capture) return yield* new Shell.NotFoundError({ id: info.id })
   const size = yield* shell.output(info.id, { cursor: Number.MAX_SAFE_INTEGER }).pipe(
     Effect.map((latest) => latest.size),
@@ -336,6 +341,13 @@ const finished = Effect.fnUntraced(function* (shell: Shell.Interface, info: Shel
     size,
   } satisfies Settled
 })
+
+// What a Code Mode script gets of a settled command: output the model-facing cap cut is read again, up to
+// CODEMODE_MAX_BYTES; the call's content and metadata keep the ordinary cap.
+const structured = (shell: Shell.Interface, ended: Settled, codeMode: boolean): Effect.Effect<Settled> =>
+  !codeMode || !ended.truncated
+    ? Effect.succeed(ended)
+    : finished(shell, ended.info, { maxBytes: CODEMODE_MAX_BYTES, maxLines: null }).pipe(Effect.orElseSucceed(() => ended))
 
 // The job that waits on a command for its call (or its session, once backgrounded).
 const startJob = Effect.fnUntraced(function* (
@@ -841,6 +853,8 @@ export const Plugin = {
           )
           // Fork (shell-lost-at-restart): the command of a foreground call marked in flight (ShellInflight), if any.
           let inflight: ShellSchema.ID | undefined
+        // Kept past the exited cap until this call ends, so a script's output can be read again.
+        let retained: ShellSchema.ID | undefined
           return yield* Effect.gen(function* () {
             const workingDirectory = yield* currentWorkingDirectory
             // The same default `Shell.create` gives the hooks, so `prepare` can tell whether one moved it.
@@ -876,6 +890,7 @@ export const Plugin = {
                   ...(background && input.detached === true ? { detached: true } : {}),
                 },
                 waited: !background && !automated,
+                ...(context.codemode ? { retain: true } : {}),
                 toolCall: {
                   sessionID: context.sessionID,
                   assistantMessageID: context.messageID,
@@ -917,6 +932,7 @@ export const Plugin = {
                 )
               }),
             )
+            if (context.codemode) retained = info.id
             yield* context.progress({ shellID: info.id })
 
             if (automated) {
@@ -928,7 +944,11 @@ export const Plugin = {
                 (message): message is string => message !== undefined && message !== "",
               )
               if (output.timeout) return yield* new ToolFailure({ message: messages.join("\n\n") })
-              return { handle: settledHandle(ended), content: messages.map(text) }
+              return {
+                handle: settledHandle(ended),
+                structured: settledHandle(yield* structured(shell, ended, context.codemode === true)),
+                content: messages.map(text),
+              }
             }
 
             const { job, settled } = yield* startJob(jobs, shell, { sessionID: context.sessionID, info })
@@ -1033,6 +1053,7 @@ export const Plugin = {
             const handle = settledHandle(ended)
             return {
               handle,
+              structured: settledHandle(yield* structured(shell, ended, context.codemode === true)),
               content: [text(header(handle, ended.killed ? [ended.killed] : [])), text(ended.output)],
             }
           }).pipe(
@@ -1043,6 +1064,9 @@ export const Plugin = {
                 : Effect.void,
             ),
             Effect.ensuring(listener ? Fiber.interrupt(listener) : Effect.void),
+            Effect.ensuring(
+              Effect.suspend(() => (retained ? shell.release(retained).pipe(Effect.ignore) : Effect.void)),
+            ),
           )
         }),
       )
@@ -1170,8 +1194,8 @@ export const Plugin = {
                 "gen_ai.tool.call.id": context.id,
                 ...(input.background === true ? { "opencode.shell.background": true } : {}),
               }),
-              Effect.map(({ handle, content }) => ({
-                output: handle,
+              Effect.map(({ handle, content, ...rest }) => ({
+                output: "structured" in rest ? rest.structured : handle,
                 content,
                 metadata: {
                   ...handleMetadata(handle),

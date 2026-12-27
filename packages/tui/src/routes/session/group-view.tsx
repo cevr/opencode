@@ -40,6 +40,8 @@ type Renderers = {
    * The first row's previous row is the group's own. Without a rule, 1.
    */
   gap?: (row: GapRow, previous: GapRow) => number
+  // Whether a session is running, so a background subagent's summary stays active while its child works.
+  running?: (sessionID: string) => boolean
 }
 
 type GroupProps = Renderers & {
@@ -234,6 +236,7 @@ function ActivityGroup(props: GroupProps) {
       props.completed,
       ctx.activityItem,
       ctx.width - gutter() - 2,
+      props.running,
     ),
   )
   const richMedia = useRichMedia()

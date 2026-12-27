@@ -512,10 +512,17 @@ test("the wheel, the page keys and the scrollbar's box scroll the folded transcr
   expect(wheel).toBeGreaterThan(0)
   await app.mockMouse.scroll(10, 5, "down")
   await settle()
+  app.mockInput.pressKey("\x1b\x15") // half a page up
+  await settle()
+  const half = shift(bottom, frame(), marker)
+  expect(half).toBeGreaterThan(wheel)
+  app.mockInput.pressKey("\x1b\x04") // half a page down
+  await settle()
+  expect(frame()).toEqual(bottom)
+  // A whole page leaves none of the rows it started from.
   app.mockInput.pressKey("\x1b[5~") // PgUp
   await settle()
-  const page = shift(bottom, frame(), marker)
-  expect(page).toBeGreaterThan(wheel)
+  expect(frame().join("\n")).not.toContain(marker)
   app.mockInput.pressKey("\x1b[6~") // PgDn
   await settle()
   expect(frame()).toEqual(bottom)
@@ -555,9 +562,13 @@ test("the wheel, the page keys and the scrollbar's box scroll the folded transcr
   app.mockInput.pressKey("\x1b[5~") // PgUp
   await settle()
   const paged = frame()
-  // Read off a prompt near the top, which stays on screen as the rows move down a page.
-  const near = `Look into ${firstTopic(up.slice(1).join("\n"))}`
-  expect(shift(up, paged, near)).toBe(page)
+  // A whole page keeps no row on screen, so it is read off the turns' own places: three lines a turn.
+  const place = (rows: string[]) => {
+    const line = rows.findIndex((text, index) => index > 0 && text.includes("Look into topic-"))
+    return Number(firstTopic(rows[line]!)!.slice("topic-".length)) * 3 - line
+  }
+  // The transcript's page: twice its half, which a height of an odd number of lines rounds.
+  expect(Math.abs(place(up) - place(paged) - 2 * half)).toBeLessThanOrEqual(1)
   app.mockInput.pressKey("\x1b[5~") // PgUp
   await settle()
   app.mockInput.pressKey("\x1b[6~") // PgDn

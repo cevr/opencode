@@ -23,7 +23,7 @@ mod scroll;
 
 pub use filtered::{filtered_files_view, filtered_files_view_with_pick};
 pub use scroll::{attach_tree_width, page_tree, tree_scroll, tree_scroll_tls_bytes, tree_width_bits, tree_width_generation};
-pub(crate) use scroll::retain_tree_state;
+pub(crate) use scroll::{retain_tree_state, sync_tree_reveal};
 
 const TREE_ROW_H: f32 = chrome::ROW_H;
 
@@ -67,35 +67,39 @@ fn on_filter_key(host: &mut dyn FilesHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
         || (opencode_ui::popover::nav_step_tx(ev, false, tx).is_some() && crate::key_files(host, ev, tx))
 }
 
-fn on_tree_row_press(host: &mut dyn FilesHost, id: &str, is_dir: bool, tx: &mut Tx) {
+fn on_tree_row_press(host: &mut dyn FilesHost, sid: &str, id: &str, is_dir: bool, tx: &mut Tx) {
     tx.instant();
     if is_dir {
-        ops::toggle_workspace_dir(host, id);
+        ops::toggle_workspace_dir_in(host, sid, id);
     } else {
-        ops::open_workspace_file_or_page(host, id, true, tx);
+        ops::open_workspace_file_or_page_in(host, sid, id, true, tx);
     }
 }
 
 /// Desktop's `OpenInAppMenuItemsV2`: "Open in" over each app with its mark (the current one
-/// checked, from the toolbar), then Copy path.
+/// checked, from the toolbar), then Copy path. When local opening is unavailable (remote servers
+/// or `wasm32`), only Copy path is shown so no local app scan or empty group appears.
 pub(crate) fn open_in_menu(host: &dyn FilesHost, with_current: bool) -> Menu {
+    let copy = Item::new("copy", opencode_i18n::t!("plugin.file.open.copyPath")).weak_icon(&ic::COPY);
+    // menu-v2 content is at least 160 pt wide (`menu.css`).
+    if !host.can_open_in() {
+        return Menu::new(opencode_i18n::t!("plugin.file.view.actions"))
+            .min_width(160.0)
+            .item(copy);
+    }
     let apps = host
         .open_in_menu_options(with_current)
         .into_iter()
         .map(|opt| Item::new(opt.item_id, opt.label).app_icon(opt.icon).checked(opt.checked));
-    // menu-v2 content is at least 160 pt wide (`menu.css`).
     Menu::new(opencode_i18n::t!("plugin.file.open.in"))
         .min_width(160.0)
         .group(opencode_i18n::t!("plugin.file.open.in"))
         .items(apps)
         .separator()
-        .item(Item::new("copy", opencode_i18n::t!("plugin.file.open.copyPath")).weak_icon(&ic::COPY))
+        .item(copy)
 }
 
 fn open_tree_context_menu(host: &mut dyn FilesHost, rel: &str, press: PointerPress, tx: &mut Tx) {
-    if !host.can_open_in() {
-        return;
-    }
     let menu = open_in_menu(host, false);
     let rel = rel.to_owned();
     tx.instant();
@@ -302,6 +306,10 @@ fn render_tree_row(
         chrome::PIERRE,
     )
     .position_in_set(pos, size);
+    let r = match status {
+        Some(st) => r.label(format!("{}, {}", node.name, chrome::status_label(st))),
+        None => r,
+    };
     let r = attach_pick(r, Rc::clone(&id), is_dir);
     let r = r.children(status.map(|st| chrome::change_letter(ctx.pal, st).ml(6.0)));
     attach_ctx(r, id)
@@ -324,14 +332,16 @@ struct TreeRowState {
     pal: Pal,
 }
 
-fn attach_default_tree_pick<H: FilesHost + 'static>(r: El, id: Rc<str>, is_dir: bool) -> El {
+fn attach_default_tree_pick<H: FilesHost + 'static>(r: El, sid: &str, id: Rc<str>, is_dir: bool) -> El {
+    let sid_press = sid.to_owned();
     let id_dbl = Rc::clone(&id);
-    let r = r.on_press(move |s: &mut H, tx: &mut Tx| on_tree_row_press(s, &id, is_dir, tx));
+    let r = r.on_press(move |s: &mut H, tx: &mut Tx| on_tree_row_press(s, &sid_press, &id, is_dir, tx));
     if is_dir {
         return r;
     }
+    let sid_dbl = sid.to_owned();
     r.on_double_press(move |s: &mut H, tx: &mut Tx| {
-        ops::open_workspace_file_or_page(s, &id_dbl, false, tx);
+        ops::open_workspace_file_or_page_in(s, &sid_dbl, &id_dbl, false, tx);
     })
 }
 
@@ -340,7 +350,7 @@ fn build_tree_row_at(
     s: &dyn FilesHost,
     st: &TreeRowState,
     i: usize,
-    attach_default_pick: fn(El, Rc<str>, bool) -> El,
+    attach_default_pick: fn(El, &str, Rc<str>, bool) -> El,
     attach_ctx: fn(El, Rc<str>) -> El,
 ) -> El {
     let ctx = TreeRowCtx {
@@ -359,7 +369,7 @@ fn build_tree_row_at(
             if !is_dir && let Some(attach) = &st.pick {
                 return attach(r, id.to_string());
             }
-            attach_default_pick(r, id, is_dir)
+            attach_default_pick(r, &st.sid, id, is_dir)
         },
         attach_ctx,
     )
@@ -439,6 +449,7 @@ fn workspace_tree_view_inner(
     session_id: &str,
     args: TreeViewArgs<'_>,
 ) -> El {
+    scroll::mark_tree_reveal_ready("files-tree", session_id, |path| args.ws.tree.contains(path));
     let PreparedTree { visible_indices, version, sibling_pos } = prepare_tree_view(args.ws);
     let idx_keys = Rc::clone(&visible_indices);
     let state = TreeRowState {
@@ -587,7 +598,7 @@ fn tree_key(host: &mut dyn FilesHost, sid: &str, ev: &KeyEvent, tx: &mut Tx) -> 
         }
     };
     match action {
-        TreeAction::Toggle => ops::toggle_workspace_dir(host, &id),
+        TreeAction::Toggle => ops::toggle_workspace_dir_in(host, sid, &id),
         TreeAction::Focus(key) => tx.focus(key, true),
     }
     true

@@ -253,7 +253,11 @@ const cached = Effect.fnUntraced(function* (
     for (const batch of DatabaseBatch.batches(ids, 1)) fresh.push(...(yield* changed(db, sessionID, batch)))
     const now = yield* probe(db)
     if (now.version === kept.version && now.installed) {
-      const unique = [...new Map(fresh.map((row) => [row.id, row])).values()].sort((a, b) => a.seq - b.seq)
+      const found = [...new Map(fresh.map((row) => [row.id, row])).values()].sort((a, b) => a.seq - b.seq)
+      // As the uncached read, nothing before `start` is decoded: a changed row there may not decode, and is not asked
+      // for. The kept window then starts here, and a read from further back decodes the session again.
+      const unique = found.filter((row) => row.seq >= from)
+      const raised = found.some((row) => row.seq < from && row.seq >= kept.from)
       const decoded = yield* decode(unique)
       // The store first, in the read's transaction, then memory with no step between: a rollback of the store shows
       // as a mark this session does not hold.
@@ -269,6 +273,10 @@ const cached = Effect.fnUntraced(function* (
       for (const [index, entry] of decoded.entries()) {
         const row = unique[index]!
         if (row.seq >= kept.from) rows.set(row.id, { id: row.id, entry })
+      }
+      if (owner && raised) {
+        kept.from = from
+        for (const [id, row] of rows) if (row.entry.seq < from) rows.delete(id)
       }
       if (owner) {
         cache.rows += rows.size - size
