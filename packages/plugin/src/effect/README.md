@@ -160,6 +160,33 @@ or restart; `experimental.compaction.ended` (`{ sessionID, agent, reason, model 
 is recorded, before the Session continues, and not for one that fails or is interrupted. A failure in either is logged
 and changes nothing else.
 
+An `experimental.search.index` hook decides what the session search index holds, and so all that a search can match,
+rank, count, quote or page by. It runs for each text about to be indexed: a session's title, a user's message, an
+assistant's text, a compaction's summary, a tool call, and a user's own shell turn, whose `input` and `output` come apart
+and whole. Change the texts, `""` for none, or set `withhold` to keep the whole part out:
+
+```ts
+yield *
+  ctx.session.hook(
+    "experimental.search.index",
+    ({ part }) =>
+      Effect.sync(() => {
+        if (part.type === "tool" || part.type === "shell") {
+          if (part.input.includes(".env")) part.output = ""
+        }
+      }),
+    { version: "1" },
+  )
+```
+
+There is one index for every session of the database, so the hook decides for all of them, whichever location registered
+it; decide by the text, never by who searches. A hook that fails, returns a value, leaves a wrong type or takes over five
+seconds keeps its part out, and the host logs the first such failure. Change `version` whenever the same text could be
+decided otherwise: the index is then emptied, what it held is overwritten in the database file, and it is built again,
+with searches `partial` meanwhile. The index remembers which plugins decide. While one is missing, new and changed text
+stays out and searches stay `partial`, since it may only have failed to load; register the hook every time the plugin
+starts, because a start without it makes the index forget the plugin and take all text again.
+
 ## Reloading A Domain
 
 When data captured by a transform changes, reload the affected domain:

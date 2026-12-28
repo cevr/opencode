@@ -3,6 +3,7 @@ export * as SessionSearchBuild from "./search-build.js"
 import { Cause, Clock, Context, Effect, Exit, Latch, Layer } from "effect"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { Database } from "../database/database.js"
+import { SessionSearchGate } from "./search-gate.js"
 import { SessionSearchIndex } from "./search-index.js"
 
 export interface Interface {
@@ -37,12 +38,14 @@ export const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const db = (yield* Database.Service).db
+    const gate = yield* SessionSearchGate.Service
     const started = yield* Latch.make()
     const chunk = (options?: { readonly limit?: number; readonly skip?: boolean }) =>
       retryOnBusy(
         Effect.gen(function* () {
           const now = yield* Clock.currentTimeMillis
           const result = yield* SessionSearchIndex.buildChunk(db, options)
+          yield* gate.drain
           return { ...result, ms: (yield* Clock.currentTimeMillis) - now }
         }),
       )
@@ -88,14 +91,15 @@ export const layer = Layer.effect(
       }
     })
 
-    const run = Effect.gen(function* () {
-      yield* started.await
-      const ensured = yield* retryOnBusy(SessionSearchIndex.ensure(db))
+    const index = Effect.gen(function* () {
+      const ensured = yield* retryOnBusy(gate.ensure)
       if (ensured.status === "unsupported") {
         yield* Effect.logWarning("session search is not supported by this SQLite", { reason: ensured.reason })
         return
       }
-      if (ensured.status !== "ready" || ensured.state.status === "done") return
+      if (ensured.status !== "ready") return
+      yield* retryOnBusy(gate.erase)
+      if (ensured.state.status === "done") return yield* gate.drain
       if (ensured.state.status === "failed") yield* retryOnBusy(SessionSearchIndex.retry(db))
       yield* build
     }).pipe(
@@ -104,6 +108,9 @@ export const layer = Layer.effect(
         (cause) => Effect.logError("session search build stopped", { cause }),
       ),
     )
+    const run = gate
+      .follow(Effect.suspend(() => (started.isOpen() ? index : gate.erase)))
+      .pipe(Effect.andThen(started.await), Effect.andThen(gate.activated), Effect.andThen(index))
 
     return Service.of({ run, start: started.open })
   }),
@@ -112,5 +119,5 @@ export const layer = Layer.effect(
 export const node = makeGlobalNode({
   service: Service,
   layer,
-  deps: [Database.node],
+  deps: [Database.node, SessionSearchGate.node],
 })

@@ -7,6 +7,7 @@ import { isSqlError } from "effect/sql/SqlError"
 import type { Database } from "../database/database.js"
 import { KVTable } from "../kv/sql.js"
 import { SessionMessage } from "./message.js"
+import { SessionSearchGateSql } from "./search-gate-sql.js"
 
 /**
  * A full-text index of session titles and message text that SQLite maintains itself. Triggers on the source tables
@@ -101,6 +102,8 @@ export const State = Schema.Struct({
   error: Schema.optional(Schema.String),
   /** An upgrade in place reindexes only these message types; the others keep their entries. */
   upgrade: Schema.optional(Schema.Array(Schema.String)),
+  /** Set while plugins decide what the index holds. */
+  gate: Schema.optional(SessionSearchGateSql.Gate),
 })
 export type State = typeof State.Type
 
@@ -112,9 +115,11 @@ type Ensured =
 /**
  * Creates the index and its triggers, or recreates them when the version is older or an object is gone, and starts a
  * build. An index from a newer version is left alone so two versions sharing a database don't keep rebuilding it.
+ * `regate` gives the gate the index is to have, from the one it has: another than that one empties the index.
  */
 export const ensure = Effect.fn("SessionSearchIndex.ensure")(function* (
   db: DatabaseService,
+  regate: (gate: State["gate"]) => State["gate"] = (gate) => gate,
 ): Effect.fn.Return<Ensured> {
   const objects = yield* db
     .all<{
@@ -128,8 +133,11 @@ export const ensure = Effect.fn("SessionSearchIndex.ensure")(function* (
   if (unsupported) return { status: "unsupported", reason: unsupported }
   const before = yield* readState(db).pipe(Effect.orDie)
   if (before && before.version > Version) return { status: "newer" }
-  if (current(before) && expected(before.layout).every((name) => names.has(name)))
-    return { status: "ready", state: before }
+  const intact = (state: State, present: ReadonlySet<string>) =>
+    regate(state.gate) === state.gate &&
+    present.has(SessionSearchGateSql.Queue) === (state.gate !== undefined) &&
+    expected(state.layout, state.gate).every((name) => present.has(name))
+  if (current(before) && intact(before, names)) return { status: "ready", state: before }
   // An index this version built keeps its layout while this SQLite can still create it.
   const kept =
     (current(before) || upgradable(before)) && (yield* creatable(db, before.layout)) === undefined
@@ -148,15 +156,24 @@ export const ensure = Effect.fn("SessionSearchIndex.ensure")(function* (
           (row) => row.name,
         ),
       )
-      if (state && current(state) && state.layout === layout && expected(layout).every((name) => present.has(name)))
+      if (state && current(state) && state.layout === layout && intact(state, present))
         return { status: "ready", state } as const
       // An older index with the same tables keeps its rows, which answer searches until the build reaches them. Once it
       // was complete, only the message types whose text changed since are reindexed.
-      const inPlace = upgradable(state) && state.layout === layout && Tables.every((name) => present.has(name))
+      const held = current(state) || upgradable(state) ? state.gate : undefined
+      const wanted = regate(held)
+      const inPlace =
+        upgradable(state) &&
+        state.layout === layout &&
+        Tables.every((name) => present.has(name)) &&
+        wanted === held &&
+        present.has(SessionSearchGateSql.Queue) === (held !== undefined)
+      const gate =
+        wanted && !inPlace ? { ...wanted, epoch: (held?.epoch ?? 0) + 1, erased: present.size === 0 } : wanted
       if (inPlace) {
         yield* unlink(db)
-        yield* link(db, layout)
-      } else yield* reset(db, layout)
+        yield* link(db, layout, gate)
+      } else yield* reset(db, layout, gate)
       const upgrade = inPlace && state.status === "done" ? changedSince(state.version) : undefined
       const next: State = {
         version: Version,
@@ -167,6 +184,7 @@ export const ensure = Effect.fn("SessionSearchIndex.ensure")(function* (
         total: yield* total(db, upgrade !== undefined),
         skipped: 0,
         ...(upgrade ? { upgrade } : {}),
+        ...(gate ? { gate } : {}),
       }
       yield* writeState(db, next)
       return { status: "ready", state: next } as const
@@ -189,6 +207,7 @@ export const buildChunk = Effect.fn("SessionSearchIndex.buildChunk")(function* (
     Effect.gen(function* () {
       const state = yield* readState(db)
       if (!current(state) || state.status !== "building") return { done: true }
+      const write = state.gate ? queueBatch : reindexBatch
       const counted = (visited: number) =>
         options.skip
           ? { processed: state.processed + visited, skipped: state.skipped + visited }
@@ -201,7 +220,7 @@ export const buildChunk = Effect.fn("SessionSearchIndex.buildChunk")(function* (
         )
         const last = rows.at(-1)?.id
         if (rows.length > 0 && !options.skip)
-          yield* reindexBatch(
+          yield* write(
             db,
             state.layout,
             rows.map((row) => ({ id: row.id, session: row.id })),
@@ -230,7 +249,7 @@ export const buildChunk = Effect.fn("SessionSearchIndex.buildChunk")(function* (
       const picked = budget(candidates)
       const last = picked.at(-1)?.id
       const indexed = picked.filter((row) => row.indexed === 1)
-      if (indexed.length > 0 && !options.skip) yield* reindexBatch(db, state.layout, indexed)
+      if (indexed.length > 0 && !options.skip) yield* write(db, state.layout, indexed)
       const done = last === undefined || (candidates.length < limit && picked.length === candidates.length)
       yield* writeState(db, { ...state, ...counted(picked.length), ...(done ? { status: "done" } : { after: last }) })
       return { done }
@@ -277,7 +296,8 @@ const Columns = "title, summary, user_text, assistant_text"
 const Tokenizer = "tokenize='porter unicode61 remove_diacritics 2'"
 const IndexedTypes = Object.entries(MessageTypes).flatMap(([type, indexed]) => (indexed ? [type] : []))
 /** An SQL list of message types; empty matches none. */
-const quoted = (types: ReadonlyArray<string>) => (types.length > 0 ? types.map((type) => `'${type}'`).join(", ") : "NULL")
+const quoted = (types: ReadonlyArray<string>) =>
+  types.length > 0 ? types.map((type) => `'${type}'`).join(", ") : "NULL"
 const Indexed = quoted(IndexedTypes)
 
 /**
@@ -386,7 +406,7 @@ const remove = (layout: Layout, id: string) =>
 
 // Compact inserts a document row per existing source, even one without text, so the index row can be written from one
 // view read. Each read filters by `source.source_id` so SQLite pushes it into both arms of `session_search_source`.
-const reindex = (layout: Layout, id: string, session: string) =>
+const reindexNow = (layout: Layout, id: string, session: string) =>
   layout === "compact"
     ? `${remove("compact", id)}
        INSERT INTO session_search_document (source_id, session_id) VALUES (${id}, ${session});
@@ -399,7 +419,13 @@ const reindex = (layout: Layout, id: string, session: string) =>
          SELECT source_id, session_id, ${Columns} FROM session_search_source WHERE source_id = ${id};`
 
 /** A streaming assistant or a running shell is not indexed until it finishes, so it keeps its last finished text meanwhile. */
-const sourceTriggers = (layout: Layout) => ({
+const sourceTriggers = (layout: Layout, gate: State["gate"]) => ({
+  ...sourceWrites(layout, gate ? queueNow : reindexNow),
+  ...SessionSearchGateSql.triggers(gate !== undefined),
+})
+/** What a gated index's triggers do instead of {@link reindexNow}: the source has no entry until it is decided. */
+const queueNow = (layout: Layout, id: string) => `${remove(layout, id)}\n${SessionSearchGateSql.queue(id)}`
+const sourceWrites = (layout: Layout, reindex: typeof reindexNow) => ({
   session_search_message_insert: `AFTER INSERT ON session_message WHEN NEW.type IN (${Indexed}) AND ${finished("NEW")} BEGIN ${reindex(layout, "NEW.id", "NEW.session_id")} END`,
   session_search_message_update: `AFTER UPDATE OF type, data ON session_message WHEN (NEW.type IN (${Indexed}) AND ${finished("NEW")}) OR (OLD.type IN (${Indexed}) AND NEW.type NOT IN (${Indexed})) BEGIN ${reindex(layout, "NEW.id", "NEW.session_id")} END`,
   session_search_message_delete: `AFTER DELETE ON session_message WHEN OLD.type IN (${Indexed}) BEGIN ${remove(layout, "OLD.id")} END`,
@@ -439,18 +465,19 @@ const Layouts = {
 } satisfies Record<Layout, { document: string; triggers: Record<string, string> }>
 
 const Tables = ["session_search", "session_search_document"]
-const expected = (layout: Layout) => [
+const expected = (layout: Layout, gate: State["gate"]) => [
   ...Tables,
   "session_search_source",
-  ...Object.keys(sourceTriggers(layout)),
+  ...Object.keys(sourceTriggers(layout, gate)),
   ...Object.keys(Layouts[layout].triggers),
+  ...(gate ? SessionSearchGateSql.Objects : []),
 ]
 
 /**
  * Bulk-reindexes a batch of sources using bound `IN (?, ...)` lists (not subqueries) on `source.source_id`, so SQLite
  * pushes `id = ?` into both arms of `session_search_source` on SQLite < 3.46 as well.
  */
-const reindexBatch = Effect.fnUntraced(function* (
+export const reindexBatch = Effect.fnUntraced(function* (
   db: DatabaseService,
   layout: Layout,
   rows: ReadonlyArray<{ readonly id: string; readonly session: string }>,
@@ -488,12 +515,27 @@ const reindexBatch = Effect.fnUntraced(function* (
   }
 })
 
-const reset = Effect.fnUntraced(function* (db: DatabaseService, layout: Layout) {
+/** A gated build's {@link reindexBatch}: drops the batch's entries and queues it. */
+const queueBatch: typeof reindexBatch = Effect.fnUntraced(function* (db, layout, rows) {
+  const ids = SessionSearchGateSql.list(rows.map((row) => row.id))
+  if (layout === "compact")
+    yield* db.run(sql`
+      DELETE FROM session_search WHERE rowid IN (SELECT id FROM session_search_document WHERE source_id IN (${ids}))
+    `)
+  yield* db.run(sql`DELETE FROM session_search_document WHERE source_id IN (${ids})`)
+  yield* SessionSearchGateSql.queueBatch(
+    db,
+    rows.map((row) => row.id),
+  )
+})
+
+const reset = Effect.fnUntraced(function* (db: DatabaseService, layout: Layout, gate: State["gate"]) {
   yield* unlink(db)
   for (const name of Tables) yield* db.run(`DROP TABLE IF EXISTS ${name}`)
+  yield* SessionSearchGateSql.reset(db, gate !== undefined)
   yield* db.run(Layouts[layout].document)
   yield* db.run(fts("session_search", layout))
-  yield* link(db, layout)
+  yield* link(db, layout, gate)
 })
 
 /** Drops the view and every search trigger. */
@@ -505,9 +547,9 @@ const unlink = Effect.fnUntraced(function* (db: DatabaseService) {
   yield* db.run("DROP VIEW IF EXISTS session_search_source")
 })
 
-const link = Effect.fnUntraced(function* (db: DatabaseService, layout: Layout) {
-  yield* db.run(SourceView)
-  for (const [name, body] of Object.entries({ ...Layouts[layout].triggers, ...sourceTriggers(layout) }))
+const link = Effect.fnUntraced(function* (db: DatabaseService, layout: Layout, gate: State["gate"]) {
+  yield* db.run(gate ? SessionSearchGateSql.view(SourceView) : SourceView)
+  for (const [name, body] of Object.entries({ ...Layouts[layout].triggers, ...sourceTriggers(layout, gate) }))
     yield* db.run(`CREATE TRIGGER ${name} ${body}`)
 })
 
@@ -526,7 +568,7 @@ const total = (db: DatabaseService, messagesOnly = false) =>
  * Batches read, then write. A deferred transaction that has read gets SQLITE_BUSY at once when it needs the write lock
  * while another connection writes, skipping busy_timeout; IMMEDIATE takes the lock up front and waits instead.
  */
-const immediate = <A, E>(db: DatabaseService, effect: Effect.Effect<A, E>) =>
+export const immediate = <A, E>(db: DatabaseService, effect: Effect.Effect<A, E>) =>
   db.transaction(() => effect, { behavior: "immediate" }).pipe(Effect.orDie)
 
 /** The triggers read sources with the JSON functions, and the index must open. Returns why not, if not. */
@@ -636,7 +678,7 @@ const writeState = (db: DatabaseService, state: State) => {
     .run()
 }
 
-const update = (db: DatabaseService, change: (state: State) => State | undefined) =>
+export const update = (db: DatabaseService, change: (state: State) => State | undefined) =>
   immediate(
     db,
     Effect.gen(function* () {

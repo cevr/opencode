@@ -171,7 +171,7 @@ const answers = (root: string, secret: string) =>
     for (const query of QUERIES)
       for (const scope of SCOPES)
         for (let offset: number | null | undefined = 0; offset != null; ) {
-          const page = yield* search({ ...scope, query, offset }).pipe(
+          const page: Effect.Success<ReturnType<typeof search>> = yield* search({ ...scope, query, offset }).pipe(
             Effect.repeat({ until: (page) => page.partial !== true }),
           )
           pages.push({ query, scope, offset, page })

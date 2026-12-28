@@ -28,6 +28,7 @@ import { Mcp } from "../mcp/index.js"
 import { Session } from "../session.js"
 import { InstructionEntry } from "../session/instruction-entry.js"
 import { SessionTitle } from "../session/title.js"
+import { SessionSearchGate } from "../session/search-gate.js"
 import { SessionAdmission } from "../session/admission.js"
 import { PersistentPty } from "../persistent-pty.js"
 import { Provider } from "../provider.js"
@@ -86,6 +87,7 @@ export const makeFactory = Effect.fn("PluginHost.makeFactory")(function* (plugin
   const generateText = (input: Generate.TextInput) => generate.text(input).pipe(Effect.map((text) => ({ text })))
   const permission = yield* Permission.Service
   const hooks = yield* PluginHooks.Service
+  const searchGate = yield* SessionSearchGate.Service
   const pushList = yield* PushList.Service
   const pushSender = yield* PushSender.Service
   const sessions = yield* Session.Service
@@ -824,6 +826,18 @@ export const makeFactory = Effect.fn("PluginHost.makeFactory")(function* (plugin
       }) as Plugin.Context["event"]["subscribe"],
     },
     storage: storage(kv, pluginID),
+    session: {
+      ...baseContext.session,
+      // This hook answers for the one index every location shares, and the index remembers it by its plugin.
+      hook: (name, callback, options) =>
+        name === SessionSearchGate.Hook
+          ? searchGate.register({
+              plugin: pluginID,
+              version: options?.version,
+              callback: callback as Parameters<typeof searchGate.register>[0]["callback"],
+            })
+          : hooks.register("session", name, callback, options),
+    },
   })
 })
 
@@ -859,6 +873,7 @@ export const requirements = LayerNode.group([
   Generate.node,
   Permission.node,
   PluginHooks.node,
+  SessionSearchGate.node,
   Session.node,
   InstructionEntry.node,
   PersistentPty.node,

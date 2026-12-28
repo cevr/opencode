@@ -41,6 +41,7 @@ import { Provider } from "@opencode/core/provider"
 import { PushList } from "@opencode/core/push/list"
 import { PushSender } from "@opencode/core/push/sender"
 import { Session } from "@opencode/core/session"
+import { SessionSearchGate } from "@opencode/core/session/search-gate"
 import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { SharedCache } from "@opencode/core/shared-cache"
@@ -167,6 +168,7 @@ export const makePluginTestLayer = (
       LocationServiceMap.node,
       Permission.node,
       PluginHooks.node,
+      SessionSearchGate.node,
       PushList.node,
       PushSender.node,
       Reference.node,

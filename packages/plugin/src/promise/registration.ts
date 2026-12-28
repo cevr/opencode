@@ -1,3 +1,5 @@
+import type { SessionSearchIndexing } from "../search-index.js"
+
 export interface Registration {
   readonly dispose: () => Promise<void>
 }
@@ -5,6 +7,8 @@ export interface Registration {
 export interface ModelHookOptions {
   /** Limits the hook to one provider. Unscoped hooks apply to every provider. */
   readonly providerID?: string
+  /** Names what an `experimental.search.index` hook decides (see {@link SessionSearchIndexing}). Others ignore it. */
+  readonly version?: string
 }
 
 export type Hooks<Spec> = <Name extends keyof Spec>(
@@ -15,7 +19,7 @@ export type Hooks<Spec> = <Name extends keyof Spec>(
 export type ModelHooks<Spec> = <Name extends keyof Spec>(
   name: Name,
   callback: (input: Spec[Name]) => Promise<void> | void,
-  options?: Spec[Name] extends { readonly model: unknown } ? ModelHookOptions : never,
+  options?: Spec[Name] extends { readonly model: unknown } | SessionSearchIndexing ? ModelHookOptions : never,
 ) => Promise<Registration>
 
 export type Transform<Input> = (callback: (input: Input) => void) => Promise<Registration>

@@ -306,7 +306,10 @@ describe("experimental.search.index", () => {
 
   it.live("answers as an index without a hook does when the hook changes nothing", () =>
     Effect.gen(function* () {
-      const plain = yield* start(yield* database, [], answers, { secret: RARE })
+      const file = yield* database
+      const plain = yield* start(file, [], answers, { secret: RARE })
+      // Without a hook the index has no table, trigger or work beyond its own (its SQL is pinned elsewhere).
+      expect(Object.keys(stored(file)).filter((name) => /queue|decided|staged/.test(name))).toEqual([])
       const gated = yield* start(yield* database, [{ plugin: "watch", rule: () => {} }], answers, { secret: RARE })
       expect(gated).toBe(plain)
     }),

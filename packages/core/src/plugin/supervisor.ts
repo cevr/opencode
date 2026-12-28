@@ -11,6 +11,7 @@ import { InstancePlugins } from "./instance.js"
 import { PluginInternal } from "./internal.js"
 import { PluginModule } from "./module.js"
 import { SdkPlugins } from "./sdk.js"
+import { SessionSearchGate } from "../session/search-gate.js"
 import { PluginUpdate } from "./update.js"
 import { Watcher } from "../filesystem/watcher.js"
 
@@ -129,6 +130,7 @@ export const layer = Layer.effectDiscard(
     const internal = yield* PluginInternal.list()
     let release: Effect.Effect<void> | undefined = yield* registry.hold()
     yield* Effect.addFinalizer(() => release ?? Effect.void)
+    const activated = yield* (yield* SessionSearchGate.Service).activating
     // Built-ins capture services from this layer; unload them before those services close.
     yield* Effect.addFinalizer(registry.close)
     let packages = new Set<string>()
@@ -263,6 +265,7 @@ export const layer = Layer.effectDiscard(
         Effect.gen(function* () {
           yield* activate().pipe(Effect.catchCause((cause) => Effect.logError("failed to reload plugins", { cause })))
           if (observed !== target) return
+          yield* activated(yield* registry.list())
           const settled = release
           release = undefined
           if (settled) yield* settled
@@ -282,6 +285,7 @@ const nodeDeps = [
   Bus.node,
   Npm.node,
   Watcher.node,
+  SessionSearchGate.node,
   PluginInternal.requirements,
 ] as const
 

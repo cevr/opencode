@@ -171,7 +171,11 @@ describe("SessionSearchBuild", () => {
       const dbLayer = Database.layer({ path: file }).pipe(
         Layer.provide(Layer.succeed(Global.Service, Global.make({ data: tmp.path }))),
       )
-      const ctx = yield* Layer.build(Layer.provideMerge(SessionSearchBuild.layer, dbLayer))
+      const ctx = yield* Layer.build(
+        AppNodeBuilder.build(LayerNode.group([Database.node, SessionSearchBuild.node]), [
+          Database.node.replace(dbLayer),
+        ]),
+      )
       const db = Context.get(ctx, Database.Service).db
       const build = Context.get(ctx, SessionSearchBuild.Service)
       yield* db.run("PRAGMA busy_timeout = 1")

@@ -10,6 +10,7 @@ import type { SessionMessage } from "@opencode/schema/session-message"
 import type { TokenUsage } from "@opencode/schema/token-usage"
 import type { JsonSchema, Types } from "effect"
 import type { Message } from "../message.js"
+import type { SessionSearchIndexing } from "../search-index.js"
 import type { ModelHooks } from "./registration.js"
 
 export interface SessionPrompt {
@@ -374,6 +375,7 @@ export interface SessionHooks {
   readonly "experimental.step": SessionStep
   readonly "experimental.idle": SessionIdle
   readonly "experimental.queue.deliver": SessionQueueDeliver
+  readonly "experimental.search.index": SessionSearchIndexing
 }
 
 export type SessionDomain = Pick<

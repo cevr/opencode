@@ -10,6 +10,7 @@ import type { Tool } from "@opencode/schema/tool"
 import { Database } from "../database/database.js"
 import { SessionHistory } from "./history.js"
 import { SessionMessage } from "./message.js"
+import { SessionSearchGate } from "./search-gate.js"
 import { SessionSearchIndex } from "./search-index.js"
 import { SessionMessageTable, SessionTable } from "./sql.js"
 
@@ -173,13 +174,20 @@ export const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const db = (yield* Database.Service).db
+    const gate = yield* SessionSearchGate.Service
 
     const search = Effect.fn("SessionSearch.search")(function* (input: SearchInput = {}) {
       const range = parseDateRange(input.since, input.until)
       if (range instanceof InvalidDateError) return yield* range
       const query = input.query?.trim()
       if (!query) return yield* listSessions(db, input, range)
-      return yield* searchSessions(db, { ...input, query }, range)
+      yield* gate.caughtUp
+      // One snapshot, so what is shown of a hit is what the index held when it matched.
+      return yield* db
+        .transaction(() => searchSessions(db, gate, { ...input, query }, range))
+        .pipe(
+          Effect.catch((error) => (error instanceof IndexUnavailableError ? Effect.fail(error) : Effect.die(error))),
+        )
     })
 
     const read = Effect.fn("SessionSearch.read")(function* (input: ReadInput) {
@@ -193,7 +201,7 @@ export const layer = Layer.effect(
 export const node = makeGlobalNode({
   service: Service,
   layer,
-  deps: [Database.node],
+  deps: [Database.node, SessionSearchGate.node],
 })
 
 const listSessions = Effect.fnUntraced(function* (
@@ -221,6 +229,11 @@ const listSessions = Effect.fnUntraced(function* (
     .all()
     .pipe(Effect.orDie)
   const page = rows.slice(0, limit)
+  const shown = yield* SessionSearchGate.shown(
+    db,
+    yield* SessionSearchIndex.state(db),
+    page.map((row) => row.id),
+  )
   const counts = new Map(
     page.length === 0
       ? []
@@ -237,7 +250,7 @@ const listSessions = Effect.fnUntraced(function* (
   return {
     next: rows.length > limit ? offset + limit : null,
     items: page.map((row) => ({
-      ...toSummary(row),
+      ...toSummary(row, shown.get(row.id)),
       messageCount: counts.get(row.id)?.messages ?? 0,
       compactionCount: counts.get(row.id)?.compactions ?? 0,
     })),
@@ -246,6 +259,7 @@ const listSessions = Effect.fnUntraced(function* (
 
 const searchSessions = Effect.fnUntraced(function* (
   db: DatabaseService,
+  gate: Pick<SessionSearchGate.Interface, "open">,
   input: SearchInput & { readonly query: string },
   range: DateRange,
 ): Effect.fn.Return<SearchOutput, IndexUnavailableError> {
@@ -270,9 +284,23 @@ const searchSessions = Effect.fnUntraced(function* (
   if (range.until !== undefined) filters.push(sql`coalesce(m.time_created, session_v2.time_created) <= ${range.until}`)
   // Read index state before querying so a build finishing mid-query does not hide partial results.
   const state = yield* SessionSearchIndex.state(db)
+  // A plugin's new rule has not taken the index over yet, so it may hold what the plugin withholds.
+  if (!gate.open(state)) {
+    if (!state) return yield* new IndexUnavailableError({ reason: "Session search index is unavailable." })
+    const total = SessionSearchIndex.current(state) ? state.total : 0
+    return { partial: true, index: { status: "building", processed: 0, total }, items: [] }
+  }
+  const waiting = SessionSearchIndex.current(state) ? yield* SessionSearchGate.waiting(db, state) : 0
   const progress =
-    SessionSearchIndex.current(state) && state.status !== "done"
-      ? { partial: true, index: { status: state.status, processed: state.processed, total: state.total } }
+    SessionSearchIndex.current(state) && (state.status !== "done" || waiting > 0)
+      ? {
+          partial: true,
+          index: {
+            status: state.status === "failed" ? state.status : ("building" as const),
+            processed: Math.max(0, state.processed - waiting),
+            total: state.total,
+          },
+        }
       : {}
   // Every hit, with the key a page orders by (lower first). MATERIALIZED keeps bm25 inside the full-text query, out of
   // the aggregate and window that rank it; the page's sessions are filtered with IN, one pass over the hits, rather than
@@ -357,6 +385,7 @@ const searchSessions = Effect.fnUntraced(function* (
     (yield* decodeWindowRows(db, messageRows)).map((decoded) => [decoded.row.id, decoded] as const),
   )
   const terms = parseSnippetTerms(query)
+  const shown = yield* SessionSearchGate.shown(db, state, [...sessionIDs, ...messageIDs])
 
   const items: SearchItem[] = []
   for (const [sessionID, sources] of grouped) {
@@ -365,17 +394,18 @@ const searchSessions = Effect.fnUntraced(function* (
     const matches: Match[] = []
     for (const source of sources) {
       if (source === sessionID) {
-        if (!session.title) continue
+        const title = shown.get(sessionID) ?? session.title
+        if (!title) continue
         matches.push({
           type: "title",
           time: formatTime(session.time_created),
-          snippet: makeSnippet(session.title, terms),
+          snippet: makeSnippet(title, terms),
         })
         continue
       }
       const decoded = messageMap.get(SessionMessage.ID.make(source))
       if (!decoded) continue
-      const text = extractIndexedText(decoded.message)
+      const text = shown.get(source) ?? extractIndexedText(decoded.message)
       if (!text) continue
       matches.push({
         messageID: decoded.row.id,
@@ -385,7 +415,7 @@ const searchSessions = Effect.fnUntraced(function* (
       })
     }
     if (matches.length === 0) continue
-    const summary = toSummary(session)
+    const summary = toSummary(session, shown.get(sessionID))
     items.push({ ...summary, matches })
   }
 
@@ -643,7 +673,8 @@ function extractIndexedText(message: SessionMessage.MediaInfo) {
   return ""
 }
 
-function toSummary(row: typeof SessionTable.$inferSelect): SessionSummary {
+/** `title` stands in for the session's own where a plugin decided it. */
+function toSummary(row: typeof SessionTable.$inferSelect, title = row.title): SessionSummary {
   const summary: {
     sessionID: Session.ID
     title: string
@@ -653,7 +684,7 @@ function toSummary(row: typeof SessionTable.$inferSelect): SessionSummary {
     parentID?: Session.ID
   } = {
     sessionID: row.id,
-    title: row.title || "(untitled)",
+    title: title || "(untitled)",
     directory: row.directory,
     created: formatTime(row.time_created),
     updated: formatTime(row.time_updated),
