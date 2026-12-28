@@ -3,7 +3,7 @@ export * as SessionSearch from "./search.js"
 import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, lte, sql, type SQL } from "drizzle-orm"
 import { Context, DateTime, Effect, Layer, Schema } from "effect"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
-import type { SessionSearchDecided, SessionSearchNarrowing } from "@opencode/plugin/search-index"
+import type { SessionSearchDecided, SessionSearchNarrowing, SessionSearchPaging } from "@opencode/plugin/search-index"
 import { optional } from "@opencode/schema/schema"
 import { Project } from "@opencode/schema/project"
 import { Session } from "@opencode/schema/session"
@@ -12,8 +12,8 @@ import { Database } from "../database/database.js"
 import { SessionHistory } from "./history.js"
 import { SessionMessage } from "./message.js"
 import { SessionSearchGate } from "./search-gate.js"
-import { SessionSearchGateSql } from "./search-gate-sql.js"
 import { SessionSearchIndex } from "./search-index.js"
+import { SessionSearchNarrow } from "./search-narrow.js"
 import { SessionMessageTable, SessionTable } from "./sql.js"
 
 type DatabaseService = Database.Interface["db"]
@@ -165,10 +165,12 @@ interface ReadInput {
   readonly full?: boolean
 }
 
+type Answer = SearchOutput & SessionSearchDecided & SessionSearchPaging
+
 interface Interface {
   readonly search: (
     input?: SearchInput,
-  ) => Effect.Effect<SearchOutput & SessionSearchDecided, IndexUnavailableError | InvalidDateError>
+  ) => Effect.Effect<Answer, IndexUnavailableError | InvalidDateError | SessionSearchNarrow.InvalidError>
   readonly read: (input: ReadInput) => Effect.Effect<ReadOutput, SessionNotFoundError | MessageNotFoundError>
 }
 
@@ -190,7 +192,11 @@ export const layer = Layer.effect(
       return yield* db
         .transaction(() => searchSessions(db, gate, { ...input, query }, range))
         .pipe(
-          Effect.catch((error) => (error instanceof IndexUnavailableError ? Effect.fail(error) : Effect.die(error))),
+          Effect.catch((error) =>
+            error instanceof IndexUnavailableError || error instanceof SessionSearchNarrow.InvalidError
+              ? Effect.fail(error)
+              : Effect.die(error),
+          ),
         )
     })
 
@@ -213,15 +219,22 @@ const listSessions = Effect.fnUntraced(function* (
   gate: Pick<SessionSearchGate.Interface, "decided">,
   input: SearchInput,
   range: DateRange,
-): Effect.fn.Return<SearchOutput & SessionSearchDecided> {
+): Effect.fn.Return<Answer, SessionSearchNarrow.InvalidError> {
+  const narrowed = yield* SessionSearchNarrow.resolve(db, input)
   const limit = clamp(input.limit ?? 20, 1, 100)
   const offset = Math.max(0, input.offset ?? 0)
   const conditions = sessionConditions({
     sessionID: input.sessionID,
     projectID: input.sessionID || input.directory ? undefined : input.projectID,
     directory: input.directory,
-    subagents: input.sessionID ? true : (input.subagents ?? false),
+    subagents: input.sessionID ? true : (input.subagents ?? narrowed.within !== undefined),
   })
+  if (narrowed.within) conditions.push(sql`session_v2.id IN ${SessionSearchNarrow.values(narrowed.within)}`)
+  const among = narrowed.bySession ? (input.among ?? (yield* countSessions(db, conditions))) : undefined
+  // A page after the first covers only the sessions the first one did; rows get rising IDs.
+  if (input.among && narrowed.bySession)
+    conditions.push(sql`session_v2.rowid <= coalesce((SELECT max(id) FROM (SELECT session_v2.rowid AS id FROM session_v2
+      ${conditions.length > 0 ? sql`WHERE ${and(...conditions)}` : sql``} ORDER BY id LIMIT ${input.among})), 0)`)
   if (range.since !== undefined) conditions.push(gte(SessionTable.time_updated, range.since))
   if (range.until !== undefined) conditions.push(lte(SessionTable.time_updated, range.until))
   const rows = yield* db
@@ -239,7 +252,7 @@ const listSessions = Effect.fnUntraced(function* (
     db,
     state,
     page.map((row) => row.id),
-    input.classes,
+    narrowed.classes,
   )
   const counts = new Map(
     page.length === 0
@@ -257,6 +270,7 @@ const listSessions = Effect.fnUntraced(function* (
   return {
     ...gate.decided(state),
     next: rows.length > limit ? offset + limit : null,
+    ...(rows.length > limit && among !== undefined ? { among } : {}),
     items: page.map((row) => ({
       ...toSummary(row, shown(row.id)),
       messageCount: counts.get(row.id)?.messages ?? 0,
@@ -265,12 +279,31 @@ const listSessions = Effect.fnUntraced(function* (
   }
 })
 
+const readable = <A, E>(query: Effect.Effect<A, E>) =>
+  query.pipe(
+    Effect.catch((error) => {
+      if (!SessionSearchIndex.isQueryError(error)) return Effect.die(error)
+      return Effect.fail(new IndexUnavailableError({ reason: "Session search index is unavailable." }))
+    }),
+  )
+
+const countSessions = Effect.fnUntraced(function* (db: DatabaseService, conditions: ReadonlyArray<SQL>) {
+  const row = yield* db
+    .select({ n: sql<number>`count(*)` })
+    .from(SessionTable)
+    .where(and(...conditions))
+    .get()
+    .pipe(Effect.orDie)
+  return row?.n ?? 0
+})
+
 const searchSessions = Effect.fnUntraced(function* (
   db: DatabaseService,
   gate: Pick<SessionSearchGate.Interface, "open" | "decided">,
   input: SearchInput & { readonly query: string },
   range: DateRange,
-): Effect.fn.Return<SearchOutput & SessionSearchDecided, IndexUnavailableError> {
+): Effect.fn.Return<Answer, IndexUnavailableError | SessionSearchNarrow.InvalidError> {
+  const narrowed = yield* SessionSearchNarrow.resolve(db, input)
   // SQLite's FTS5 MATCH parser truncates at NUL mid-quote, leaving quoted terms unterminated.
   const query = input.query.replaceAll("\0", " ")
   const phrases = matchQuery(SessionSearchIndex.foldText(query))
@@ -313,19 +346,22 @@ const searchSessions = Effect.fnUntraced(function* (
         }
       : {}),
   }
-  const tables = SessionSearchGateSql.tables(SessionSearchIndex.current(state) ? state.gate : undefined, input.classes)
+  const tables = narrowed.tables(SessionSearchIndex.current(state) ? state.gate : undefined)
   if (tables.length === 0) return { ...progress, items: [] }
+  const ranked = narrowed.bySession
+    ? yield* readable(SessionSearchNarrow.rank(db, tables, phrases, input.among))
+    : undefined
+  const native = ranked || tables.length > 1 ? undefined : sql.raw(tables[0]!.name)
   // Every hit, with the key a page orders by (lower first). MATERIALIZED keeps bm25 inside the full-text query, out of
   // the aggregate and window that rank it; the page's sessions are filtered with IN, one pass over the hits, rather than
   // joined, which scans them once per session. Ties fall to the score, the session ID and the index row, so the same
   // index pages the same way every time. The default relevance query stays free of the session_message join.
   // Title hits (source_id = session_id) fall back to session_v2.time_created rather than time_updated.
-  const [table, score] =
-    tables.length === 1
-      ? [sql.raw(tables[0]!), sql`bm25(${sql.raw(tables[0]!)}, 3.0, 2.0, 1.5, 1.0)`]
-      : [sql`scored`, sql`scored.score`]
+  const [table, score] = native
+    ? [native, sql`bm25(${native}, 3.0, 2.0, 1.5, 1.0)`]
+    : [sql`scored`, sql`scored.score`]
   const hits = sql`
-    WITH ${tables.length === 1 ? sql`` : sql`${scoredAcross(tables, phrases)},`}
+    WITH ${native ? sql`` : sql`${ranked?.scored ?? scoredAcross(tables.map((item) => item.name), phrases)},`}
     hit AS MATERIALIZED (
       SELECT d.id AS doc, d.source_id AS source_id, d.session_id AS session_id, ${score} AS score,
         ${recent ? sql`-coalesce(m.time_created, session_v2.time_created)` : score} AS sort
@@ -333,7 +369,7 @@ const searchSessions = Effect.fnUntraced(function* (
       JOIN session_search_document AS d ON d.id = ${table}.rowid
       JOIN session_v2 ON session_v2.id = d.session_id
       ${needsTime ? sql`LEFT JOIN session_message AS m ON m.id = d.source_id` : sql``}
-      WHERE ${tables.length === 1 ? sql`${table} MATCH ${phrases.join(" AND ")}` : sql`1 = 1`}${filters.length > 0 ? sql` AND ${and(...filters)}` : sql``}
+      WHERE ${native ? sql`${table} MATCH ${phrases.join(" AND ")}` : sql`1 = 1`}${filters.length > 0 ? sql` AND ${and(...filters)}` : sql``}
     )`
   const statement = scoped
     ? sql`${hits}
@@ -352,12 +388,7 @@ const searchSessions = Effect.fnUntraced(function* (
         )
         SELECT source_id, session_id FROM numbered WHERE n <= ${MAX_MATCHES_PER_SESSION}
         ORDER BY best, top, session_id, sort, score, doc`
-  const rows = yield* db.all<{ source_id: string; session_id: string }>(statement).pipe(
-    Effect.catch((error) => {
-      if (!SessionSearchIndex.isQueryError(error)) return Effect.die(error)
-      return Effect.fail(new IndexUnavailableError({ reason: "Session search index is unavailable." }))
-    }),
-  )
+  const rows = yield* readable(db.all<{ source_id: string; session_id: string }>(statement))
 
   // One row past the page says another page exists.
   const grouped = new Map<Session.ID, string[]>()
@@ -376,7 +407,7 @@ const searchSessions = Effect.fnUntraced(function* (
       else if (grouped.size < limit) grouped.set(sessionID, [row.source_id])
       else more = true
     }
-  const paging = more ? { next: offset + limit } : {}
+  const paging = more ? { next: offset + limit, ...(ranked ? { among: ranked.count } : {}) } : {}
   if (grouped.size === 0) return { ...progress, ...paging, items: [] }
 
   const sessionIDs = Array.from(grouped.keys())
@@ -402,7 +433,7 @@ const searchSessions = Effect.fnUntraced(function* (
     (yield* decodeWindowRows(db, messageRows)).map((decoded) => [decoded.row.id, decoded] as const),
   )
   const terms = parseSnippetTerms(query)
-  const shown = yield* SessionSearchGate.shown(db, state, [...sessionIDs, ...messageIDs], input.classes)
+  const shown = yield* SessionSearchGate.shown(db, state, [...sessionIDs, ...messageIDs], narrowed.classes)
 
   const items: SearchItem[] = []
   for (const [sessionID, sources] of grouped) {

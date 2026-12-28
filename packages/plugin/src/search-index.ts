@@ -81,6 +81,29 @@ export interface SessionSearchOptions {
 export interface SessionSearchNarrowing {
   /** The classes the caller may read. Leave it out for all text; [] finds nothing. */
   readonly classes?: ReadonlyArray<string>
+  /**
+   * Classes that count only in some sessions, beside `classes`, which must be there too: those in `sessions`, and each in
+   * `under` with every session below it when the search runs. Text of such a class in any other session changes nothing
+   * in the answer. All entries together name at most 1,000 IDs; a search that names more fails.
+   */
+  readonly extra?: ReadonlyArray<{
+    readonly sessions?: ReadonlyArray<string>
+    readonly under?: ReadonlyArray<string>
+    readonly classes: ReadonlyArray<string>
+  }>
+  /** Only this session and every one below it. No text of another session changes anything in the answer. */
+  readonly under?: string
+  /** The `among` of the first page, given back with its `next` as `offset`. */
+  readonly among?: number
+}
+
+/** What that `execute` adds to a page with a `next` when the search names `extra` or `under`. A model does not see it. */
+export interface SessionSearchPaging {
+  /**
+   * How many of the oldest rows the first page ran over. Given back, later pages run over the same ones, so a session or
+   * message added meanwhile neither repeats nor hides a result.
+   */
+  readonly among?: number
 }
 
 /**

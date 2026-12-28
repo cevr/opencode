@@ -5,7 +5,12 @@ import path from "path"
 import { sql } from "drizzle-orm"
 import { Context, Deferred, Effect, Fiber, Layer, Logger, Scope } from "effect"
 import { TestClock } from "effect/testing"
-import type { SessionSearchIndexing, SessionSearchPart } from "@opencode/plugin/search-index"
+import type {
+  SessionSearchIndexing,
+  SessionSearchNarrowing,
+  SessionSearchPaging,
+  SessionSearchPart,
+} from "@opencode/plugin/search-index"
 import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
@@ -273,19 +278,23 @@ const SCOPES: ReadonlyArray<Parameters<Host["search"]>[0]> = [
 /** Every page of every query form, following each cursor to its end. */
 const answers = (
   host: Host,
-  {
-    queries = QUERIES,
-    classes,
-  }: { readonly queries?: ReadonlyArray<string>; readonly classes?: ReadonlyArray<string> } = {},
+  { queries = QUERIES, ...narrowing }: SessionSearchNarrowing & { readonly queries?: ReadonlyArray<string> } = {},
 ) =>
   Effect.gen(function* () {
     const out: unknown[] = []
     for (const query of [undefined, ...queries])
       for (const scope of SCOPES)
-        for (let offset: number | null | undefined = 0; offset != null; ) {
-          const page: SessionSearch.SearchOutput = yield* host.search({ ...scope, query, offset, classes })
+        for (let offset: number | null | undefined = 0, among: number | undefined; offset != null; ) {
+          const page: SessionSearch.SearchOutput & SessionSearchPaging = yield* host.search({
+            ...scope,
+            ...narrowing,
+            query,
+            offset,
+            among,
+          })
           out.push({ query, scope, offset, page })
           offset = page.next
+          among = page.among
         }
     return JSON.stringify(out)
   })
@@ -528,11 +537,12 @@ const RIGHT: Words = {
   output: "petrel",
   withheld: "walrus walrus walrus fulmar deploy pelican heron egret",
 }
-const seedKinds = (words: Words) => (db: Database.Interface["db"]) =>
+const seedKinds = (given: Words | ((session: string) => Words)) => (db: Database.Interface["db"]) =>
   Effect.gen(function* () {
     yield* db.run(sql`INSERT INTO project (id, worktree, sandboxes, time_created, time_updated)
       VALUES ('global', '/project', '[]', 1, 1)`)
     for (const [at, id] of ["a", "b", "c", "d"].entries()) {
+      const words = typeof given === "function" ? given(`ses_${id}`) : given
       yield* addSession(db, id, at === 1 ? `Walrus ${words.said}` : "Harbour walrus", at)
       const rows = [
         user(`walrus ${"deploy ".repeat(at)}${words.said}`),
@@ -746,6 +756,170 @@ describe("text in classes", () => {
       expect(new Set(seen.map((entry) => entry.split(":")[0]))).toEqual(new Set(kinds.classes))
       expect(seen.filter((entry) => !entry.startsWith("output:") && !entry.endsWith(":"))).toEqual([])
       expect(seen.join()).not.toContain("puffin")
+    }),
+  )
+})
+
+describe("text that counts in some sessions only", () => {
+  /** `a` has `b` below it, and that has `c`; `d` is on its own. */
+  const family = (words: (session: string) => Words) => (db: Database.Interface["db"]) =>
+    seedKinds(words)(db).pipe(
+      Effect.andThen(db.run(sql`UPDATE session_v2 SET parent_id = 'ses_a' WHERE id = 'ses_b'`)),
+      Effect.andThen(db.run(sql`UPDATE session_v2 SET parent_id = 'ses_b' WHERE id = 'ses_c'`)),
+      Effect.andThen(db.run(sql`UPDATE session_v2 SET title = ${`Pier ${words("ses_d").said}`} WHERE id = 'ses_d'`)),
+      Effect.asVoid,
+      Effect.orDie,
+    )
+  const FAMILY = ["ses_a", "ses_b", "ses_c"]
+  const OWN: SessionSearchNarrowing = { classes: ["said"], extra: [{ under: ["ses_a"], classes: ["output"] }] }
+  type Page = { query?: string; page: SessionSearch.SearchOutput }
+  const sessions = (answer: string, query: string) =>
+    Array.from(
+      new Set(
+        (JSON.parse(answer) as Array<Page>).flatMap((item) =>
+          item.query === query ? item.page.items.map((found) => found.sessionID as string) : [],
+        ),
+      ),
+    ).sort()
+
+  for (const layout of ["compact", "text"] as const)
+    it.live(
+      `answers as if the text that does not count were not there (${layout} layout)`,
+      () =>
+        Effect.gen(function* () {
+          const ask = (words: (session: string) => Words, narrowing: SessionSearchNarrowing) =>
+            Effect.gen(function* () {
+              return yield* start(
+                yield* database,
+                [kinds],
+                (host) => answers(host, { queries: KIND_QUERIES, ...narrowing }),
+                { seed: family(words), layout },
+              )
+            })
+          const all = () => LEFT
+          // Everything the caller may not read, and nothing else, differs.
+          const twin = (session: string): Words => ({
+            said: LEFT.said,
+            input: RIGHT.input,
+            // None at all, so that there are fewer rows too.
+            output: FAMILY.includes(session) ? LEFT.output : "",
+            withheld: RIGHT.withheld,
+          })
+          const own = yield* ask(all, OWN)
+          expect(yield* ask(twin, OWN)).toBe(own)
+          expect(sessions(own, "egret")).toEqual(FAMILY)
+          expect(sessions(own, "osprey")).toEqual([...FAMILY, "ses_d"])
+          expect(sessions(own, "heron")).toEqual([])
+          // The same sessions by their IDs, one of them twice, in more than one entry.
+          const listed = [
+            ["ses_a", "ses_b"],
+            ["ses_b", "ses_c", "ses_none"],
+          ]
+          const extra = listed.map((sessions) => ({ sessions, classes: ["output"] }))
+          expect(yield* ask(all, { classes: ["said"], extra })).toBe(own)
+
+          const outside = (session: string) => (FAMILY.includes(session) ? LEFT : { ...RIGHT, output: "" })
+          for (const narrowing of [{}, { classes: ["said", "output"] }, OWN]) {
+            const within = yield* ask(all, { ...narrowing, under: "ses_a" })
+            expect(yield* ask(outside, { ...narrowing, under: "ses_a" })).toBe(within)
+            for (const query of ["walrus", "egret", "osprey"]) expect(sessions(within, query)).toEqual(FAMILY)
+          }
+        }),
+      60_000,
+    )
+
+  it.live("limits a search to a subtree without a hook too", () =>
+    Effect.gen(function* () {
+      const ask = (words: (session: string) => Words) =>
+        Effect.gen(function* () {
+          return yield* start(yield* database, [], (host) => answers(host, { queries: KIND_QUERIES, under: "ses_b" }), {
+            seed: family(words),
+          })
+        })
+      const inside = yield* ask(() => LEFT)
+      expect(yield* ask((session) => (["ses_b", "ses_c"].includes(session) ? LEFT : RIGHT))).toBe(inside)
+      expect(sessions(inside, "puffin")).toEqual(["ses_b", "ses_c"])
+    }),
+  )
+
+  it.live("pages on over the rows the first page ran over, whatever is written meanwhile", () =>
+    Effect.gen(function* () {
+      yield* start(
+        yield* database,
+        [kinds],
+        (host) =>
+          Effect.gen(function* () {
+            let added = 0
+            const add = Effect.gen(function* () {
+              const id = `new${added++}`
+              yield* addSession(host.db, id, "Walrus walrus", 99)
+              yield* host.db.run(sql`UPDATE session_v2 SET parent_id = 'ses_a' WHERE id = ${`ses_${id}`}`)
+              yield* addMessage(host.db, id, id, user("walrus"), 99)
+              yield* addMessage(host.db, "b", `more${id}`, user("walrus deploy osprey"), 99 + added)
+            }).pipe(Effect.orDie)
+            const pages = (input: Parameters<Host["search"]>[0], between: Effect.Effect<void>) =>
+              Effect.gen(function* () {
+                const out: Array<unknown> = []
+                for (let offset: number | null | undefined = 0, among: number | undefined; offset != null; ) {
+                  const page: Effect.Success<ReturnType<Host["search"]>> = yield* host.search({
+                    ...input,
+                    offset,
+                    among,
+                  })
+                  out.push(page.items.map(({ sessionID, matches }) => ({ sessionID, matches })))
+                  offset = page.next
+                  among = page.among
+                  if (out.length === 1) yield* between
+                }
+                return out
+              })
+            for (const narrowing of [OWN, { under: "ses_a" }, { ...OWN, under: "ses_a" }])
+              for (const input of [
+                { query: "walrus", limit: 1 },
+                { query: "walr* osprey", limit: 1, sort: "recent" as const },
+                { query: "walrus", limit: 1, sessionID: "ses_b" as never },
+                { limit: 1 },
+              ]) {
+                const still = yield* pages({ ...input, ...narrowing }, Effect.void)
+                expect(still.length).toBeGreaterThan(1)
+                expect(yield* pages({ ...input, ...narrowing }, add)).toEqual(still)
+              }
+          }),
+        { seed: family(() => LEFT) },
+      )
+    }),
+  )
+
+  it.live("fails on sessions it cannot take, never narrowing or widening", () =>
+    Effect.gen(function* () {
+      yield* start(
+        yield* database,
+        [kinds],
+        (host) =>
+          Effect.gen(function* () {
+            const many = (count: number) => ["ses_a", ...Array.from({ length: count - 1 }, (_, at) => `ses_none${at}`)]
+            const ask = (narrowing: SessionSearchNarrowing) => host.search({ query: "egret", ...narrowing })
+            const extra = (sessions: ReadonlyArray<string>) => [{ sessions, classes: ["output"] }]
+            expect((yield* ask({ classes: [], extra: extra(many(1000)) })).items).toHaveLength(1)
+            const wrong: ReadonlyArray<unknown> = [
+              { classes: [], extra: extra(many(1001)) },
+              { classes: [], extra: [...extra(many(999)), { under: ["ses_a", "ses_b"], classes: [] }] },
+              { extra: extra(["ses_a"]) },
+              { classes: [], extra: [{ classes: ["output"] }] },
+              { classes: [], extra: [{ sessions: "ses_a", classes: ["output"] }] },
+              { under: null },
+            ]
+            for (const narrowing of wrong)
+              for (const query of ["egret", undefined])
+                expect(
+                  yield* host.search({ ...(narrowing as SessionSearchNarrowing), query }).pipe(
+                    Effect.flip,
+                    Effect.map((error) => error._tag),
+                  ),
+                ).toBe("SessionSearch.InvalidNarrowingError")
+          }),
+        { seed: family(() => LEFT) },
+      )
     }),
   )
 })

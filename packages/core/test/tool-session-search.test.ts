@@ -200,6 +200,8 @@ describe("SessionSearchTools", () => {
           ),
         )
       expect((yield* search(`{ query: "walrus", limit: 9, classes: [] }`))?.items).toHaveLength(2)
+      const others = 'under: "ses_none", among: 0, extra: [{ sessions: ["ses_none"], classes: ["x"] }]'
+      expect((yield* search(`{ query: "walrus", limit: 9, ${others} }`))?.items).toHaveLength(2)
       const host = yield* PluginHost.make(plugins, "wrapper")
       const seen: unknown[] = []
       yield* host.tool.transform((editor) =>

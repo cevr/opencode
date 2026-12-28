@@ -497,14 +497,14 @@ export const waiting = Effect.fnUntraced(function* (db: DatabaseService, state: 
 })
 
 /**
- * What to show of a source in place of what it holds: the text a search of these classes finds it by, undefined for all
+ * What to show of a source in place of what it holds: the text a search finds it by, given the classes that count for its session, undefined for all
  * of it as stored, and "" for one that still waits for its decision or has nothing for this caller.
  */
 export const shown = Effect.fnUntraced(function* (
   db: DatabaseService,
   state: StoredState,
   sources: ReadonlyArray<string>,
-  named: ReadonlyArray<string> | undefined,
+  counted: (session: string) => ReadonlyArray<string> | undefined,
 ) {
   const gate = gateOf(state)
   const texts = new Map<string, string>()
@@ -522,6 +522,7 @@ export const shown = Effect.fnUntraced(function* (
     )
     const classes = SessionSearchGateSql.classes(gate)
     for (const row of rows) {
+      const named = counted(stored.get(row.source)?.session ?? "")
       const pieces =
         row.pieces === null ? [] : SessionSearchGateText.decode(stored.get(row.source)?.parts ?? [], row.pieces)
       const visible = named
@@ -530,7 +531,7 @@ export const shown = Effect.fnUntraced(function* (
       texts.set(row.source, SessionSearchGateText.join(visible))
     }
   }
-  return (source: string) => texts.get(source) ?? (named ? "" : undefined)
+  return (source: string) => texts.get(source) ?? (counted("") ? "" : undefined)
 })
 
 /** A share as a hook gets it, `index` holding the same. */

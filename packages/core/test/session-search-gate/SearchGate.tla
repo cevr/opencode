@@ -4,7 +4,7 @@
 \* A decision takes a queue entry, asks the plugin with no lock held, then commits only when the queue entry and the
 \* index's epoch are still the ones it took. CheckEntry and CheckEpoch each turn one of those two checks off.
 \* An entry's classes are part of its decision, so a rule that moves text to another class is another rule here, and the
-\* classes a search names are its input, not state: it reads fewer of the same entries. One call that decides many
+\* classes and sessions a search names are its input, not state: it reads fewer of the same entries. One call that decides many
 \* messages is as many decisions, each committed on its own entry's check.
 EXTENDS Naturals
 

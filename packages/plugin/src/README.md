@@ -195,7 +195,23 @@ await ctx.tool.transform((editor) =>
 )
 ```
 
-`classes` is not in the tool's schema, so a model that sends it has it dropped. The answer's `decided` (typed
+When who may read a text depends on the session it is in, name in `extra` the classes that count only there: in listed
+`sessions`, or in the sessions in `under` and all below them, looked up as the search runs. `under` on the search itself
+leaves every session but one and those below it out:
+
+```ts
+search.execute({ query, classes: ["said"], extra: [{ under: [call.sessionID], classes: ["output"] }] }, call)
+search.execute({ query, under: call.sessionID }, call)
+```
+
+Rows that do not count change nothing in the answer, the order included. For that, such a search does not rank by bm25,
+which weighs every row of a table: a phrase adds more the rarer it is among the rows that count, and less in a long text,
+while how often a text repeats it adds nothing. A page with a `next` also gives `among`. Send it back with the `offset`, and
+later pages run over the rows the first one did: what is written meanwhile neither repeats nor hides a result. An edit, a
+deletion or, in a listing, a session that moved up can still shift the pages. `extra` needs `classes` beside it (`[]` for
+none) and names at most 1,000 IDs in all, whatever is below them; a search that names more, or has a wrong shape, fails.
+
+None of these inputs is in the tool's schema, so a model that sends one has it dropped. The answer's `decided` (typed
 `SessionSearchDecided` in `@opencode/plugin/search-index`, and not shown to a model) is there once any plugin's hook
 decides, and only then: `rules` holds each deciding plugin's hook version, and `pending` is true until the index is built
 by the rules now registered. While it is, answers are `partial`.
