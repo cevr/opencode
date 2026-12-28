@@ -861,6 +861,7 @@ describe("restart-cancelled shell routes over generated histories", () => {
     ...owning.flatMap((own) => endings.map(({ end, how }) => ({ ...own, name: `${own.name}, ${how}`, end }))),
     { name: "its own kill call was cut by the restart, whose turn goes on", task: "say hi", end: "stopped", killCall: true },
     { name: "the command ended just before the restart, its end not told", task: "say hi", end: "ended", settled: true },
+    { name: "the child stopped the command just before the restart, its row not closed", task: "say hi", end: "stopped", settled: true },
     { name: "a notice's turn started the command", task: "say hi", end: "killed" },
     { name: "a cell's foreground call outlived its turn", task: "use a continued cell", end: "killed" },
     { name: "a cell's continuation started the command after its turn", task: "use a late cell", end: "killed" },
