@@ -3,6 +3,7 @@ export * as SessionSearch from "./search.js"
 import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, lte, sql, type SQL } from "drizzle-orm"
 import { Context, DateTime, Effect, Layer, Schema } from "effect"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
+import type { SessionSearchDecided, SessionSearchNarrowing } from "@opencode/plugin/search-index"
 import { optional } from "@opencode/schema/schema"
 import { Project } from "@opencode/schema/project"
 import { Session } from "@opencode/schema/session"
@@ -11,6 +12,7 @@ import { Database } from "../database/database.js"
 import { SessionHistory } from "./history.js"
 import { SessionMessage } from "./message.js"
 import { SessionSearchGate } from "./search-gate.js"
+import { SessionSearchGateSql } from "./search-gate-sql.js"
 import { SessionSearchIndex } from "./search-index.js"
 import { SessionMessageTable, SessionTable } from "./sql.js"
 
@@ -141,7 +143,7 @@ export const ReadOutput = Schema.Struct({
 })
 export type ReadOutput = typeof ReadOutput.Type
 
-interface SearchInput {
+interface SearchInput extends SessionSearchNarrowing {
   readonly query?: string
   /** Only sessions in this project. Ignored when `sessionID` or `directory` is set. */
   readonly projectID?: Project.ID
@@ -164,7 +166,9 @@ interface ReadInput {
 }
 
 interface Interface {
-  readonly search: (input?: SearchInput) => Effect.Effect<SearchOutput, IndexUnavailableError | InvalidDateError>
+  readonly search: (
+    input?: SearchInput,
+  ) => Effect.Effect<SearchOutput & SessionSearchDecided, IndexUnavailableError | InvalidDateError>
   readonly read: (input: ReadInput) => Effect.Effect<ReadOutput, SessionNotFoundError | MessageNotFoundError>
 }
 
@@ -180,8 +184,8 @@ export const layer = Layer.effect(
       const range = parseDateRange(input.since, input.until)
       if (range instanceof InvalidDateError) return yield* range
       const query = input.query?.trim()
-      if (!query) return yield* listSessions(db, input, range)
       yield* gate.caughtUp
+      if (!query) return yield* listSessions(db, gate, input, range)
       // One snapshot, so what is shown of a hit is what the index held when it matched.
       return yield* db
         .transaction(() => searchSessions(db, gate, { ...input, query }, range))
@@ -206,9 +210,10 @@ export const node = makeGlobalNode({
 
 const listSessions = Effect.fnUntraced(function* (
   db: DatabaseService,
+  gate: Pick<SessionSearchGate.Interface, "decided">,
   input: SearchInput,
   range: DateRange,
-): Effect.fn.Return<SearchOutput> {
+): Effect.fn.Return<SearchOutput & SessionSearchDecided> {
   const limit = clamp(input.limit ?? 20, 1, 100)
   const offset = Math.max(0, input.offset ?? 0)
   const conditions = sessionConditions({
@@ -229,10 +234,12 @@ const listSessions = Effect.fnUntraced(function* (
     .all()
     .pipe(Effect.orDie)
   const page = rows.slice(0, limit)
+  const state = yield* SessionSearchIndex.state(db)
   const shown = yield* SessionSearchGate.shown(
     db,
-    yield* SessionSearchIndex.state(db),
+    state,
     page.map((row) => row.id),
+    input.classes,
   )
   const counts = new Map(
     page.length === 0
@@ -248,9 +255,10 @@ const listSessions = Effect.fnUntraced(function* (
           .pipe(Effect.orDie)).map((row) => [row.session_id, row] as const),
   )
   return {
+    ...gate.decided(state),
     next: rows.length > limit ? offset + limit : null,
     items: page.map((row) => ({
-      ...toSummary(row, shown.get(row.id)),
+      ...toSummary(row, shown(row.id)),
       messageCount: counts.get(row.id)?.messages ?? 0,
       compactionCount: counts.get(row.id)?.compactions ?? 0,
     })),
@@ -259,14 +267,17 @@ const listSessions = Effect.fnUntraced(function* (
 
 const searchSessions = Effect.fnUntraced(function* (
   db: DatabaseService,
-  gate: Pick<SessionSearchGate.Interface, "open">,
+  gate: Pick<SessionSearchGate.Interface, "open" | "decided">,
   input: SearchInput & { readonly query: string },
   range: DateRange,
-): Effect.fn.Return<SearchOutput, IndexUnavailableError> {
+): Effect.fn.Return<SearchOutput & SessionSearchDecided, IndexUnavailableError> {
   // SQLite's FTS5 MATCH parser truncates at NUL mid-quote, leaving quoted terms unterminated.
   const query = input.query.replaceAll("\0", " ")
-  const expression = matchQuery(SessionSearchIndex.foldText(query))
-  if (!expression) return { items: [] }
+  const phrases = matchQuery(SessionSearchIndex.foldText(query))
+  // Read index state before querying so a build finishing mid-query does not hide partial results.
+  const state = yield* SessionSearchIndex.state(db)
+  const decided = gate.decided(state)
+  if (phrases.length === 0) return { ...decided, items: [] }
 
   // With `sessionID` a page is that session's matches; without it, ranked sessions with their best matches each.
   const scoped = input.sessionID !== undefined
@@ -282,17 +293,16 @@ const searchSessions = Effect.fnUntraced(function* (
   const needsTime = recent || range.since !== undefined || range.until !== undefined
   if (range.since !== undefined) filters.push(sql`coalesce(m.time_created, session_v2.time_created) >= ${range.since}`)
   if (range.until !== undefined) filters.push(sql`coalesce(m.time_created, session_v2.time_created) <= ${range.until}`)
-  // Read index state before querying so a build finishing mid-query does not hide partial results.
-  const state = yield* SessionSearchIndex.state(db)
   // A plugin's new rule has not taken the index over yet, so it may hold what the plugin withholds.
   if (!gate.open(state)) {
     if (!state) return yield* new IndexUnavailableError({ reason: "Session search index is unavailable." })
     const total = SessionSearchIndex.current(state) ? state.total : 0
-    return { partial: true, index: { status: "building", processed: 0, total }, items: [] }
+    return { ...decided, partial: true, index: { status: "building", processed: 0, total }, items: [] }
   }
   const waiting = SessionSearchIndex.current(state) ? yield* SessionSearchGate.waiting(db, state) : 0
-  const progress =
-    SessionSearchIndex.current(state) && (state.status !== "done" || waiting > 0)
+  const progress = {
+    ...decided,
+    ...(SessionSearchIndex.current(state) && (state.status !== "done" || waiting > 0)
       ? {
           partial: true,
           index: {
@@ -301,22 +311,29 @@ const searchSessions = Effect.fnUntraced(function* (
             total: state.total,
           },
         }
-      : {}
+      : {}),
+  }
+  const tables = SessionSearchGateSql.tables(SessionSearchIndex.current(state) ? state.gate : undefined, input.classes)
+  if (tables.length === 0) return { ...progress, items: [] }
   // Every hit, with the key a page orders by (lower first). MATERIALIZED keeps bm25 inside the full-text query, out of
   // the aggregate and window that rank it; the page's sessions are filtered with IN, one pass over the hits, rather than
   // joined, which scans them once per session. Ties fall to the score, the session ID and the index row, so the same
   // index pages the same way every time. The default relevance query stays free of the session_message join.
   // Title hits (source_id = session_id) fall back to session_v2.time_created rather than time_updated.
-  const score = sql`bm25(session_search, 3.0, 2.0, 1.5, 1.0)`
+  const [table, score] =
+    tables.length === 1
+      ? [sql.raw(tables[0]!), sql`bm25(${sql.raw(tables[0]!)}, 3.0, 2.0, 1.5, 1.0)`]
+      : [sql`scored`, sql`scored.score`]
   const hits = sql`
-    WITH hit AS MATERIALIZED (
+    WITH ${tables.length === 1 ? sql`` : sql`${scoredAcross(tables, phrases)},`}
+    hit AS MATERIALIZED (
       SELECT d.id AS doc, d.source_id AS source_id, d.session_id AS session_id, ${score} AS score,
         ${recent ? sql`-coalesce(m.time_created, session_v2.time_created)` : score} AS sort
-      FROM session_search
-      JOIN session_search_document AS d ON d.id = session_search.rowid
+      FROM ${table}
+      JOIN session_search_document AS d ON d.id = ${table}.rowid
       JOIN session_v2 ON session_v2.id = d.session_id
       ${needsTime ? sql`LEFT JOIN session_message AS m ON m.id = d.source_id` : sql``}
-      WHERE session_search MATCH ${expression}${filters.length > 0 ? sql` AND ${and(...filters)}` : sql``}
+      WHERE ${tables.length === 1 ? sql`${table} MATCH ${phrases.join(" AND ")}` : sql`1 = 1`}${filters.length > 0 ? sql` AND ${and(...filters)}` : sql``}
     )`
   const statement = scoped
     ? sql`${hits}
@@ -385,7 +402,7 @@ const searchSessions = Effect.fnUntraced(function* (
     (yield* decodeWindowRows(db, messageRows)).map((decoded) => [decoded.row.id, decoded] as const),
   )
   const terms = parseSnippetTerms(query)
-  const shown = yield* SessionSearchGate.shown(db, state, [...sessionIDs, ...messageIDs])
+  const shown = yield* SessionSearchGate.shown(db, state, [...sessionIDs, ...messageIDs], input.classes)
 
   const items: SearchItem[] = []
   for (const [sessionID, sources] of grouped) {
@@ -394,7 +411,7 @@ const searchSessions = Effect.fnUntraced(function* (
     const matches: Match[] = []
     for (const source of sources) {
       if (source === sessionID) {
-        const title = shown.get(sessionID) ?? session.title
+        const title = shown(sessionID) ?? session.title
         if (!title) continue
         matches.push({
           type: "title",
@@ -405,7 +422,7 @@ const searchSessions = Effect.fnUntraced(function* (
       }
       const decoded = messageMap.get(SessionMessage.ID.make(source))
       if (!decoded) continue
-      const text = shown.get(source) ?? extractIndexedText(decoded.message)
+      const text = shown(source) ?? extractIndexedText(decoded.message)
       if (!text) continue
       matches.push({
         messageID: decoded.row.id,
@@ -415,7 +432,7 @@ const searchSessions = Effect.fnUntraced(function* (
       })
     }
     if (matches.length === 0) continue
-    const summary = toSummary(session, shown.get(sessionID))
+    const summary = toSummary(session, shown(sessionID))
     items.push({ ...summary, matches })
   }
 
@@ -805,7 +822,24 @@ function matchQuery(folded: string) {
       const prefix = raw.endsWith("*") && /[\p{L}\p{N}]$/u.test(base)
       return [prefix ? `"${base}"*` : `"${base}"`]
     })
-    .join(" AND ")
+}
+
+/**
+ * The rows that match every phrase in the tables of some classes, each phrase in any of them, and their scores: the sum
+ * of what each table gives a row for the phrases it holds. A table of another class has no part in either.
+ */
+function scoredAcross(tables: ReadonlyArray<string>, phrases: ReadonlyArray<string>) {
+  const union = (each: (table: SQL) => SQL) => sql.join(tables.map((name) => each(sql.raw(name))), sql` UNION ALL `)
+  return sql`matched AS MATERIALIZED (${sql.join(
+    phrases.map(
+      (phrase) =>
+        sql`SELECT id FROM (${union((table) => sql`SELECT rowid AS id FROM ${table} WHERE ${table} MATCH ${phrase}`)})`,
+    ),
+    sql` INTERSECT `,
+  )}), scores AS MATERIALIZED (${union(
+      (table) => sql`SELECT rowid AS id, bm25(${table}, 3.0, 2.0, 1.5, 1.0) AS score FROM ${table}
+        WHERE ${table} MATCH ${phrases.join(" OR ")} AND +rowid IN (SELECT id FROM matched)`,
+  )}), scored AS (SELECT id AS rowid, sum(score) AS score FROM scores GROUP BY id)`
 }
 
 /**

@@ -9,25 +9,40 @@ import { tmpdir } from "../../core/test/fixture/tmpdir"
 import { it } from "../../core/test/lib/effect"
 import { ServerProcess } from "../src/process"
 
-// The stored text has the secret in capitals; the index holds small letters.
-const SECRET = "ZQ7XKWVPLM3D"
-const TWIN = "ZQ2AAAABBBB4"
+type Words = Record<"said" | "input" | "output" | "withheld", string>
+const LEFT: Words = {
+  said: "walrus pelican",
+  input: "walrus heron",
+  output: "walrus egret walrus key",
+  withheld: "ZQ7XKWVPLM3D",
+}
+// Other words, counts and lengths, all of which a ranking would show.
+const RIGHT: Words = {
+  said: "key tern",
+  input: "gannet walrus key walrus skua",
+  output: "petrel",
+  withheld: "ZQ2AAAABBBB4",
+}
+const CLASSES = ["said", "input", "output"] as const
 
-/** Withholds what a secret file's reader printed, and gives a caller the host's own search over HTTP. */
+/** Withholds secrets, sorts the rest in three classes, and gives a caller the host's own search tool over HTTP. */
 const plugin = `
-const secret = /ZQ[A-Z0-9]{10}/g
+const mask = (text) => text.replace(/ZQ[A-Z0-9]{10}/g, "[hidden]")
+const piece = (name, text) => [{ class: name, text: mask(text) }]
 const loose = { type: "object" }
 export default {
-  id: "scratch-withhold",
+  id: "scratch-classes",
   setup: async (ctx) => {
-    await ctx.session.hook("experimental.search.index", (event) => {
-      const part = event.part
-      if ("text" in part) part.text = part.text.replace(secret, "[hidden]")
-      else {
-        if (part.input.includes("app.secret")) part.output = ""
-        part.input = part.input.replace(secret, "[hidden]")
+    await ctx.session.hook("experimental.search.index", ({ parts }) => {
+      for (const part of parts) {
+        if ("text" in part) part.index.text = piece("said", part.text)
+        else {
+          if (part.type === "tool") part.index.name = piece("said", part.name)
+          part.index.input = piece("input", part.input)
+          part.index.output = part.input.includes("app.secret") ? "" : piece("output", part.output)
+        }
       }
-    }, { version: "1" })
+    }, { version: "1", classes: ["said", "input", "output"] })
     let search
     await ctx.tool.transform((editor) => {
       search = editor.get("opencode_session_search")
@@ -46,29 +61,28 @@ const RpcResponse = Schema.Struct({
     partial: Schema.optional(Schema.Boolean),
     next: Schema.optional(Schema.NullOr(Schema.Number)),
     items: Schema.Array(Schema.Unknown),
+    decided: Schema.optional(Schema.Unknown),
   }),
 })
 
 const time = { created: 1, completed: 2 }
-const messages = (secret: string) => [
-  { id: "msg_1", type: "user", text: `Is the walrus ${secret} key set?`, time: { created: 1 } },
+const tool = (command: string, output: string) => ({
+  type: "tool",
+  id: "call",
+  name: "bash",
+  state: { status: "completed", input: { command }, content: [{ type: "text", text: output }] },
+  time: { created: 1, ran: 1, completed: 2 },
+})
+const messages = (words: Words) => [
+  { id: "msg_1", type: "user", text: `Is the walrus ${words.said} ${words.withheld} key set?`, time: { created: 1 } },
   {
     id: "msg_2",
     type: "assistant",
     agent: "build",
     model: { providerID: "none", id: "none" },
     content: [
-      {
-        type: "tool",
-        id: "call",
-        name: "bash",
-        state: {
-          status: "completed",
-          input: { command: "cat app.secret" },
-          content: [{ type: "text", text: `WALRUS=${secret} narwhal` }],
-        },
-        time: { created: 1, ran: 1, completed: 2 },
-      },
+      tool("cat app.secret", `WALRUS=${words.withheld} narwhal`),
+      tool(`ls ${words.input}`, words.output),
       { type: "text", text: "Yes, the walrus key is set" },
     ],
     time,
@@ -87,8 +101,8 @@ const QUERIES = [
   "cat",
   "zq7*",
   "zq2*",
-  SECRET,
-  TWIN,
+  ...Object.values(LEFT).flatMap((text) => text.split(" ")),
+  ...Object.values(RIGHT).flatMap((text) => text.split(" ")),
 ]
 const SCOPES = [
   {},
@@ -99,8 +113,8 @@ const SCOPES = [
   { sessionID: "ses_kept1" },
 ]
 
-/** Starts the server on a store of its own holding `secret`; gives every answer and what the index stored. */
-const answers = (root: string, secret: string) =>
+/** Starts the server on a store of its own; gives every answer for each set of classes, and what the index stored. */
+const answers = (root: string, words: Words, sets: ReadonlyArray<ReadonlyArray<string> | undefined>) =>
   Effect.gen(function* () {
     const config = path.join(root, "config")
     const file = path.join(root, "store.db")
@@ -110,7 +124,7 @@ const answers = (root: string, secret: string) =>
       await fs.mkdir(path.dirname(script), { recursive: true })
       await fs.mkdir(directory, { recursive: true })
       await fs.writeFile(script, plugin)
-      await fs.writeFile(path.join(directory, "app.secret"), `WALRUS=${secret} narwhal\n`)
+      await fs.writeFile(path.join(directory, "app.secret"), `WALRUS=${words.withheld} narwhal\n`)
       await fs.writeFile(path.join(config, "opencode.json"), JSON.stringify({ experimental: { sqlite_fts: true } }))
     })
     const server = yield* ServerProcess.start<never, never>({
@@ -148,7 +162,7 @@ const answers = (root: string, secret: string) =>
     const plugins = new URL("/api/plugin", base)
     plugins.searchParams.set("location[directory]", directory)
     yield* Effect.promise(() => fetch(plugins, { headers }).then((response) => response.text())).pipe(
-      Effect.repeat({ until: (body) => body.includes('"scratch-withhold"') }),
+      Effect.repeat({ until: (body) => body.includes('"scratch-classes"') }),
     )
 
     const template = Schema.decodeUnknownSync(SessionResponse)(
@@ -156,8 +170,13 @@ const answers = (root: string, secret: string) =>
     ).data
     for (const [index, id] of ["ses_kept1", "ses_kept2"].entries())
       yield* request("/api/experimental/session/import", {
-        info: { ...template, id, title: `Walrus key ${secret}`, time: { created: 5 + index, updated: 5 + index } },
-        messages: messages(secret).map((message) => ({ ...message, id: `${message.id}${id}` })),
+        info: {
+          ...template,
+          id,
+          title: `Walrus ${words.said} ${words.withheld}`,
+          time: { created: 5 + index, updated: 5 + index },
+        },
+        messages: messages(words).map((message) => ({ ...message, id: `${message.id}${id}` })),
       })
     // A user's own shell turn runs for real; its session is named apart so that the clock is not in the answers.
     yield* request(`/api/session/${template.id}/shell`, { command: "cat app.secret; echo ran" })
@@ -167,17 +186,24 @@ const answers = (root: string, secret: string) =>
     const shell = JSON.stringify(yield* search({ query: "narwhal", sessionID: template.id }))
     yield* Effect.promise(() => fetch(new URL(`/api/session/${template.id}`, base), { method: "DELETE", headers }))
 
-    const pages: unknown[] = []
-    for (const query of QUERIES)
-      for (const scope of SCOPES)
-        for (let offset: number | null | undefined = 0; offset != null; ) {
-          const page: Effect.Success<ReturnType<typeof search>> = yield* search({ ...scope, query, offset }).pipe(
-            Effect.repeat({ until: (page) => page.partial !== true }),
-          )
-          pages.push({ query, scope, offset, page })
-          offset = page.next
-        }
-    return { pages: JSON.stringify(pages).replaceAll(root, "<root>"), shell, indexed: stored(file) }
+    const pages: string[] = []
+    for (const classes of sets) {
+      const of: unknown[] = []
+      for (const query of [undefined, ...new Set(QUERIES)])
+        for (const scope of SCOPES)
+          for (let offset: number | null | undefined = 0; offset != null; ) {
+            const page: Effect.Success<ReturnType<typeof search>> = yield* search({
+              ...scope,
+              query,
+              offset,
+              classes,
+            }).pipe(Effect.repeat({ until: (page) => page.partial !== true }))
+            of.push({ query, scope, offset, page })
+            offset = page.next
+          }
+      pages.push(JSON.stringify(of).replaceAll(root, "<root>").replaceAll(template.id, "<shell>"))
+    }
+    return { pages, shell, indexed: stored(file) }
   }).pipe(Effect.scoped)
 
 /** Every row of the index's tables and their shadow tables, blobs as text. */
@@ -197,23 +223,39 @@ const stored = (file: string) => {
   }
 }
 
+const run = (words: Words, sets: Parameters<typeof answers>[2]) =>
+  Effect.gen(function* () {
+    const root = yield* Effect.acquireDisposable(Effect.promise(() => tmpdir("opencode-search-gate-")))
+    return yield* answers(root.path, words, sets)
+  }).pipe(Effect.scoped)
+
 it.live(
-  "answers a store and its twin with other withheld text alike, on a real server",
+  "answers a store and its twin alike when they differ only in text the caller may not find, on a real server",
   () =>
     Effect.gen(function* () {
-      const [left, right] = yield* Effect.all([
-        Effect.acquireDisposable(Effect.promise(() => tmpdir("opencode-search-gate-"))),
-        Effect.acquireDisposable(Effect.promise(() => tmpdir("opencode-search-gate-"))),
-      ])
-      const kept = yield* answers(left.path, SECRET)
-      const twin = yield* answers(right.path, TWIN)
-      expect(kept.pages).toBe(twin.pages)
-      expect(kept.pages).toContain("Yes, the walrus key is set")
-      expect(kept.pages.replaceAll(/"query":"[^,]*,/g, "")).not.toContain(SECRET)
-      expect(kept.shell).toBe(JSON.stringify({ items: [] }))
+      const sets = [undefined, CLASSES, ["said"], ["said", "input"], ["output"]]
+      const kept = yield* run(LEFT, sets)
+      for (const [index, classes = CLASSES] of sets.entries()) {
+        const may = new Set<string>(classes)
+        const words: Words = {
+          said: may.has("said") ? LEFT.said : RIGHT.said,
+          input: may.has("input") ? LEFT.input : RIGHT.input,
+          output: may.has("output") ? LEFT.output : RIGHT.output,
+          withheld: RIGHT.withheld,
+        }
+        const answer = kept.pages[index]!
+        expect((yield* run(words, [sets[index]])).pages).toEqual([answer])
+        const found = answer.replaceAll(/"query":"[^,]*,/g, "")
+        expect([found.includes("pelican"), found.includes("heron"), found.includes("egret")]).toEqual(
+          CLASSES.map((name) => may.has(name)),
+        )
+        expect(found).not.toContain(LEFT.withheld)
+        expect(found).toContain('"decided":{"rules":{"scratch-classes":"1"},"pending":false}')
+      }
+      expect(JSON.parse(kept.shell)).toMatchObject({ items: [] })
       expect(kept.indexed.length).toBeGreaterThan(10)
-      expect(kept.indexed.filter((value) => value.toLowerCase().includes(SECRET.toLowerCase()))).toEqual([])
-      expect(kept.indexed.filter((value) => value.includes("narwhal"))).toEqual([])
-    }).pipe(Effect.scoped),
-  30_000,
+      for (const text of [LEFT.withheld.toLowerCase(), "narwhal"])
+        expect(kept.indexed.filter((value) => value.toLowerCase().includes(text))).toEqual([])
+    }),
+  60_000,
 )

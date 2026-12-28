@@ -1,15 +1,14 @@
 import type { Effect, Scope } from "effect"
-import type { SessionSearchIndexing } from "../search-index.js"
+import type { SessionSearchIndexing, SessionSearchOptions } from "../search-index.js"
 
 export interface Registration {
   readonly dispose: Effect.Effect<void>
 }
 
-export interface ModelHookOptions {
+/** An `experimental.search.index` hook takes {@link SessionSearchOptions}; the others ignore those. */
+export interface ModelHookOptions extends SessionSearchOptions {
   /** Limits the hook to one provider. Unscoped hooks apply to every provider. */
   readonly providerID?: string
-  /** Names what an `experimental.search.index` hook decides (see {@link SessionSearchIndexing}). Others ignore it. */
-  readonly version?: string
 }
 
 export type Hooks<Spec, Failures extends Record<keyof Spec, unknown> = Record<keyof Spec, never>> = <

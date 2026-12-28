@@ -161,31 +161,61 @@ is recorded, before the Session continues, and not for one that fails or is inte
 and changes nothing else.
 
 An `experimental.search.index` hook decides what the session search index holds, and so all that a search can match,
-rank, count, quote or page by. It runs for each text about to be indexed: a session's title, a user's message, an
-assistant's text, a compaction's summary, a tool call, and a user's own shell turn, whose `input` and `output` come apart
-and whole. Change the texts, `""` for none, or set `withhold` to keep the whole part out:
+rank, count, quote or page by. It gets the texts about to be indexed, many at a time: a session's title, a user's message,
+an assistant's text, a compaction's summary, a tool call, and a user's own shell turn, whose `input` and `output` come
+apart and whole. Each part's `index` is what will be indexed. Change it, to `""` for nothing or to pieces in classes of
+your own, or set `withhold` to keep the whole part out:
 
 ```ts
 yield *
   ctx.session.hook(
     "experimental.search.index",
-    ({ part }) =>
+    ({ parts }) =>
       Effect.sync(() => {
-        if (part.type === "tool" || part.type === "shell") {
-          if (part.input.includes(".env")) part.output = ""
+        for (const part of parts) {
+          if (part.type === "tool" || part.type === "shell") {
+            const secret = part.input.includes(".env")
+            part.index.output = secret ? "" : [{ class: "output", text: part.output }]
+            part.index.input = [{ class: "said", text: part.input }]
+            if (part.type === "tool") part.index.name = [{ class: "said", text: part.name }]
+          } else part.index.text = [{ class: "said", text: part.text }]
         }
       }),
-    { version: "1" },
+    { version: "1", classes: ["said", "output"] },
   )
 ```
 
+A class says who may find a text. A search that names `classes` answers as if the index held only those: text in another
+class, or in none, changes no match, rank, count, snippet, title or page. A search that names none finds all that is not
+withheld. Cut a text between words, since a word or a phrase is not found across two classes. Each class is a full-text
+table of its own, so keep them few.
+
 There is one index for every session of the database, so the hook decides for all of them, whichever location registered
-it; decide by the text, never by who searches. A hook that fails, returns a value, leaves a wrong type or takes over five
-seconds keeps its part out, and the host logs the first such failure. Change `version` whenever the same text could be
-decided otherwise: the index is then emptied, what it held is overwritten in the database file, and it is built again,
-with searches `partial` meanwhile. The index remembers which plugins decide. While one is missing, new and changed text
-stays out and searches stay `partial`, since it may only have failed to load; register the hook every time the plugin
-starts, because a start without it makes the index forget the plugin and take all text again.
+it. Decide by the text; who searches is settled at the search. To narrow the host's own search tool, wrap it, which is also
+how a plugin reads what the index was built by. The fork has no other way to search: no HTTP route does.
+
+```ts
+yield *
+  ctx.tool.transform((editor) =>
+    editor.update("opencode_session_search", (tool) => {
+      const { execute } = tool
+      tool.execute = (input, call) =>
+        execute({ ...input, classes: isRoot(call.sessionID) ? undefined : ["said"] }, call)
+    }),
+  )
+```
+
+`classes` is not in the tool's schema, so a model that sends it has it dropped. The answer's `decided` (typed
+`SessionSearchDecided` in `@opencode/plugin/search-index`, and not shown to a model) is there once any plugin's hook
+decides, and only then: `rules` holds each deciding plugin's hook version, and `pending` is true until the index is built
+by the rules now registered. While it is, answers are `partial`.
+
+A hook that fails, returns a value or takes over five seconds is asked about each part alone; what it fails on then, or
+leaves with a wrong type or an unregistered class, stays out, and the host logs the first such failure. Change `version`
+whenever the same text could be decided otherwise, its class included. Another `version` or `classes` empties the index,
+overwrites what it held in the database file, and builds it again. The index remembers which plugins decide. While one is
+missing, new and changed text stays out and searches stay `partial`, since it may only have failed to load; register the
+hook every time the plugin starts, because a start without it makes the index forget the plugin and take all text again.
 
 ## Reloading A Domain
 

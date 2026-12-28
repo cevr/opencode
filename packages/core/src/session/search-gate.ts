@@ -1,23 +1,14 @@
 export * as SessionSearchGate from "./search-gate.js"
 
 import { sql } from "drizzle-orm"
-import {
-  Cause,
-  Context,
-  Effect,
-  Exit,
-  Fiber,
-  Latch,
-  Layer,
-  Option,
-  Queue,
-  Schema,
-  Scope,
-  Semaphore,
-  Stream,
-} from "effect"
+import { Cause, Context, Effect, Exit, Fiber, Latch, Layer, Queue, Scope, Semaphore, Stream } from "effect"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
-import type { SessionSearchIndexing, SessionSearchPart } from "@opencode/plugin/search-index"
+import type {
+  SessionSearchDecided,
+  SessionSearchIndexing,
+  SessionSearchOptions,
+  SessionSearchPart,
+} from "@opencode/plugin/search-index"
 import type { Plugin } from "@opencode/schema/plugin"
 import { SessionEvent } from "@opencode/schema/session-event"
 import { Bus } from "../bus.js"
@@ -25,6 +16,7 @@ import { Database } from "../database/database.js"
 import { SessionMessage } from "./message.js"
 import { SessionSchema } from "./schema.js"
 import { SessionSearchGateSql } from "./search-gate-sql.js"
+import { SessionSearchGateText } from "./search-gate-text.js"
 import { SessionSearchIndex } from "./search-index.js"
 
 /**
@@ -33,6 +25,8 @@ import { SessionSearchIndex } from "./search-index.js"
  * emptied and built again, and from then on a changed source only loses its entry and waits in a queue. {@link
  * Interface.drain} takes it from there, asks the hooks, and writes what they leave; nothing else writes text.
  *
+ * - A hook gets many texts in one call, and may give each, or pieces of it, a class. A search that names classes reads the
+ *   tables of those alone (see {@link SessionSearchGateSql}).
  * - The hooks run with no transaction open. A decision is written only while its queue entry and the index's epoch are
  *   still the ones it was made for (`test/session-search-gate/SearchGate.tla` models this).
  * - The index remembers the rules it was built under. While one of them has no plugin here to answer for it, sources
@@ -47,7 +41,7 @@ type Gate = SessionSearchGateSql.Gate
 
 export const Hook = "experimental.search.index"
 
-/** Longest one hook may take over one part. */
+/** Longest one hook may take over one call. */
 const HOOK_LIMIT = "5 seconds"
 /** Longest a search waits for the sources queued before it. */
 const SEARCH_LIMIT = "2 seconds"
@@ -56,19 +50,29 @@ const ERASE_PAGES = 4096
 const ERASE_ATTEMPTS = 5
 const ERASE_RETRY = "1 second"
 
-interface Rule {
-  readonly version: string
-}
+type Callback = (event: SessionSearchIndexing) => Effect.Effect<unknown, unknown>
+type Rule = SessionSearchGateSql.Rule
 interface Registered extends Rule {
   readonly plugin: string
-  readonly callback: (event: SessionSearchIndexing) => Effect.Effect<unknown, unknown>
+  readonly callback: Callback
+}
+const sameRule = (left: Rule | undefined, right: Rule) =>
+  left?.version === right.version &&
+  left.classes.length === right.classes.length &&
+  left.classes.every((name, index) => name === right.classes[index])
+
+/** Text of one part in one class, a field each. */
+interface Share {
+  readonly part: number
+  readonly class: string
+  readonly texts: ReadonlyArray<string>
 }
 
 export interface Interface {
   readonly register: (input: {
     readonly plugin: string
-    readonly callback: (event: SessionSearchIndexing) => Effect.Effect<unknown, unknown>
-    readonly version?: string
+    readonly callback: Callback
+    readonly options?: SessionSearchOptions
   }) => Effect.Effect<{ readonly dispose: Effect.Effect<void> }, never, Scope.Scope>
   /**
    * Announces a location whose plugins are starting: the build of a new index waits for it, so it does not begin
@@ -88,8 +92,11 @@ export interface Interface {
   /** Waits a moment for the sources already queued. */
   readonly caughtUp: Effect.Effect<void>
   /** Whether a search may read the index in this state. */
-  readonly open: (state: { readonly version: number } | undefined) => boolean
+  readonly open: (state: StoredState) => boolean
+  /** What a search's answer says of the rules behind it; nothing while no plugin decides. */
+  readonly decided: (state: StoredState) => SessionSearchDecided
 }
+type StoredState = { readonly version: number } | undefined
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionSearchGate") {}
 
@@ -121,14 +128,19 @@ export const layer = Layer.effect(
       })
 
     const register: Interface["register"] = Effect.fn("SessionSearchGate.register")(function* (input) {
-      const version = typeof input.version === "string" ? input.version : ""
-      const hook: Registered = { plugin: input.plugin, version, callback: input.callback }
+      // Plain JavaScript may pass anything.
+      const { version, classes }: { version?: unknown; classes?: unknown } = input.options ?? {}
+      const rule: Rule = {
+        version: typeof version === "string" ? version : "",
+        classes: Array.isArray(classes) ? classes.filter((name) => typeof name === "string" && name !== "") : [],
+      }
+      const hook: Registered = { ...rule, plugin: input.plugin, callback: input.callback }
       hooks.add(hook)
       const dispose = Effect.sync(() => void hooks.delete(hook))
       yield* Effect.addFinalizer(() => dispose)
       removed.delete(input.plugin)
-      if (wanted.get(input.plugin)?.version !== version) {
-        wanted.set(input.plugin, { version })
+      if (!sameRule(wanted.get(input.plugin), rule)) {
+        wanted.set(input.plugin, rule)
         revision++
       }
       yield* Queue.offer(changes, undefined)
@@ -166,7 +178,7 @@ export const layer = Layer.effect(
     const regate = (gate: Gate | undefined): Gate | undefined => {
       const rules: Record<string, Rule> = {}
       for (const [plugin, rule] of Object.entries(gate?.rules ?? {})) if (!removed.has(plugin)) rules[plugin] = rule
-      for (const [plugin, rule] of wanted) if (rules[plugin]?.version !== rule.version) rules[plugin] = rule
+      for (const [plugin, rule] of wanted) if (!sameRule(rules[plugin], rule)) rules[plugin] = rule
       const names = Object.keys(rules)
       if (names.length === 0) return undefined
       const before = Object.keys(gate?.rules ?? {})
@@ -204,65 +216,108 @@ export const layer = Layer.effect(
       )
     })
 
-    const run = Effect.fnUntraced(function* (hook: Registered, event: SessionSearchIndexing) {
-      const { type } = event.part
-      const exit = yield* Effect.suspend(() => hook.callback(event)).pipe(Effect.timeout(HOOK_LIMIT), Effect.exit)
-      const problem = Exit.isFailure(exit)
+    /** Asks one hook about shares of sources. A share it fails on, or leaves in a wrong shape, is kept out. */
+    const ask = Effect.fnUntraced(function* (
+      hook: Registered,
+      sources: ReadonlyArray<SessionSearchGateText.Source>,
+      shares: ReadonlyArray<Share & { readonly source: number }>,
+      allowed: ReadonlySet<string>,
+    ): Effect.fn.Return<ReadonlyArray<ReadonlyArray<Share & { readonly source: number }>>> {
+      const parts = shares.map((share) => toPart(sources[share.source], share))
+      const exit = yield* Effect.suspend(() => hook.callback({ parts: [...parts] })).pipe(
+        Effect.timeout(HOOK_LIMIT),
+        Effect.exit,
+      )
+      const failed = Exit.isFailure(exit)
         ? `it failed (${failureName(exit.cause)})`
         : exit.value !== undefined
           ? "it returned a value"
-          : event.part.type !== type || Option.isNone(decodeEvent(event))
-            ? "it left a wrong shape"
-            : undefined
-      if (problem === undefined) return !event.withhold
-      // Its error's message may quote the text it was given.
-      yield* once(`hook ${hook.plugin} ${hook.version}`, "a session search hook kept a part out of the index", {
-        plugin: hook.plugin,
-        problem,
-        sessionID: event.sessionID,
-        messageID: event.messageID,
-      })
-      return false
+          : undefined
+      // Only the parts it fails on alone are kept out.
+      if (failed !== undefined && shares.length > 1)
+        return yield* Effect.forEach(shares, (share) =>
+          ask(hook, sources, [share], allowed).pipe(Effect.map(([left]) => left ?? [])),
+        )
+      const out: Array<ReadonlyArray<Share & { readonly source: number }>> = []
+      for (const [index, share] of shares.entries()) {
+        const part = parts[index]!
+        const left = failed ?? answered(part, share, allowed)
+        if (typeof left !== "string") {
+          out.push(left.map((item) => ({ ...item, source: share.source })))
+          continue
+        }
+        out.push([])
+        // Its error's message may quote the text it was given.
+        yield* once(`hook ${hook.plugin} ${hook.version}`, "a session search hook kept a part out of the index", {
+          plugin: hook.plugin,
+          problem: left,
+          sessionID: part.sessionID,
+          messageID: part.messageID,
+        })
+      }
+      return out
     })
 
-    /** The one place that says what a text is indexed as. */
+    /** The one place that says what the sources' texts are indexed as: the hooks in turn, all sources in one call each. */
     const decide = Effect.fnUntraced(function* (
       rules: ReadonlyArray<Registered>,
-      sessionID: string,
-      messageID: string | undefined,
-      stored: SessionSearchPart,
+      sources: ReadonlyArray<SessionSearchGateText.Source>,
     ) {
-      let part: SessionSearchPart = { ...stored }
-      for (const hook of rules) {
-        const event: SessionSearchIndexing = {
-          sessionID: SessionSchema.ID.make(sessionID),
-          ...(messageID === undefined ? {} : { messageID: SessionMessage.ID.make(messageID) }),
-          part: { ...part },
-          withhold: false,
-        }
-        if (!(yield* run(hook, event))) return undefined
-        // A copy, so a hook that still holds the event cannot change what was checked.
-        part = { ...event.part }
-      }
-      return part
+      const classes = SessionSearchGateSql.classes({
+        rules: Object.fromEntries(rules.map((rule) => [rule.plugin, rule])),
+      })
+      const allowed = new Set(classes)
+      let shares = sources.flatMap((source, index) =>
+        source.parts.map((part, at) => ({ source: index, part: at, class: "", texts: part.texts })),
+      )
+      for (const hook of rules) if (shares.length > 0) shares = (yield* ask(hook, sources, shares, allowed)).flat()
+      const bySource = Map.groupBy(shares, (share) => share.source)
+      return sources.map((source, index) => {
+        const mine = bySource.get(index) ?? []
+        const pieces = source.parts.flatMap((part, at) => {
+          const ofPart = mine.filter((share) => share.part === at)
+          return part.texts.flatMap((_, field) =>
+            ofPart.map((share) => ({
+              part: at,
+              field,
+              class: classes.indexOf(share.class),
+              text: share.texts[field] ?? "",
+            })),
+          )
+        })
+        return { source, pieces }
+      })
     })
 
-    const answer = Effect.fnUntraced(function* (
-      rules: ReadonlyArray<Registered>,
-      entry: { readonly id: number; readonly source: string },
-    ) {
-      const source = yield* read(db, entry.source)
-      if (!source) return { id: entry.id }
-      const parts: Array<SessionSearchPart> = []
-      let same = true
-      for (const stored of source.parts) {
-        const part = yield* decide(rules, source.session, source.type === "title" ? undefined : entry.source, stored)
-        if (part) parts.push(part)
-        if (!part || JSON.stringify(part) !== JSON.stringify(stored)) same = false
+    const entry = (
+      id: number,
+      { source, pieces }: Effect.Success<ReturnType<typeof decide>>[number],
+    ): SessionSearchGateSql.Entry => {
+      const cut = SessionSearchGateText.cut(source.parts, pieces)
+      const texts = new Map(
+        Array.from(Map.groupBy(cut, (piece) => piece.class)).map(([position, items]) => {
+          const text = SessionSearchGateText.join(items)
+          return [position, /[^\0-\x7f]/.test(text) ? SessionSearchIndex.foldText(text) : text] as const
+        }),
+      )
+      const kept = pieces.filter((piece) => piece.text !== "")
+      const same =
+        kept.length === source.parts.flatMap((part) => part.texts.filter((text) => text !== "")).length &&
+        kept.every((piece) => piece.class === 0 && source.parts[piece.part]?.texts[piece.field] === piece.text)
+      return {
+        id,
+        source: source.id,
+        session: source.session,
+        column: source.column,
+        texts,
+        ...(same ? {} : { pieces: SessionSearchGateText.encode(source.parts, cut) }),
       }
-      return { id: entry.id, decision: { ...entry, session: source.session, ...stage(source.type, parts, same) } }
-    })
-    type Answer = Effect.Success<ReturnType<typeof answer>>
+    }
+    interface Answer {
+      readonly id: number
+      /** Absent when the source is gone. */
+      readonly entry?: SessionSearchGateSql.Entry
+    }
 
     const write = (epoch: number, answers: ReadonlyArray<Answer>) =>
       SessionSearchIndex.immediate(
@@ -275,15 +330,10 @@ export const layer = Layer.effect(
           const waiting = new Set(
             (yield* db.all<{ id: number }>(sql`SELECT id FROM ${queue} WHERE id IN (${ids})`)).map((row) => row.id),
           )
-          const decisions = answers.flatMap((item) => (item.decision && waiting.has(item.id) ? [item.decision] : []))
-          yield* SessionSearchGateSql.staged(
+          yield* SessionSearchGateSql.insert(
             db,
-            decisions,
-            SessionSearchIndex.reindexBatch(
-              db,
-              state.layout,
-              decisions.map((item) => ({ id: item.source, session: item.session })),
-            ),
+            state.layout,
+            answers.flatMap((item) => (item.entry && waiting.has(item.id) ? [item.entry] : [])),
           )
           yield* db.run(sql`DELETE FROM ${queue} WHERE id IN (${ids})`)
         }),
@@ -299,7 +349,7 @@ export const layer = Layer.effect(
             if (!gate) return
             const rules = new Array<Registered>()
             for (const [plugin, rule] of Object.entries(gate.rules)) {
-              const hook = [...hooks].findLast((item) => item.plugin === plugin && item.version === rule.version)
+              const hook = [...hooks].findLast((item) => item.plugin === plugin && sameRule(item, rule))
               if (hook) rules.push(hook)
             }
             if (rules.length < Object.keys(gate.rules).length)
@@ -315,7 +365,17 @@ export const layer = Layer.effect(
               )
               .pipe(Effect.orDie)
             if (entries.length === 0) return
-            const answers = yield* Effect.forEach(entries, (entry) => answer(rules, entry))
+            const sources = yield* SessionSearchGateText.read(
+              db,
+              entries.map((item) => item.source),
+            )
+            const decided = new Map(
+              (yield* decide(rules, Array.from(sources.values()))).map((item) => [item.source.id, item]),
+            )
+            const answers = entries.map(({ id, source }): Answer => {
+              const decision = decided.get(source)
+              return decision ? { id, entry: entry(id, decision) } : { id }
+            })
             const exit = yield* write(gate.epoch, answers).pipe(Effect.exit)
             if (Exit.isFailure(exit)) {
               if (Cause.hasInterrupts(exit.cause) || SessionSearchIndex.isBusy(exit.cause)) return yield* exit
@@ -383,6 +443,17 @@ export const layer = Layer.effect(
       return [...wanted.keys()].every((plugin) => rules?.[plugin] !== undefined)
     }
 
+    const decided: Interface["decided"] = (state) => {
+      const gate = gateOf(state)
+      if (!gate && wanted.size === 0) return {}
+      return {
+        decided: {
+          rules: Object.fromEntries(Object.entries(gate?.rules ?? {}).map(([plugin, rule]) => [plugin, rule.version])),
+          pending: !open(state) || !SessionSearchIndex.current(state) || state.status !== "done",
+        },
+      }
+    }
+
     const caughtUp = Effect.gen(function* () {
       if (hooks.size === 0) return
       if (applied === revision && !open(yield* SessionSearchIndex.state(db))) {
@@ -407,14 +478,14 @@ export const layer = Layer.effect(
       follow,
       caughtUp,
       open,
+      decided,
     })
   }),
 )
 
 export const node = makeGlobalNode({ service: Service, layer, deps: [Database.node, Bus.node] })
 
-const gateOf = (state: { readonly version: number } | undefined) =>
-  SessionSearchIndex.current(state) ? state.gate : undefined
+const gateOf = (state: StoredState) => (SessionSearchIndex.current(state) ? state.gate : undefined)
 
 /** How many sources wait for a decision. */
 export const waiting = Effect.fnUntraced(function* (db: DatabaseService, state: State) {
@@ -426,170 +497,101 @@ export const waiting = Effect.fnUntraced(function* (db: DatabaseService, state: 
 })
 
 /**
- * What to show of the sources whose text a plugin changed, in place of what they hold; nothing for one that still waits
- * for its decision.
+ * What to show of a source in place of what it holds: the text a search of these classes finds it by, undefined for all
+ * of it as stored, and "" for one that still waits for its decision or has nothing for this caller.
  */
 export const shown = Effect.fnUntraced(function* (
   db: DatabaseService,
-  state: { readonly version: number } | undefined,
+  state: StoredState,
   sources: ReadonlyArray<string>,
+  named: ReadonlyArray<string> | undefined,
 ) {
-  if (!gateOf(state) || sources.length === 0) return new Map<string, string>()
-  const ids = SessionSearchGateSql.list(sources)
-  const rows = yield* db
-    .all<{ source: string; text: string }>(
-      sql`SELECT source_id AS source, text FROM ${sql.raw(SessionSearchGateSql.Decided)} WHERE source_id IN (${ids})
-        UNION ALL SELECT source_id, '' FROM ${sql.raw(SessionSearchGateSql.Queue)} WHERE source_id IN (${ids})`,
+  const gate = gateOf(state)
+  const texts = new Map<string, string>()
+  if (gate && sources.length > 0) {
+    const ids = SessionSearchGateSql.list(sources)
+    const rows = yield* db
+      .all<{ source: string; pieces: string | null }>(
+        sql`SELECT source_id AS source, pieces FROM ${sql.raw(SessionSearchGateSql.Decided)} WHERE source_id IN (${ids})
+          UNION ALL SELECT source_id, NULL FROM ${sql.raw(SessionSearchGateSql.Queue)} WHERE source_id IN (${ids})`,
+      )
+      .pipe(Effect.orDie)
+    const stored = yield* SessionSearchGateText.read(
+      db,
+      rows.map((row) => row.source),
     )
-    .pipe(Effect.orDie)
-  return new Map(rows.map((row) => [row.source, row.text]))
+    const classes = SessionSearchGateSql.classes(gate)
+    for (const row of rows) {
+      const pieces =
+        row.pieces === null ? [] : SessionSearchGateText.decode(stored.get(row.source)?.parts ?? [], row.pieces)
+      const visible = named
+        ? pieces.filter((piece) => piece.class > 0 && named.includes(classes[piece.class] ?? ""))
+        : pieces
+      texts.set(row.source, SessionSearchGateText.join(visible))
+    }
+  }
+  return (source: string) => texts.get(source) ?? (named ? "" : undefined)
 })
 
-const decodeEvent = Schema.decodeUnknownOption(
-  Schema.Struct({
-    withhold: Schema.Boolean,
-    part: Schema.Union([
-      Schema.Struct({ type: Schema.Literals(["title", "user", "text", "summary"]), text: Schema.String }),
-      Schema.Struct({ type: Schema.Literal("tool"), name: Schema.String, input: Schema.String, output: Schema.String }),
-      Schema.Struct({ type: Schema.Literal("shell"), input: Schema.String, output: Schema.String }),
-    ]),
-  }),
-)
+/** A share as a hook gets it, `index` holding the same. */
+const toPart = (source: SessionSearchGateText.Source | undefined, share: Share): SessionSearchPart => {
+  const type = source?.parts[share.part]?.type ?? "text"
+  const texts = () =>
+    Object.fromEntries(SessionSearchGateText.Fields[type].map((name, at) => [name, share.texts[at] ?? ""]))
+  // The fields are those of the type, which the compiler cannot follow through the lookup.
+  return {
+    sessionID: SessionSchema.ID.make(source?.session ?? ""),
+    ...(!source || source.id === source.session ? {} : { messageID: SessionMessage.ID.make(source.id) }),
+    ...(share.class === "" ? {} : { class: share.class }),
+    type,
+    ...texts(),
+    index: texts(),
+    withhold: false,
+  } as unknown as SessionSearchPart
+}
+
+/** What a hook left of a share, by class, or what is wrong with it. Reads each value once, as a hook may still hold it. */
+const answered = (
+  part: SessionSearchPart,
+  share: Share,
+  allowed: ReadonlySet<string>,
+): string | ReadonlyArray<Share> => {
+  const { withhold, index }: { withhold: unknown; index: unknown } = part
+  if (typeof withhold !== "boolean" || typeof index !== "object" || index === null) return "it left a wrong shape"
+  if (withhold) return []
+  const texts = new Map<string, Array<Array<string>>>()
+  const names = SessionSearchGateText.Fields[part.type]
+  const add = (name: string, field: number, text: string) => {
+    const fields = texts.get(name) ?? names.map(() => [])
+    texts.set(name, fields)
+    fields[field]!.push(text)
+  }
+  for (const [field, name] of names.entries()) {
+    const value: unknown = (index as Record<string, unknown>)[name]
+    if (typeof value === "string") {
+      if (value !== "") add(share.class, field, value)
+      continue
+    }
+    if (!Array.isArray(value)) return "it left a wrong shape"
+    for (const piece of value as ReadonlyArray<unknown>) {
+      if (typeof piece !== "object" || piece === null) return "it left a wrong shape"
+      const { text, class: given = share.class } = piece as { readonly text?: unknown; readonly class?: unknown }
+      if (typeof text !== "string" || typeof given !== "string") return "it left a wrong shape"
+      if (!allowed.has(given)) return "it named a class it was not registered with"
+      if (text !== "") add(given, field, text)
+    }
+  }
+  return Array.from(texts, ([name, fields]) => ({
+    part: share.part,
+    class: name,
+    texts: fields.map((pieces) => pieces.join("\n")),
+  }))
+}
 
 const failureName = (cause: Cause.Cause<unknown>) => {
   const error = Cause.squash(cause)
   return error instanceof Error ? error.name : typeof error
 }
-
-type Kind = "title" | "user" | "assistant" | "compaction" | "shell"
-interface Source {
-  readonly session: string
-  readonly type: Kind
-  readonly parts: ReadonlyArray<SessionSearchPart>
-}
-
-/** A stored source's texts, the ones the index's view reads, whole. Undefined when the source is gone. */
-const read = Effect.fnUntraced(function* (db: DatabaseService, source: string): Effect.fn.Return<Source | undefined> {
-  const session = yield* db
-    .get<{ title: string | null }>(sql`SELECT title FROM session_v2 WHERE id = ${source}`)
-    .pipe(Effect.orDie)
-  if (session) return { session: source, type: "title", parts: [{ type: "title", text: session.title ?? "" }] }
-  const row = yield* db
-    .get<{
-      session: string
-      type: string
-      data: string
-    }>(sql`SELECT session_id AS session, type, data FROM session_message WHERE id = ${source}`)
-    .pipe(Effect.orDie)
-  if (!row) return undefined
-  const data = record(parse(row.data))
-  const parts = (): SessionSearchPart[] => {
-    if (row.type === "user") return [{ type: "user", text: string(data.text) }]
-    if (row.type === "compaction")
-      return data.status === "completed" ? [{ type: "summary", text: string(data.summary) }] : []
-    if (row.type === "shell")
-      return [{ type: "shell", input: string(data.command), output: string(record(data.output).output) }]
-    return []
-  }
-  if (row.type !== "assistant") return { session: row.session, type: row.type as Kind, parts: parts() }
-  if (record(data.time).completed == null) return { session: row.session, type: "assistant", parts: [] }
-  const stored = yield* db
-    .all<{
-      type: string
-      data: string
-    }>(
-      sql`SELECT type, data FROM session_part WHERE message_id = ${source} AND type IN ('text', 'tool') ORDER BY ordinal`,
-    )
-    .pipe(Effect.orDie)
-  const inline = Array.isArray(data.content) ? data.content.map(record) : []
-  return {
-    session: row.session,
-    type: "assistant",
-    parts: [
-      ...stored.flatMap((item) => contentPart(item.type, record(parse(item.data)))),
-      ...inline.flatMap((item) => contentPart(item.type, item)),
-    ],
-  }
-})
-
-const contentPart = (type: unknown, data: Record<string, unknown>): SessionSearchPart[] => {
-  if (type === "text") return [{ type, text: string(data.text) }]
-  if (type !== "tool") return []
-  const state = record(data.state)
-  const content =
-    (state.status === "completed" || state.status === "error") && Array.isArray(state.content) ? state.content : []
-  const output = [
-    record(state.error).message,
-    ...content.map(record).flatMap((item) => (item.type === "text" ? [item.text] : [])),
-  ].filter((item) => typeof item === "string")
-  return [{ type, name: string(data.name), input: string(state.input), output: output.join("\n") }]
-}
-
-/** The rows the view reads decided texts from, and all of them as one text when a plugin changed any. */
-const stage = (
-  type: Kind,
-  parts: ReadonlyArray<SessionSearchPart>,
-  same: boolean,
-): Pick<SessionSearchGateSql.Decision, "title" | "message" | "parts" | "text"> => {
-  const text = same ? {} : { text: quoted(parts) }
-  const [part] = parts
-  if (type === "title") return { parts: [], ...text, ...(part?.type === "title" ? { title: part.text } : {}) }
-  if (type === "assistant")
-    return {
-      ...text,
-      message: { type, data: { time: { completed: 1 } } },
-      parts: parts.flatMap((item): Array<{ readonly type: string; readonly data: unknown }> => {
-        if (item.type === "text") return [{ type: item.type, data: { type: item.type, text: item.text } }]
-        if (item.type !== "tool") return []
-        const content = [{ type: "text", text: item.output }]
-        return [
-          {
-            type: item.type,
-            data: { type: item.type, name: item.name, state: { status: "completed", input: item.input, content } },
-          },
-        ]
-      }),
-    }
-  const data =
-    part?.type === "user"
-      ? { text: part.text }
-      : part?.type === "summary"
-        ? { status: "completed", summary: part.text }
-        : part?.type === "shell"
-          ? { command: part.input, output: { output: part.output } }
-          : undefined
-  return { parts: [], ...text, ...(data ? { message: { type, data } } : {}) }
-}
-
-/** The JavaScript side of the index's view, which a snippet is cut from. */
-const quoted = (parts: ReadonlyArray<SessionSearchPart>) => {
-  const { MaxText, ToolInput, ToolOutput, readableHead } = SessionSearchIndex
-  return parts
-    .map((part) => {
-      if (part.type === "tool")
-        return [part.name, readableHead(part.input, ToolInput) ?? "", readableHead(part.output, ToolOutput) ?? ""].join(
-          "\n",
-        )
-      if (part.type === "shell")
-        return [part.input.slice(0, ToolInput), readableHead(part.output, ToolOutput) ?? ""].join("\n")
-      return part.text.slice(0, MaxText)
-    })
-    .filter((text) => text.trim() !== "")
-    .join("\n\n")
-    .slice(0, MaxText)
-}
-
-const parse = (text: string): unknown => {
-  try {
-    return JSON.parse(text)
-  } catch {
-    return undefined
-  }
-}
-const record = (value: unknown): Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : {}
-/** As SQLite's json_extract gives it: a string as it is, nothing for null, else its JSON. */
-const string = (value: unknown) => (typeof value === "string" ? value : value == null ? "" : JSON.stringify(value))
 
 /** Runs `effect` with SQLite overwriting whatever it deletes or frees. */
 const securely = <A, E>(db: DatabaseService, effect: Effect.Effect<A, E>) =>

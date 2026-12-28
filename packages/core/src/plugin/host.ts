@@ -833,8 +833,8 @@ export const makeFactory = Effect.fn("PluginHost.makeFactory")(function* (plugin
         name === SessionSearchGate.Hook
           ? searchGate.register({
               plugin: pluginID,
-              version: options?.version,
               callback: callback as Parameters<typeof searchGate.register>[0]["callback"],
+              options,
             })
           : hooks.register("session", name, callback, options),
     },

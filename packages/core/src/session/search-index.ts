@@ -421,7 +421,7 @@ const reindexNow = (layout: Layout, id: string, session: string) =>
 /** A streaming assistant or a running shell is not indexed until it finishes, so it keeps its last finished text meanwhile. */
 const sourceTriggers = (layout: Layout, gate: State["gate"]) => ({
   ...sourceWrites(layout, gate ? queueNow : reindexNow),
-  ...SessionSearchGateSql.triggers(gate !== undefined),
+  ...SessionSearchGateSql.triggers(gate),
 })
 /** What a gated index's triggers do instead of {@link reindexNow}: the source has no entry until it is decided. */
 const queueNow = (layout: Layout, id: string) => `${remove(layout, id)}\n${SessionSearchGateSql.queue(id)}`
@@ -443,6 +443,10 @@ const fts = (name: string, layout: Layout) =>
   layout === "compact"
     ? `CREATE VIRTUAL TABLE ${name} USING fts5(${Columns}, content='', contentless_delete=1, ${Tokenizer})`
     : `CREATE VIRTUAL TABLE ${name} USING fts5(${Columns}, content='session_search_document', content_rowid='id', ${Tokenizer})`
+
+/** A gated index's table for one class, which outside the compact layout keeps its own text to remove an entry by. */
+const classFts = (name: string, layout: Layout) =>
+  layout === "compact" ? fts(name, layout) : `CREATE VIRTUAL TABLE ${name} USING fts5(${Columns}, ${Tokenizer})`
 
 /** Per layout: the document table and any triggers on it. */
 const Layouts = {
@@ -470,14 +474,14 @@ const expected = (layout: Layout, gate: State["gate"]) => [
   "session_search_source",
   ...Object.keys(sourceTriggers(layout, gate)),
   ...Object.keys(Layouts[layout].triggers),
-  ...(gate ? SessionSearchGateSql.Objects : []),
+  ...SessionSearchGateSql.objects(gate),
 ]
 
 /**
  * Bulk-reindexes a batch of sources using bound `IN (?, ...)` lists (not subqueries) on `source.source_id`, so SQLite
  * pushes `id = ?` into both arms of `session_search_source` on SQLite < 3.46 as well.
  */
-export const reindexBatch = Effect.fnUntraced(function* (
+const reindexBatch = Effect.fnUntraced(function* (
   db: DatabaseService,
   layout: Layout,
   rows: ReadonlyArray<{ readonly id: string; readonly session: string }>,
@@ -532,7 +536,7 @@ const queueBatch: typeof reindexBatch = Effect.fnUntraced(function* (db, layout,
 const reset = Effect.fnUntraced(function* (db: DatabaseService, layout: Layout, gate: State["gate"]) {
   yield* unlink(db)
   for (const name of Tables) yield* db.run(`DROP TABLE IF EXISTS ${name}`)
-  yield* SessionSearchGateSql.reset(db, gate !== undefined)
+  yield* SessionSearchGateSql.reset(db, gate, (table) => classFts(table, layout))
   yield* db.run(Layouts[layout].document)
   yield* db.run(fts("session_search", layout))
   yield* link(db, layout, gate)
@@ -548,7 +552,7 @@ const unlink = Effect.fnUntraced(function* (db: DatabaseService) {
 })
 
 const link = Effect.fnUntraced(function* (db: DatabaseService, layout: Layout, gate: State["gate"]) {
-  yield* db.run(gate ? SessionSearchGateSql.view(SourceView) : SourceView)
+  yield* db.run(SourceView)
   for (const [name, body] of Object.entries({ ...Layouts[layout].triggers, ...sourceTriggers(layout, gate) }))
     yield* db.run(`CREATE TRIGGER ${name} ${body}`)
 })

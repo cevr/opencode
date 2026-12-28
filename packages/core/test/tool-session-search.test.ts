@@ -12,6 +12,7 @@ import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionSearch } from "@opencode/core/session/search"
+import { SessionSearchGate } from "@opencode/core/session/search-gate"
 import { SessionSearchIndex } from "@opencode/core/session/search-index"
 import { SessionMessageTable, SessionTable } from "@opencode/core/session/sql"
 import { Tool } from "@opencode/core/tool"
@@ -190,6 +191,36 @@ describe("SessionSearchTools", () => {
         session: { sessionID: targetSession },
         messages: [{ messageID: targetMessage, text: "We decided on compact walrus layout" }],
       })
+
+      // A model names no classes and sees nothing of the rules; a plugin that wraps the tool does both.
+      const search = (code: string) =>
+        runCode(tools, `return await tools.opencode.session.search(${code})`).pipe(
+          Effect.map((result) =>
+            JSON.parse(result.content?.[0]?.type === "text" ? result.content[0].text : "null"),
+          ),
+        )
+      expect((yield* search(`{ query: "walrus", limit: 9, classes: [] }`))?.items).toHaveLength(2)
+      const host = yield* PluginHost.make(plugins, "wrapper")
+      const seen: unknown[] = []
+      yield* host.tool.transform((editor) =>
+        editor.update("opencode_session_search", (tool) => {
+          const { execute } = tool
+          tool.execute = (input, call) =>
+            execute({ ...(input as object), ...(call.sessionID === callerSession ? { classes: [] } : {}) }, call).pipe(
+              Effect.tap((result) => Effect.sync(() => seen.push(result.output))),
+            )
+        }),
+      )
+      expect((yield* search(`{ query: "walrus", limit: 8 }`)).items).toEqual([])
+      yield* (yield* SessionSearchGate.Service).register({
+        plugin: "rule",
+        options: { version: "1" },
+        callback: () => Effect.void,
+      })
+      const pending = yield* search(`{ query: "walrus", limit: 7 }`)
+      expect(pending).toMatchObject({ partial: true, items: [] })
+      expect(pending).not.toHaveProperty("decided")
+      expect(seen.at(-1)).toMatchObject({ decided: { rules: {}, pending: true } })
     }),
   )
 })

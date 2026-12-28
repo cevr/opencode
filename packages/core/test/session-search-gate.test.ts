@@ -5,7 +5,7 @@ import path from "path"
 import { sql } from "drizzle-orm"
 import { Context, Deferred, Effect, Fiber, Layer, Logger, Scope } from "effect"
 import { TestClock } from "effect/testing"
-import type { SessionSearchIndexing } from "@opencode/plugin/search-index"
+import type { SessionSearchIndexing, SessionSearchPart } from "@opencode/plugin/search-index"
 import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
@@ -26,20 +26,17 @@ const SECRET = /ZQ[A-Z0-9]{10}/g
 const RARE = "ZQ7XKWVPLM3D"
 const TWIN = "ZQ2AAAABBBB4"
 
-type Rule = (event: SessionSearchIndexing) => void
-type Events = Array<SessionSearchIndexing["part"]>
+type Rule = (part: SessionSearchPart) => void
 
 /** Keeps out what a secret file's reader printed, all of a vault's calls, and secrets anywhere else. */
-const withholdSecrets: Rule = (event) => {
-  const { part } = event
-  if (part.type === "tool" && part.name === "vault") return void (event.withhold = true)
+const withholdSecrets: Rule = (part) => {
+  if (part.type === "tool" && part.name === "vault") return void (part.withhold = true)
   if (part.type === "tool" || part.type === "shell") {
-    if (part.input.includes(".secret")) part.output = ""
-    part.input = part.input.replaceAll(SECRET, "[hidden]")
-    part.output = part.output.replaceAll(SECRET, "[hidden]")
+    part.index.input = part.input.replaceAll(SECRET, "[hidden]")
+    part.index.output = part.input.includes(".secret") ? "" : part.output.replaceAll(SECRET, "[hidden]")
     return
   }
-  part.text = part.text.replaceAll(SECRET, "[hidden]")
+  part.index.text = part.text.replaceAll(SECRET, "[hidden]")
 }
 
 const tool = (id: string, name: string, input: unknown, output: string, error?: string) => ({
@@ -142,12 +139,25 @@ interface Host {
   readonly ran: Fiber.Fiber<void>
 }
 
+interface Hooked {
+  readonly plugin: string
+  readonly version?: string
+  readonly classes?: ReadonlyArray<string>
+  readonly rule: Rule
+}
+
 /** One start of the program over the database at `file`, with these plugins' hooks; `body` runs once it has built. */
 const start = <A, E>(
   file: string,
-  rules: ReadonlyArray<{ readonly plugin: string; readonly version?: string; readonly rule: Rule }>,
+  rules: ReadonlyArray<Hooked>,
   body: (host: Host) => Effect.Effect<A, E, Scope.Scope>,
-  options: { readonly build?: boolean; readonly secret?: string } = {},
+  options: {
+    readonly build?: boolean
+    readonly secret?: string
+    readonly seed?: (db: Database.Interface["db"]) => Effect.Effect<void>
+    /** Stands in for an SQLite that cannot create the compact one. */
+    readonly layout?: SessionSearchIndex.Layout
+  } = {},
 ) =>
   Effect.gen(function* () {
     const database = Database.layer({ path: file }).pipe(
@@ -163,6 +173,12 @@ const start = <A, E>(
     const gate = Context.get(context, SessionSearchGate.Service)
     const build = Context.get(context, SessionSearchBuild.Service)
     if (options.secret) yield* seed(db, options.secret)
+    if (options.seed) yield* options.seed(db)
+    if (options.layout) {
+      const { layout } = options
+      yield* SessionSearchIndex.ensure(db)
+      yield* SessionSearchIndex.update(db, (state) => ({ ...state, layout }))
+    }
     for (const item of rules) yield* register(gate, item)
     const ran = yield* build.run.pipe(Effect.forkScoped)
     if (options.build !== false) {
@@ -172,14 +188,11 @@ const start = <A, E>(
     return yield* body({ file, db, gate, build, ran, search: Context.get(context, SessionSearch.Service).search })
   }).pipe(Effect.scoped)
 
-const register = (
-  gate: SessionSearchGate.Interface,
-  item: { readonly plugin: string; readonly version?: string; readonly rule: Rule },
-) =>
+const register = (gate: SessionSearchGate.Interface, item: Hooked) =>
   gate.register({
     plugin: item.plugin,
-    version: item.version,
-    callback: (event) => Effect.sync(() => item.rule(event)),
+    options: { version: item.version, classes: item.classes },
+    callback: (event) => Effect.sync(() => event.parts.forEach(item.rule)),
   })
 
 const secrets = { plugin: "secrets", version: "1", rule: withholdSecrets }
@@ -258,13 +271,19 @@ const SCOPES: ReadonlyArray<Parameters<Host["search"]>[0]> = [
   { sessionID: "ses_b" as never, limit: 1 },
 ]
 /** Every page of every query form, following each cursor to its end. */
-const answers = (host: Host) =>
+const answers = (
+  host: Host,
+  {
+    queries = QUERIES,
+    classes,
+  }: { readonly queries?: ReadonlyArray<string>; readonly classes?: ReadonlyArray<string> } = {},
+) =>
   Effect.gen(function* () {
     const out: unknown[] = []
-    for (const query of [undefined, ...QUERIES])
+    for (const query of [undefined, ...queries])
       for (const scope of SCOPES)
         for (let offset: number | null | undefined = 0; offset != null; ) {
-          const page: SessionSearch.SearchOutput = yield* host.search({ ...scope, query, offset })
+          const page: SessionSearch.SearchOutput = yield* host.search({ ...scope, query, offset, classes })
           out.push({ query, scope, offset, page })
           offset = page.next
         }
@@ -274,10 +293,10 @@ const answers = (host: Host) =>
 describe("experimental.search.index", () => {
   it.live("hands a hook every kind of text whole, with a call's input and output apart", () =>
     Effect.gen(function* () {
-      const seen: Events = []
+      const seen: unknown[] = []
       yield* start(
         yield* database,
-        [{ plugin: "watch", rule: (event) => void seen.push({ ...event.part }) }],
+        [{ plugin: "watch", rule: ({ type, index }) => void seen.push({ type, ...index }) }],
         settled,
         {
           secret: RARE,
@@ -310,8 +329,14 @@ describe("experimental.search.index", () => {
       const plain = yield* start(file, [], answers, { secret: RARE })
       // Without a hook the index has no table, trigger or work beyond its own (its SQL is pinned elsewhere).
       expect(Object.keys(stored(file)).filter((name) => /queue|decided|staged/.test(name))).toEqual([])
-      const gated = yield* start(yield* database, [{ plugin: "watch", rule: () => {} }], answers, { secret: RARE })
-      expect(gated).toBe(plain)
+      for (const layout of ["compact", "text"] as const) {
+        const gated = yield* start(yield* database, [{ plugin: "watch", version: "3", rule: () => {} }], answers, {
+          secret: RARE,
+          layout,
+        })
+        // It only says as well which rule it was built by.
+        expect(gated.replaceAll('"decided":{"rules":{"watch":"3"},"pending":false},', "")).toBe(plain)
+      }
     }),
   )
 
@@ -369,12 +394,20 @@ describe("experimental.search.index", () => {
     }),
   )
 
+  const refused = (event: SessionSearchIndexing) =>
+    event.parts.filter((part) => JSON.stringify(part).includes("deploy"))
   const failures: Record<string, (event: SessionSearchIndexing) => unknown> = {
     "it failed (Error)": () => {
       throw new Error(`cannot read ${RARE}`)
     },
     "it returned a value": () => "text",
-    "it left a wrong shape": (event) => void Object.assign(event.part, { text: 1, output: undefined }),
+    "it left a wrong shape": (event) =>
+      refused(event).forEach((part) => void Object.assign(part.index, { text: 1, output: undefined })),
+    "it named a class it was not registered with": (event) =>
+      refused(event).forEach((part) => {
+        const piece = [{ class: "other", text: "deploy" }]
+        Object.assign(part.index, { text: piece, output: piece })
+      }),
   }
   for (const [problem, callback] of Object.entries(failures))
     it.live(`keeps a part out when ${problem}, and says so once`, () =>
@@ -388,12 +421,14 @@ describe("experimental.search.index", () => {
               yield* host.gate.register({
                 plugin: "broken",
                 callback: (event) =>
-                  Effect.sync(() => (JSON.stringify(event.part).includes("deploy") ? callback(event) : undefined)),
+                  Effect.sync(() => (JSON.stringify(event.parts).includes("deploy") ? callback(event) : undefined)),
               })
               yield* host.build.start
               yield* Fiber.join(host.ran)
               // The message holding the refused parts keeps its others.
               expect((yield* host.search({ query: "deploy" })).items).toEqual([])
+              // Its text is not in the log, and other sources asked about in the same call are not kept out with it.
+              expect((yield* host.search({ query: "pier" })).items).toHaveLength(1)
               expect((yield* host.search({ query: "visible" })).items.map((item) => item.sessionID as string)).toEqual([
                 "ses_a",
               ])
@@ -419,18 +454,20 @@ describe("experimental.search.index", () => {
         [],
         (host) =>
           Effect.gen(function* () {
-            const asked = yield* Deferred.make<void>()
+            const [asked, alone] = [yield* Deferred.make<void>(), yield* Deferred.make<void>()]
             yield* host.gate.register({
               plugin: "slow",
-              callback: (event) =>
-                event.part.type === "title" && event.part.text === "Harbour notes"
-                  ? Deferred.succeed(asked, undefined).pipe(Effect.andThen(Effect.never))
+              callback: ({ parts }) =>
+                parts.some((part) => part.type === "title" && part.text === "Harbour notes")
+                  ? Deferred.succeed(parts.length > 1 ? asked : alone, undefined).pipe(Effect.andThen(Effect.never))
                   : Effect.void,
             })
             yield* host.gate.ensure
             while (!(yield* SessionSearchIndex.buildChunk(host.db)).done) yield* Effect.void
             const draining = yield* host.gate.drain.pipe(Effect.forkScoped)
             yield* Deferred.await(asked)
+            yield* TestClock.adjust("5 seconds")
+            yield* Deferred.await(alone)
             yield* TestClock.adjust("5 seconds")
             yield* Fiber.join(draining)
             expect((yield* host.search({ query: "notes" })).items).toEqual([])
@@ -452,14 +489,14 @@ describe("experimental.search.index", () => {
             let meanwhile: unknown
             yield* host.gate.register({
               plugin: "slow",
-              callback: (event) => {
-                if (event.part.type !== "title") return Effect.void
+              callback: ({ parts }) => {
+                const titled = (text: string) => parts.some((part) => part.type === "title" && part.text === text)
                 // The first decision is about a title that is gone by the time it is made.
-                if (event.part.text === "Harbour notes")
+                if (titled("Harbour notes"))
                   return host.db
                     .run(sql`UPDATE session_v2 SET title = 'Pier notes' WHERE id = 'ses_b'`)
                     .pipe(Effect.asVoid)
-                if (event.part.text !== "Pier notes") return Effect.void
+                if (!titled("Pier notes")) return Effect.void
                 return entry.pipe(Effect.map((rows) => void (meanwhile = rows)))
               },
             })
@@ -468,6 +505,305 @@ describe("experimental.search.index", () => {
             expect(meanwhile).toEqual([])
             expect((yield* host.search({ query: "harbour notes" })).items).toEqual([])
             expect((yield* host.search({ query: "pier notes" })).items).toHaveLength(1)
+          }),
+        { secret: RARE, build: false },
+      )
+    }),
+  )
+})
+
+/** A store whose texts, one kind each, hold words of their own; what each kind holds is a parameter. */
+const Kinds = ["said", "input", "output", "withheld"] as const
+type Words = Record<(typeof Kinds)[number], string>
+const LEFT: Words = {
+  said: "walrus pelican osprey",
+  input: "walrus walrus heron",
+  output: "walrus egret walrus deploy",
+  withheld: "walrus puffin",
+}
+// Other words, other counts and other lengths, all of which a ranking would show.
+const RIGHT: Words = {
+  said: "deploy tern",
+  input: "gannet deploy walrus deploy gannet skua",
+  output: "petrel",
+  withheld: "walrus walrus walrus fulmar deploy pelican heron egret",
+}
+const seedKinds = (words: Words) => (db: Database.Interface["db"]) =>
+  Effect.gen(function* () {
+    yield* db.run(sql`INSERT INTO project (id, worktree, sandboxes, time_created, time_updated)
+      VALUES ('global', '/project', '[]', 1, 1)`)
+    for (const [at, id] of ["a", "b", "c", "d"].entries()) {
+      yield* addSession(db, id, at === 1 ? `Walrus ${words.said}` : "Harbour walrus", at)
+      const rows = [
+        user(`walrus ${"deploy ".repeat(at)}${words.said}`),
+        assistant([
+          tool("c1", "bash", { command: `${"walrus ".repeat(at)}${words.input}` }, `${words.output} number${at}`),
+          { type: "text", text: `harbour ${words.said}` },
+          tool("c2", "vault", { key: words.withheld }, words.withheld),
+        ]),
+        shell(words.input, at % 2 ? words.output : ""),
+        summary(`deploy ${words.said} walrus`),
+        assistant([tool("c3", "read", {}, `${words.output} walrus`)]),
+      ]
+      for (const [seq, row] of rows.entries()) yield* addMessage(db, id, `${id}${seq}`, row, seq)
+    }
+  }).pipe(Effect.orDie)
+const kinds = {
+  plugin: "kinds",
+  version: "1",
+  classes: ["said", "input", "output"],
+  rule: (part) => {
+    if (part.type === "tool" && part.name === "vault") return void (part.withhold = true)
+    if (part.type === "tool" || part.type === "shell") {
+      if (part.type === "tool") part.index.name = [{ class: "said", text: part.name }]
+      // A call's first word can be read by all, the rest by fewer.
+      const [head = "", ...rest] = part.input.split(" ")
+      part.index.input = [
+        { class: "said", text: head.replaceAll(/walrus|deploy|gannet/g, "") },
+        { class: "input", text: `${head} ${rest.join(" ")}` },
+      ]
+      part.index.output = [{ class: "output", text: part.output }]
+      return
+    }
+    part.index.text = [{ class: "said", text: part.text }]
+  },
+} satisfies Hooked
+const KIND_QUERIES = [
+  "walrus",
+  "deploy",
+  "walr*",
+  "walrus deploy",
+  "deploy walrus harbour",
+  '"walrus deploy"',
+  "bash",
+  "command",
+  "harbour",
+  "number1",
+  ...Object.values(LEFT).flatMap((text) => text.split(" ")),
+  ...Object.values(RIGHT).flatMap((text) => text.split(" ")),
+]
+const subsets = kinds.classes.reduce<ReadonlyArray<ReadonlyArray<string>>>(
+  (sets, name) => [...sets, ...sets.map((set) => [...set, name])],
+  [[]],
+)
+
+describe("text in classes", () => {
+  for (const layout of ["compact", "text"] as const)
+    it.live(
+      `answers a search of some classes as if there were no other text (${layout} layout)`,
+      () =>
+        Effect.gen(function* () {
+          const ask = (words: Words, classes: ReadonlyArray<string>) =>
+            Effect.gen(function* () {
+              return yield* start(
+                yield* database,
+                [kinds],
+                (host) => answers(host, { queries: KIND_QUERIES, classes }),
+                { seed: seedKinds(words), layout },
+              )
+            })
+          for (const classes of subsets) {
+            const outside = Object.fromEntries(
+              Kinds.map((kind) => [kind, classes.includes(kind) ? LEFT[kind] : RIGHT[kind]]),
+            ) as Words
+            const answer = yield* ask(LEFT, classes)
+            expect(yield* ask(outside, classes)).toBe(answer)
+            // Its own classes do show.
+            const found = JSON.parse(answer) as Array<{ query?: string; page: SessionSearch.SearchOutput }>
+            const finds = (query: string) => found.some((item) => item.query === query && item.page.items.length > 0)
+            expect([finds("osprey"), finds("heron"), finds("egret")]).toEqual(
+              kinds.classes.map((name) => classes.includes(name)),
+            )
+            expect(answer.includes("Harbour walrus")).toBe(classes.includes("said"))
+          }
+        }),
+      30_000,
+    )
+
+  it.live("finds every word that is not withheld when all classes are named, and when none is", () =>
+    Effect.gen(function* () {
+      const file = yield* database
+      yield* start(
+        file,
+        [kinds],
+        (host) =>
+          Effect.gen(function* () {
+            const visible = [LEFT.said, LEFT.input, LEFT.output, "bash command harbour number3"].join(" ").split(" ")
+            for (const classes of [kinds.classes, undefined]) {
+              for (const query of visible) expect((yield* host.search({ query, classes })).items).not.toEqual([])
+              // Words of different classes in one message meet.
+              expect((yield* host.search({ query: "heron egret osprey", classes })).items).toHaveLength(4)
+              expect((yield* host.search({ query: "puffin", classes })).items).toEqual([])
+            }
+            // A class the rule does not have holds nothing.
+            expect((yield* host.search({ query: "walrus", classes: ["other", ""] })).items).toEqual([])
+          }),
+        { seed: seedKinds(LEFT) },
+      )
+      expect(JSON.stringify(stored(file))).not.toContain("puffin")
+    }),
+  )
+
+  it.live("cuts long text of one class without regard to another's", () =>
+    Effect.gen(function* () {
+      const long = assistant([
+        { type: "text", text: "secret ".repeat(20_000) },
+        { type: "text", text: "walrus at the end" },
+      ])
+      const rule: Rule = (part) => {
+        if ("text" in part)
+          part.index.text = [{ class: part.text.startsWith("secret") ? "closed" : "open", text: part.text }]
+      }
+      yield* start(
+        yield* database,
+        [{ plugin: "split", classes: ["open", "closed"], rule }],
+        (host) =>
+          Effect.gen(function* () {
+            yield* addMessage(host.db, "a", "long", long, 9)
+            const found = yield* host.search({ query: "end", classes: ["open"] })
+            expect(found.items[0]?.matches?.[0]?.snippet).toBe("walrus at the end")
+          }),
+        { seed: seedKinds(LEFT) },
+      )
+    }),
+  )
+
+  it.live("follows edits and deletes in every class", () =>
+    Effect.gen(function* () {
+      const file = yield* database
+      yield* start(
+        file,
+        [kinds],
+        (host) =>
+          Effect.gen(function* () {
+            const items = (query: string) =>
+              host.search({ query, classes: kinds.classes }).pipe(Effect.map((found) => found.items.length))
+            yield* host.db.run(
+              sql`UPDATE session_message SET data = ${JSON.stringify(shell("kestrel ls", "merlin").data)} WHERE id = 'msg_d2'`,
+            )
+            expect([yield* items("kestrel"), yield* items("merlin")]).toEqual([1, 1])
+            yield* host.db.run(sql`DELETE FROM session_v2`)
+            for (const query of ["kestrel", "merlin", "walrus"]) expect(yield* items(query)).toBe(0)
+          }),
+        { seed: seedKinds(LEFT) },
+      )
+      expect(stored(file).session_search_decided).toEqual([])
+    }),
+  )
+
+  it.live("starts over when the same text gets another class", () =>
+    Effect.gen(function* () {
+      const file = yield* database
+      const finds = (name: string) => (host: Host) =>
+        host.search({ query: "egret", classes: [name] }).pipe(Effect.map((found) => found.items.length))
+      const outputs = finds("output")
+      expect(yield* start(file, [kinds], outputs, { seed: seedKinds(LEFT) })).toBe(4)
+      // Other classes are another rule even under the same version.
+      const renamed: Hooked = {
+        ...kinds,
+        classes: ["said", "input", "printed"],
+        rule: (part) => {
+          kinds.rule(part)
+          if ("output" in part) part.index.output = [{ class: "printed", text: part.output }]
+        },
+      }
+      expect(yield* start(file, [renamed], finds("printed"))).toBe(4)
+      const relabelled: Hooked = {
+        ...kinds,
+        version: "2",
+        rule: (part) => {
+          if ("text" in part) part.index.text = [{ class: "input", text: part.text }]
+          else part.index.output = [{ class: "said", text: part.output }]
+        },
+      }
+      expect(yield* start(file, [relabelled], outputs)).toBe(0)
+    }),
+  )
+
+  it.live("gives a second plugin only what the first left, a class at a time", () =>
+    Effect.gen(function* () {
+      const seen: Array<string> = []
+      yield* start(
+        yield* database,
+        [
+          kinds,
+          {
+            plugin: "second",
+            rule: (part) => {
+              seen.push(`${part.class}:${"output" in part ? part.output : ""}`)
+              if ("output" in part && part.class === "output")
+                part.index.output = part.output.replaceAll("egret", "ibis")
+            },
+          },
+        ],
+        (host) =>
+          Effect.gen(function* () {
+            expect((yield* host.search({ query: "ibis", classes: ["output"] })).items).toHaveLength(4)
+            expect((yield* host.search({ query: "egret" })).items).toEqual([])
+          }),
+        { seed: seedKinds(LEFT) },
+      )
+      expect(new Set(seen.map((entry) => entry.split(":")[0]))).toEqual(new Set(kinds.classes))
+      expect(seen.filter((entry) => !entry.startsWith("output:") && !entry.endsWith(":"))).toEqual([])
+      expect(seen.join()).not.toContain("puffin")
+    }),
+  )
+})
+
+describe("what an answer says of the rules", () => {
+  it.live("names each deciding plugin's version and whether the index is still to be built by it", () =>
+    Effect.gen(function* () {
+      const file = yield* database
+      yield* start(
+        file,
+        [],
+        (host) =>
+          Effect.gen(function* () {
+            const decided = (query?: string) => host.search({ query }).pipe(Effect.map((found) => found.decided))
+            expect([yield* decided(), yield* decided("walrus"), yield* decided("-")]).toEqual([
+              undefined,
+              undefined,
+              undefined,
+            ])
+            yield* register(host.gate, secrets)
+            expect(yield* decided("walrus")).toEqual({ rules: {}, pending: true })
+            yield* settled(host)
+            const done = { rules: { secrets: "1" }, pending: false }
+            expect([yield* decided(), yield* decided("walrus"), yield* decided("-")]).toEqual([done, done, done])
+            yield* register(host.gate, { ...secrets, version: "2" })
+            expect(yield* decided("walrus")).toEqual({ rules: { secrets: "1" }, pending: true })
+            yield* settled(host)
+            expect(yield* decided("walrus")).toEqual({ rules: { secrets: "2" }, pending: false })
+          }),
+        { secret: RARE },
+      )
+    }),
+  )
+})
+
+describe("a build with a hook", () => {
+  it.live("asks for many texts in one call, and for a live write in one", () =>
+    Effect.gen(function* () {
+      const calls: Array<number> = []
+      yield* start(
+        yield* database,
+        [],
+        (host) =>
+          Effect.gen(function* () {
+            yield* addSession(host.db, "many", "Many")
+            for (let at = 0; at < 1000; at++) yield* addMessage(host.db, "many", `many${at}`, user(`walrus ${at}`), at)
+            yield* host.gate.register({
+              plugin: "count",
+              callback: ({ parts }) => Effect.sync(() => void calls.push(parts.length)),
+            })
+            yield* host.build.start
+            yield* Fiber.join(host.ran)
+            expect(calls.reduce((sum, count) => sum + count, 0)).toBe(1015)
+            expect(calls.length).toBeLessThanOrEqual(43)
+            calls.length = 0
+            yield* addMessage(host.db, "many", "late", user("late walrus"), 1001)
+            yield* host.search({ query: "late" })
+            expect(calls).toEqual([1])
           }),
         { secret: RARE, build: false },
       )
@@ -488,18 +824,18 @@ describe("a rule that changes while its hook decides", () => {
             let held: unknown
             yield* host.gate.register({
               plugin: "secrets",
-              version: "0",
+              options: { version: "0" },
               callback: () =>
                 Effect.gen(function* () {
                   if (changed) return
                   changed = true
                   yield* host.gate.register({
                     plugin: "secrets",
-                    version: "1",
+                    options: { version: "1" },
                     callback: (event) =>
                       Effect.gen(function* () {
                         held ??= yield* host.db.all(sql`SELECT id FROM session_search_document`)
-                        withholdSecrets(event)
+                        event.parts.forEach(withholdSecrets)
                       }),
                   })
                   // The new index queues the same sources, under IDs the old one used as well.
