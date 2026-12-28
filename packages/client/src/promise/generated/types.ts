@@ -259,6 +259,8 @@ export type ModelMaxTokensField = "max_completion_tokens" | "max_tokens"
 
 export type ModelCacheFormat = "anthropic" | "alibaba"
 
+export type ModelToolUpdate = "add" | "remove" | "replace"
+
 export type ModelMediaInput = "assets" | "state" | "root"
 
 export type ModelRealtimeAuth = "ephemeral" | "none" | "direct"
@@ -973,6 +975,7 @@ export type ModelCompatibility = {
   supportsThinkingBlockBinding?: boolean
   supportsEffortUpdates?: boolean
   supportsSystemUpdates?: boolean
+  supportsToolUpdates?: Array<ModelToolUpdate>
   mediaInput?: ModelMediaInput
 }
 
@@ -3210,6 +3213,7 @@ export type ConfigEntry =
           console_watches?: boolean
           model_promotions?: boolean
           model_speeds?: boolean
+          tool_updates?: boolean
           full_codemode?: boolean
           codemode_wait?: boolean
           subagent_join?: boolean
@@ -3218,7 +3222,6 @@ export type ConfigEntry =
           machines?: boolean
           home_memory?: boolean
           project_overlay?: boolean
-          opencode_api?: boolean
           sqlite_fts?: boolean
           portkey?: boolean
           bifrost?: boolean

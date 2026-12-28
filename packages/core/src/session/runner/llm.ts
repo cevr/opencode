@@ -956,6 +956,7 @@ const layer = Layer.effect(
                   ),
                 ]
               : transcript.messages,
+            messageSeqs: loaded.messageSeqs,
             webSocket: "session",
             inputTokens: estimate,
             step: route,

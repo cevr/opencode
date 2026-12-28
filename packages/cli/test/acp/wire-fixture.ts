@@ -639,6 +639,7 @@ function startServer(options: WireOptions, changed: () => void) {
   const cancelledForms: Array<{ readonly sessionID: string; readonly formID: string; readonly message?: string }> = []
   const repliedForms: FormReply[] = []
   const mcp: Array<{ readonly name: string; readonly directory?: string; readonly config: unknown }> = []
+  const mcpRemoved: Array<{ readonly name: string; readonly directory?: string }> = []
   const fake = {
     requests,
     catalog,
@@ -655,6 +656,7 @@ function startServer(options: WireOptions, changed: () => void) {
     cancelledForms,
     repliedForms,
     mcp,
+    mcpRemoved,
     send(...events: ReadonlyArray<OpenCodeEvent>) {
       events.forEach((event) => {
         const seq = ++counter.events
@@ -909,6 +911,10 @@ function startServer(options: WireOptions, changed: () => void) {
       "/api/experimental/mcp/:name": {
         PUT: body(McpBody, (req, input, query) => {
           fake.mcp.push({ name: req.params.name, directory: query["location[directory]"], config: input.config })
+          return noContent()
+        }),
+        DELETE: route((req, query) => {
+          fake.mcpRemoved.push({ name: req.params.name, directory: query["location[directory]"] })
           return noContent()
         }),
       },
