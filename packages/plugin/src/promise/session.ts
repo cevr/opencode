@@ -11,6 +11,7 @@ import type { TokenUsage } from "@opencode/schema/token-usage"
 import type { JsonSchema, Types } from "effect"
 import type { Message } from "../message.js"
 import type { SessionSearchIndexing } from "../search-index.js"
+import type { SessionAwaited, SessionAwaitedInput } from "../session-awaited.js"
 import type { ModelHooks } from "./registration.js"
 
 export interface SessionPrompt {
@@ -399,4 +400,10 @@ export type SessionDomain = Pick<
 > &
   Pick<ExperimentalSessionApi, "wait" | "instructions"> & {
     readonly hook: ModelHooks<SessionHooks>
+    /**
+     * Whether the Session's work is still waited on, by the rows the host's restart recovery decides by, so a plugin
+     * that writes to a Session after a restart can follow the host. An unknown Session fails as `get` does. A host
+     * from before it has no such method: check `typeof ctx.session.awaited === "function"`. Experimental.
+     */
+    readonly awaited: (input: SessionAwaitedInput) => Promise<SessionAwaited>
   }

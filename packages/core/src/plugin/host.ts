@@ -746,6 +746,7 @@ export const makeFactory = Effect.fn("PluginHost.makeFactory")(function* (plugin
           .pipe(Effect.map((interrupted) => ({ interrupted }))),
       wait: (input) => sessions.wait(input.sessionID),
       stop: (input) => sessions.stop(input.sessionID).pipe(Effect.map((interrupted) => ({ interrupted }))),
+      awaited: (input) => sessions.awaited(input.sessionID),
       context: (input) => sessions.context(input.sessionID),
       form: {
         list: (input) =>

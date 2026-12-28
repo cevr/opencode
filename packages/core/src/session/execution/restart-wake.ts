@@ -9,22 +9,21 @@ export * as RestartWake from "./restart-wake.js"
 // killed command's notice is admitted without a wake: it stays in the session's durable inbox (session_inbox), which no
 // restart or compaction empties, until the session's next turn takes it, once (its ID).
 
-import { and, desc, eq } from "drizzle-orm"
+import { eq } from "drizzle-orm"
 import { Clock, Effect, type Scope } from "effect"
-import { Automation } from "@opencode/schema/automation"
 import { duration } from "@opencode/util/duration"
 import type { Database } from "../../database/database.js"
 import type { Job } from "../../job.js"
 import { JobTable } from "../../job/sql.js"
 import type { KV } from "../../kv.js"
 import { ShellResult } from "../../shell/result.js"
-import { SessionExecution } from "../execution.js"
+import type { SessionExecution } from "../execution.js"
 import { SessionAdmission } from "../admission.js"
 import { SessionInbox } from "../inbox.js"
 import { SessionMessage } from "../message.js"
 import type { SessionSchema } from "../schema.js"
-import { SessionMessageTable } from "../sql.js"
 import type { SessionStore } from "../store.js"
+import { SessionAwaited } from "./awaited.js"
 
 /**
  * The durable mark of a recovered notice its owner is owed a wake for, keyed by the notice's ID. It is written before
@@ -40,10 +39,10 @@ type DB = Database.Interface["db"]
 /** What the stored rows say of a command the restart killed. */
 export type Killed = {
   /**
-   * Its session: a root, or a subagent that still owes its parent a report or has given it (`owesReport`). What a
-   * reported one runs for a notice since then is nobody's to wait on.
+   * Its session (`SessionAwaited.standing`). What a reported subagent runs for a notice since then is nobody's to
+   * wait on.
    */
-  readonly owner: "root" | "owing" | "reported"
+  readonly owner: SessionAwaited.Owner
   /** It has a job row: it ran in the background. Without one it was a foreground call that outlived its turn. */
   readonly background: boolean
   /** Its call said it is not waited for. */
@@ -69,24 +68,6 @@ export const isAwaited = (killed: Killed) =>
       killed.background &&
       (killed.askedAt === undefined || killed.startedAt >= killed.askedAt)))
 
-/**
- * Whether the end of a subagent's work would give its parent a report, by the stored rows SubagentReport itself goes by:
- * its subagent job is still running, no report of it was ever given (no `SessionExecution.TOLD` mark), or it was given
- * a task after the last one.
- */
-const owesReport = Effect.fnUntraced(function* (kv: KV.Interface, db: DB, sessionID: SessionSchema.ID) {
-  const job = yield* db
-    .select({ id: JobTable.id })
-    .from(JobTable)
-    .where(and(eq(JobTable.child_session_id, sessionID), eq(JobTable.kind, "subagent"), eq(JobTable.status, "running")))
-    .limit(1)
-    .get()
-    .pipe(Effect.orDie)
-  if (job !== undefined) return true
-  const mark = yield* kv.get(SessionExecution.TOLD + sessionID)
-  return typeof mark !== "number" || (yield* SessionExecution.isTasked(db, sessionID, mark))
-})
-
 /** Marks `notificationID` as owed a wake if work waits on its killed command (`isAwaited`). */
 const markAwaited = Effect.fnUntraced(function* (
   kv: KV.Interface,
@@ -97,18 +78,8 @@ const markAwaited = Effect.fnUntraced(function* (
   killed: Omit<Killed, "askedAt" | "owner">,
 ) {
   const session = yield* store.get(sessionID)
-  // An automation's run hangs under a session that waits for no report of it.
-  const subagent = session?.parentID !== undefined && !Automation.isRunSession(sessionID)
-  const asked = yield* db
-    .select({ at: SessionMessageTable.time_created })
-    .from(SessionMessageTable)
-    .where(and(eq(SessionMessageTable.session_id, sessionID), eq(SessionMessageTable.type, "user")))
-    .orderBy(desc(SessionMessageTable.seq))
-    .limit(1)
-    .get()
-    .pipe(Effect.orDie)
-  const owner = !subagent ? "root" : (yield* owesReport(kv, db, sessionID)) ? "owing" : "reported"
-  if (isAwaited({ ...killed, owner, askedAt: asked?.at })) yield* kv.set(MARK + notificationID, sessionID)
+  const { owner, askedAt } = yield* SessionAwaited.standing(kv, db, sessionID, session?.parentID)
+  if (isAwaited({ ...killed, owner, askedAt })) yield* kv.set(MARK + notificationID, sessionID)
 })
 
 /**

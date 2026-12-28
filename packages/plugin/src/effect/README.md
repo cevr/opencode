@@ -152,6 +152,12 @@ restart recovery and the hook keeps running. Persist your own state if the loop 
 fails, fails the execution like any other session hook, so handle errors from slow or remote work such as a judge model
 call.
 
+After a restart, `ctx.session.awaited({ sessionID })` (experimental) answers whether a Session's work is still waited on,
+by the rows the host itself decides by: `owner` is `"root"`, `"owing"` (a subagent whose parent is due a report) or
+`"reported"`, `askedAt` is the time of its newest user message, `claimed` says the host resumes its cut turn, and
+`notices` names the shells whose end notice waits for its next turn. Use it to choose between waking a Session and
+leaving a message for its next turn. On an older host the method is undefined.
+
 Two experimental hooks mark where the Session goes on, and the host waits for both before it builds the next request,
 so what they change (the Session's model, through `ctx.session.switchModel`) serves that request: `experimental.wake`
 (`{ sessionID }`) runs once as an execution starts on input (a prompt, a synthetic message, a requested compaction or

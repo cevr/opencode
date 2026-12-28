@@ -313,6 +313,14 @@ export function fromPromise(plugin: Plugin) {
           },
         }
 
+        const sessionError = (error: unknown) =>
+          isMissingSession(error)
+            ? new SessionNotFoundError({
+                sessionID: error.sessionID,
+                message: `Session not found: ${error.sessionID}`,
+              })
+            : error
+
         const adaptApiMethod = <PromiseMethod>(
           endpoint: HttpApiEndpoint.Top,
           method: (input: never) => Effect.Effect<unknown, unknown>,
@@ -329,16 +337,7 @@ export function fromPromise(plugin: Plugin) {
                   Effect.flatMap(Schema.decodeUnknownEffect(JsonInput)),
                 )
                 const decoded = yield* Effect.forEach(compiled.decode, (decode) => decode(normalized))
-                const result = yield* method(Object.assign({}, ...decoded) as never).pipe(
-                  Effect.mapError((error) =>
-                    isMissingSession(error)
-                      ? new SessionNotFoundError({
-                          sessionID: error.sessionID,
-                          message: `Session not found: ${error.sessionID}`,
-                        })
-                      : error,
-                  ),
-                )
+                const result = yield* method(Object.assign({}, ...decoded) as never).pipe(Effect.mapError(sessionError))
                 if (compiled.noContent) return undefined
                 return yield* compiled.encode(result)
               }).pipe(Effect.provideService(UserCommand.Current, commandOrigin.getStore())),
@@ -760,6 +759,13 @@ export function fromPromise(plugin: Plugin) {
             move: adaptApiMethod(SessionEndpoints["session.move"], host.session.move),
             wait: adaptApiMethod(SessionEndpoints["session.wait"], host.session.wait),
             context: adaptApiMethod(SessionEndpoints["session.context"], host.session.context),
+            awaited: (input) =>
+              run(
+                Schema.decodeUnknownEffect(Session.ID)(input.sessionID).pipe(
+                  Effect.flatMap((sessionID) => host.session.awaited({ sessionID })),
+                  Effect.mapError(sessionError),
+                ),
+              ),
             form: {
               list: adaptApiMethod(SessionEndpoints["session.form.list"], host.session.form.list),
               create: adaptApiMethod(SessionEndpoints["session.form.create"], host.session.form.create),

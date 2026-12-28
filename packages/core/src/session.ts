@@ -29,6 +29,8 @@ import path from "path"
 import { SessionRunner } from "./session/runner/index.js"
 import { SessionStore } from "./session/store.js"
 import { SessionExecution } from "./session/execution.js"
+import { SessionAwaited } from "./session/execution/awaited.js"
+import { KV } from "./kv.js"
 import {
   AttachmentError,
   BusyError,
@@ -285,6 +287,10 @@ export interface Interface {
    * Returns whether active work was interrupted. Experimental.
    */
   readonly stop: (sessionID: SessionSchema.ID) => Effect.Effect<boolean, NotFoundError>
+  /** Whether the Session's work is still waited on, as the restart sweep decides it (SessionAwaited). Experimental. */
+  readonly awaited: (
+    sessionID: SessionSchema.ID,
+  ) => Effect.Effect<Effect.Success<ReturnType<typeof SessionAwaited.read>>, NotFoundError>
   readonly synthetic: (
     input: Parameters<Session.Handle["synthetic"]>[0] & { sessionID: SessionSchema.ID },
   ) => ReturnType<Session.Handle["synthetic"]>
@@ -319,6 +325,7 @@ const layer = Layer.effect(
     const llm = yield* AI.Service
     const transport = yield* SessionModelTransport.Service
     const store = yield* SessionStore.Service
+    const kv = yield* KV.Service
     const instances = yield* Instance.Service
     const moves = yield* SessionMove.Service
     const jobs = yield* Job.Service
@@ -652,6 +659,9 @@ const layer = Layer.effect(
         )
         return interrupted
       }),
+      awaited: Effect.fn("Session.awaited")(function* (sessionID) {
+        return yield* SessionAwaited.read(kv, db, store, yield* result.get(sessionID))
+      }),
       revert: {
         stage: (input) =>
           sessions.operations.revert.stage(input.sessionID, {
@@ -694,6 +704,7 @@ export const node: LayerNode.Provider<Service, never, typeof Node.tags.values.gl
     SessionModelTransport.node,
     aiClient,
     SessionStore.node,
+    KV.node,
     Instance.node,
     SessionInbox.node,
     SessionMove.node,
