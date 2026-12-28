@@ -251,6 +251,12 @@ const MOMENTS: ReadonlyArray<readonly [string, SessionMessageInfo[], boolean]> =
 ]
 const before = [user("u", "Go"), step("a", [thought("Look."), call("c1")])]
 
+test("a running call names the line until something finishes, then goes uncounted; a live thought counts", () => {
+  expect(labels([user("u", "Go"), open("b", [running("c1")])]).at120).toEqual(["Running command…"])
+  expect(labels([user("u", "Go"), open("b", [thought("Next.", true)])]).at120).toEqual(["1 thought"])
+  expect(labels([...before, open("b", [running("c2")])]).at120).toEqual(["1 command, 1 thought"])
+})
+
 for (const [moment, now, stepOpen] of MOMENTS)
   for (const waiting of stepOpen ? [true, false] : [false, true])
     test(`a notice ${moment}, ${waiting ? "still in the inbox" : "taken"}, joins the line at once`, () => {

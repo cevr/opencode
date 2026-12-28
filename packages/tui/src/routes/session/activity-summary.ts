@@ -28,10 +28,10 @@ type SessionRunning = (sessionID: string) => boolean
 
 /**
  * Summary for an activity group's subtree; permission-blocked tools are left out.
- * With nothing to count yet, a live thought labels it "Thinking…"; a code cell that has called nothing yet leaves it
- * unlabeled, so no row shows and the turn's own loader speaks for it. With a plugin's notice rule (`activityItem`), whose
- * row holds a whole stretch of work, a live thought counts and the row neither spins nor says "Thinking…": the turn's
- * loader speaks for work in flight. `width`, the cells the label may take, folds a long label (`fitActivity`).
+ * Until something finishes, the label is the first running item's status, e.g. "Running command…".
+ * With a plugin's notice rule (`activityItem`), whose row holds a whole stretch of work, a live thought counts as
+ * finished and the row never spins: the turn's loader speaks for work in flight. `width`, the cells the label may
+ * take, folds a long label (`fitActivity`).
  */
 export function summarizeActivity(
   node: Extract<SessionNode, { type: "group" }>,
@@ -63,15 +63,15 @@ export function summarizeActivity(
     return nouns.length > 0 ? [nouns] : []
   })
   const stretch = activityItem !== undefined
-  const summary = activitySummary(items, files.size, closed, running, notices, width, stretch)
-  const thinking = items.find((item) => item.part.type === "reasoning" && isActive(item, closed, running))
-  if (stretch) return { ...summary, spinner: false }
-  const label = summary.label || (thinking ? busyLabel(thinking.part) : "")
+  const settled = closed || stretch
+  const summary = activitySummary(items, files.size, settled, running, notices, width)
+  const current = items.find((item) => isActive(item, settled, running))
+  const label = summary.label || (current ? busyLabel(current.part) : "")
   return {
     ...summary,
     label,
     pieces: summary.label ? summary.pieces : [{ text: label, count: 0 }],
-    spinner: summary.active,
+    spinner: !stretch && summary.active,
   }
 }
 
@@ -88,10 +88,10 @@ export type ActivityPiece = { readonly text: string; readonly count: number; rea
 
 /**
  * Low verbosity's activity summary, e.g. "3 commands, 1 edit, 2 thoughts, 4 reads".
- * The label counts calls, running ones too, so a command still running is named; a thought counts once finished (any
- * with words when `live`), and `active` reports anything still running.
- * A code cell (code-mode `execute`, Prime's `kernel`) counts its nested calls rather than itself.
+ * The label counts only finished work; running items are reported through `active`.
+ * Code-mode `execute` counts its finished nested calls rather than itself.
  * Instructions count distinct loaded files, matching the instruction subgroup.
+ * Once a later row closes the group, its thoughts count as finished, as in Medium.
  * Notices that joined the group count after the calls, each kind once by its own words: the largest count first,
  * then the cancelled, the failures last. `notices` holds each notice's words; a notice may count several kinds.
  */
@@ -102,30 +102,32 @@ export function activitySummary(
   running: SessionRunning = () => false,
   notices: readonly (ActivityNoun | readonly ActivityNoun[])[] = [],
   width?: number,
-  live = false,
 ) {
   const counts = { command: 0, edit: 0, thought: 0, read: 0, tool: 0, instruction: instructions }
-  const count = (tool: string) => {
-    const name = canonicalToolName(tool)
+  items.forEach((item) => {
+    if (item.part.type === "reasoning") {
+      // Redacted-only reasoning renders nothing, so it isn't a visible thought.
+      if (!isActive(item, closed, running) && reasoningContent(item.part)) counts.thought++
+      return
+    }
+    const name = canonicalToolName(item.part.name)
+    if (name === "execute") {
+      const calls = executeCalls(
+        item.part.state.status === "streaming" ? undefined : item.part.state.metadata?.toolCalls,
+      ).filter((call) => call.status !== "running")
+      calls.forEach((call) => {
+        if (canonicalToolName(call.tool) === "read") counts.read++
+        else counts.tool++
+      })
+      // With no finished nested calls to count, a finished execute counts as itself.
+      if (calls.length === 0 && !isActive(item, closed, running)) counts.tool++
+      return
+    }
+    if (isActive(item, closed, running)) return
     if (name === "shell") counts.command++
     else if (name === "read") counts.read++
     else if (name === "edit" || name === "write" || name === "patch") counts.edit++
     else counts.tool++
-  }
-  items.forEach((item) => {
-    if (item.part.type === "reasoning") {
-      // Redacted-only reasoning renders nothing, so it isn't a visible thought.
-      if ((live || !isActive(item, closed, running)) && reasoningContent(item.part)) counts.thought++
-      return
-    }
-    const calls = cellCalls(item.part)
-    if (calls) {
-      calls.forEach((call) => count(call.tool))
-      // With no nested calls to count, a finished cell counts as itself.
-      if (calls.length === 0 && !isActive(item, closed, running)) counts.tool++
-      return
-    }
-    count(item.part.name)
   })
   const plural = (count: number, one: string, other: string) => `${count} ${count === 1 ? one : other}`
   const calls = Object.entries(counts)
@@ -180,14 +182,6 @@ export function fitActivity(
     kept.splice(kept.lastIndexOf(smallest), 1)
   }
   return [...kept, ...(kept.length < calls.length ? [more] : []), ...tail]
-}
-
-/** A code cell's nested calls: code mode's `execute` keeps them in `toolCalls`, Prime's `kernel` in `operations`. */
-function cellCalls(part: SessionMessageAssistantTool) {
-  const name = canonicalToolName(part.name)
-  if (name !== "execute" && name !== "kernel") return
-  if (part.state.status === "streaming") return []
-  return executeCalls(part.state.metadata?.[name === "execute" ? "toolCalls" : "operations"])
 }
 
 function isActive(item: Item, closed: boolean, running: SessionRunning) {
