@@ -935,22 +935,30 @@ export const layer = (options?: Options) =>
         yield* recoverToolJob(background, recovery, notices, undefined, undefined, message)
       })
 
-      const reattachShellJob = Effect.fnUntraced(function* (
+      // Fork (RestartWake): the one way the sweep takes over a command its daemon still knows. One still running is
+      // watched, and its end tells its session as any command's does. One found over is told with its real end, which
+      // starts a turn only if work waits on it; a job's command that its session stopped, and nothing waits on, is told
+      // to nobody.
+      const takeOverShell = Effect.fnUntraced(function* (
         shell: Shell.Interface,
         info: ShellInfo,
-        background: Job.Background,
-        recovery: Extract<Job.Recovery, { kind: "shell" }>,
+        owner: { readonly sessionID: SessionSchema.ID; readonly notificationID?: SessionMessage.ID },
+        command: Effect.Success<ReturnType<typeof RestartWake.ofJob>>,
         notices: Notices,
         reattached: Set<string>,
       ) {
         reattached.add(info.id)
+        const rings =
+          info.status === "running" ||
+          (yield* RestartWake.awaits(kv, db, store, owner.sessionID, { ...command, ended: info.status !== "killed" }))
+        if (!rings && owner.notificationID && (yield* wasStopped(shell, info)))
+          return yield* jobs.completeBackground(owner.notificationID)
         yield* ShellTool.reattach({
           shell,
           jobs,
-          sessions: notices,
-          sessionID: recovery.sessionID,
+          sessions: rings ? notices : { synthetic: (input) => notices.synthetic({ ...input, resume: false }) },
           info,
-          notificationID: background.notificationID,
+          ...owner,
         })
       })
 
@@ -968,7 +976,14 @@ export const layer = (options?: Options) =>
             ? yield* shell.get(recovery.shellID).pipe(Effect.option)
             : Option.none()
         if (!shell || Option.isNone(info)) return yield* cancelledShellJob(background, recovery, notices)
-        yield* reattachShellJob(shell, info.value, background, recovery, notices, reattached)
+        yield* takeOverShell(
+          shell,
+          info.value,
+          { sessionID: recovery.sessionID, notificationID: background.notificationID },
+          yield* RestartWake.ofJob(db, background, recovery),
+          notices,
+          reattached,
+        )
       })
 
       // A server that stopped (shut down or killed) during a foreground shell call leaves the call unsettled, its
@@ -976,7 +991,7 @@ export const layer = (options?: Options) =>
       const settleBackgroundedCalls = Effect.fnUntraced(function* (
         sessionID: SessionSchema.ID,
         notices: Notices,
-        reattached: ReadonlySet<string>,
+        reattached: Set<string>,
       ) {
         const calls = runningShellCalls(yield* SessionHistory.incompleteAssistants(db, sessionID))
         if (calls.length === 0) return
@@ -1004,13 +1019,8 @@ export const layer = (options?: Options) =>
             // Backgrounded but stopped before the call was settled: its job row was already reattached (and, for a
             // command that already finished, may even be done).
             if (reattached.has(info.id)) return
-            yield* ShellTool.reattach({
-              shell,
-              jobs,
-              sessions: notices,
-              sessionID,
-              info,
-            })
+            const command = { background: true, detached: false, cancelClears: true, startedAt: info.time.started }
+            yield* takeOverShell(shell, info, { sessionID }, command, notices, reattached)
           }),
           { discard: true },
         )
@@ -1104,8 +1114,13 @@ export const layer = (options?: Options) =>
           // Stopped while the last server ran, by its session: it did not end with the restart, and is told to nobody.
           if (yield* wasStopped(shell, info.value)) return
           if (info.value.status !== "killed") {
-            input.reattached.add(shellID)
-            return yield* ShellTool.reattach({ shell, jobs, sessions: input.notices, sessionID, info: info.value })
+            const command = {
+              background: false,
+              detached: false,
+              cancelClears: mark.cancelClears === true,
+              startedAt: mark.startedAt,
+            }
+            return yield* takeOverShell(shell, info.value, { sessionID }, command, input.notices, input.reattached)
           }
         }
         const message = yield* RestartWake.lost(kv, db, store, { ...mark, sessionID, shellID })
@@ -1716,8 +1731,8 @@ export const layer = (options?: Options) =>
             }
             // Fork (subagent end closes shell jobs): a child whose last turn was already reported to its parent (no Job
             // of its own runs, and no turn of its came after its report mark) owns no running shell but a detached one.
-            // A row a server left running for it is closed here, its command ended. Its end waits in the inbox for the
-            // child's next turn; one the session itself stopped is told to nobody.
+            // A command still running for it is ended here and its row closed. The notice waits in the inbox for the
+            // child's next turn.
             const settledChild = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
               if (claimed.has(sessionID) || active.has(sessionID) || children.has(sessionID)) return false
               const session = yield* store.get(sessionID)
@@ -1748,14 +1763,9 @@ export const layer = (options?: Options) =>
                 shell && Schema.is(ID)(recovery.shellID)
                   ? yield* shell.get(recovery.shellID).pipe(Effect.option)
                   : Option.none()
-              if (shell && Option.isSome(info) && info.value.status !== "running") {
-                if (info.value.status !== "killed")
-                  yield* reattachShellJob(shell, info.value, background, recovery, quiet, reattached)
-                else if (yield* wasStopped(shell, info.value)) yield* jobs.completeBackground(background.notificationID)
-                else yield* cancelledShellJob(background, recovery, quiet)
-                return true
-              }
-              if (shell && Option.isSome(info)) yield* shell.stop(info.value.id, "killed").pipe(Effect.ignore)
+              // One already over is told as any other child's is (recoverShellJob).
+              if (!shell || Option.isNone(info) || info.value.status !== "running") return false
+              yield* shell.stop(info.value.id, "killed").pipe(Effect.ignore)
               yield* cancelledShellJob(background, recovery, quiet)
               return true
             })

@@ -5,8 +5,9 @@ export * as RestartWake from "./restart-wake.js"
 // session waiting for its next prompt (664c8f0990); the owner chose the wake (2026-11-22). Shells only: every other
 // recovered tool job keeps upstream's behavior.
 //
-// A command the restart itself killed wakes its session only when work still waits on it (`isAwaited`). Any other
-// killed command's notice is admitted without a wake: it stays in the session's durable inbox (session_inbox), which no
+// A command the sweep finds over, killed by the restart, lost by the process daemon or ended by itself, wakes its
+// session only when work still waits on it (`isAwaited`, which every path of the sweep asks). Any other's notice is
+// admitted without a wake: it stays in the session's durable inbox (session_inbox), which no
 // restart or compaction empties, until the session's next turn takes it, once (its ID).
 
 import { eq } from "drizzle-orm"
@@ -36,13 +37,15 @@ const MARK = "session.restart-wake:"
 
 type DB = Database.Interface["db"]
 
-/** What the stored rows say of a command the restart killed. */
+/** What is known of a command the sweep found over: killed by the restart, lost by its daemon, or `ended` by itself. */
 export type Killed = {
   /**
    * Its session (`SessionAwaited.standing`). What a reported subagent runs for a notice since then is nobody's to
    * wait on.
    */
   readonly owner: SessionAwaited.Owner
+  /** It ended by itself, with a real result for whoever still works on it. */
+  readonly ended?: boolean
   /** It has a job row: it ran in the background. Without one it was a foreground call that outlived its turn. */
   readonly background: boolean
   /** Its call said it is not waited for. */
@@ -55,31 +58,50 @@ export type Killed = {
 }
 
 /**
- * Whether work still waits on a command the restart killed, so its notice starts a turn: a plain command of a subagent
- * that owes its parent a report, or a root's plain background command of its newest task (started since the newest user message, which a turn another
- * notice started does not move). Otherwise its session is told at its next turn. A session cut mid-turn is not asked
- * about: it goes on by its claim.
+ * Whether work still waits on a command the sweep found over, so its notice starts a turn. Nothing waits on what a
+ * subagent runs once its parent has its report. Otherwise a command that ended by itself is waited on, and a killed one
+ * is when it is a plain command of a subagent that owes its parent a report, or a root's plain background command of
+ * its newest task (started since the newest user message, which a turn another notice started does not move). A session
+ * not woken is told at its next turn. One cut mid-turn goes on by its claim, whatever this says.
  */
 export const isAwaited = (killed: Killed) =>
-  !killed.detached &&
-  killed.cancelClears &&
-  (killed.owner === "owing" ||
-    (killed.owner === "root" &&
-      killed.background &&
-      (killed.askedAt === undefined || killed.startedAt >= killed.askedAt)))
+  killed.owner !== "reported" &&
+  (killed.ended === true ||
+    (!killed.detached &&
+      killed.cancelClears &&
+      (killed.owner === "owing" ||
+        (killed.background && (killed.askedAt === undefined || killed.startedAt >= killed.askedAt)))))
 
-/** Marks `notificationID` as owed a wake if work waits on its killed command (`isAwaited`). */
-const markAwaited = Effect.fnUntraced(function* (
+/** `isAwaited` of a command of `sessionID`: the one question every path of the sweep asks before it starts a turn. */
+export const awaits = Effect.fnUntraced(function* (
   kv: KV.Interface,
   db: DB,
   store: SessionStore.Interface,
   sessionID: SessionSchema.ID,
-  notificationID: SessionMessage.ID,
   killed: Omit<Killed, "askedAt" | "owner">,
 ) {
   const session = yield* store.get(sessionID)
-  const { owner, askedAt } = yield* SessionAwaited.standing(kv, db, sessionID, session?.parentID)
-  if (isAwaited({ ...killed, owner, askedAt })) yield* kv.set(MARK + notificationID, sessionID)
+  return isAwaited({ ...killed, ...(yield* SessionAwaited.standing(kv, db, sessionID, session?.parentID)) })
+})
+
+/** What a shell job's row says of its command. */
+export const ofJob = Effect.fnUntraced(function* (
+  db: DB,
+  background: Job.Background,
+  recovery: Extract<Job.Recovery, { kind: "shell" }>,
+) {
+  const row = yield* db
+    .select({ started: JobTable.time_created })
+    .from(JobTable)
+    .where(eq(JobTable.notification_id, background.notificationID))
+    .get()
+    .pipe(Effect.orDie)
+  return {
+    background: true,
+    detached: recovery.detached === true,
+    cancelClears: true,
+    startedAt: row?.started ?? (yield* Clock.currentTimeMillis),
+  }
 })
 
 /**
@@ -95,24 +117,12 @@ export const recover = Effect.fnUntraced(function* (
   recovery: Extract<Job.Recovery, { kind: "shell" }>,
 ) {
   if (background.status === "cancelled") return undefined
-  if (background.status !== "running") {
-    yield* kv.set(MARK + background.notificationID, recovery.sessionID)
-    return undefined
-  }
   // Read before the row is completed: when the command started.
-  const row = yield* db
-    .select({ started: JobTable.time_created })
-    .from(JobTable)
-    .where(eq(JobTable.notification_id, background.notificationID))
-    .get()
-    .pipe(Effect.orDie)
-  const now = yield* Clock.currentTimeMillis
-  yield* markAwaited(kv, db, store, recovery.sessionID, background.notificationID, {
-    background: true,
-    detached: recovery.detached === true,
-    cancelClears: true,
-    startedAt: row?.started ?? now,
-  })
+  const command = yield* ofJob(db, background, recovery)
+  const ended = background.status !== "running"
+  if (yield* awaits(kv, db, store, recovery.sessionID, { ...command, ended }))
+    yield* kv.set(MARK + background.notificationID, recovery.sessionID)
+  if (ended) return undefined
   return {
     description: recovery.command,
     ...ShellResult.notification({
@@ -120,7 +130,7 @@ export const recover = Effect.fnUntraced(function* (
       shellID: recovery.shellID,
       command: recovery.command,
       state: "cancelled",
-      text: cancelled({ shellID: recovery.shellID, startedAt: row?.started, now }),
+      text: cancelled({ shellID: recovery.shellID, startedAt: command.startedAt, now: yield* Clock.currentTimeMillis }),
     }),
   }
 })
@@ -144,12 +154,13 @@ export const lost = Effect.fnUntraced(function* (
 ) {
   const id = SessionMessage.ID.create()
   const now = yield* Clock.currentTimeMillis
-  yield* markAwaited(kv, db, store, input.sessionID, id, {
+  const command = {
     background: false,
     detached: false,
     cancelClears: input.cancelClears === true,
     startedAt: input.startedAt,
-  })
+  }
+  if (yield* awaits(kv, db, store, input.sessionID, command)) yield* kv.set(MARK + id, input.sessionID)
   return {
     id,
     description: input.command,

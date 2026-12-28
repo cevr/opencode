@@ -1,4 +1,4 @@
-// Which commands a restart killed still have work waiting on them (RestartWake.isAwaited): only those start a turn. Any
+// Which commands a restart found over still have work waiting on them (RestartWake.isAwaited): only those start a turn. Any
 // other's notice waits for its session's next turn. The whole app over the same law: restart-open-work.test.ts and
 // shell-restart-wake.test.ts.
 import { expect, test } from "bun:test"
@@ -38,6 +38,15 @@ const table: ReadonlyArray<readonly [string, RestartWake.Killed, boolean]> = [
   // One whose parent has its report.
   ["a reported subagent's command", { ...root, owner: "reported" }, false],
   ["a reported subagent's from before its newest prompt", { ...root, owner: "reported", startedAt: ASKED - 1 }, false],
+  ["a reported subagent's that ended by itself", { ...root, owner: "reported", ended: true }, false],
+  // One that ended by itself is news to any session with work still open.
+  ["a waited-on subagent's that ended by itself", { ...root, owner: "owing", ended: true }, true],
+  [
+    "a waited-on subagent's detached one that ended by itself",
+    { ...root, owner: "owing", ended: true, detached: true },
+    true,
+  ],
+  ["a root's that ended by itself, of an earlier task", { ...root, ended: true, startedAt: ASKED - 1 }, true],
   ["a reported subagent's foreground cell call", { ...root, owner: "reported", background: false }, false],
   [
     "a call an older server recorded, which may have been cancelled long ago",
