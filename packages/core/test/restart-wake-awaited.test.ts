@@ -8,7 +8,7 @@ const ASKED = 1_000
 const HOURS = 18 * 3_600_000
 /** A root's plain background command, started after its newest user message. */
 const root: RestartWake.Killed = {
-  subagent: false,
+  owner: "root",
   background: true,
   detached: false,
   cancelClears: true,
@@ -26,14 +26,22 @@ const table: ReadonlyArray<readonly [string, RestartWake.Killed, boolean]> = [
   ["one of a session idle since before this version was installed", { ...root, startedAt: 2, askedAt: 1 }, true],
   ["a root's foreground cell call, with no job row", { ...root, background: false }, false],
   ["a root's detached command", { ...root, detached: true }, false],
-  // A subagent, whose parent hears its report.
-  ["a subagent's command", { ...root, subagent: true }, true],
-  ["a subagent's command from before its newest prompt", { ...root, subagent: true, startedAt: ASKED - 1 }, true],
-  ["a subagent's foreground cell call, with no job row", { ...root, subagent: true, background: false }, true],
-  ["a subagent's detached command", { ...root, subagent: true, detached: true }, false],
+  // A subagent that owes its parent a report.
+  ["a waited-on subagent's command", { ...root, owner: "owing" }, true],
+  ["one from before its newest prompt", { ...root, owner: "owing", startedAt: ASKED - 1 }, true],
+  [
+    "a waited-on subagent's foreground cell call, with no job row",
+    { ...root, owner: "owing", background: false },
+    true,
+  ],
+  ["a waited-on subagent's detached command", { ...root, owner: "owing", detached: true }, false],
+  // One whose parent has its report.
+  ["a reported subagent's command", { ...root, owner: "reported" }, false],
+  ["a reported subagent's from before its newest prompt", { ...root, owner: "reported", startedAt: ASKED - 1 }, false],
+  ["a reported subagent's foreground cell call", { ...root, owner: "reported", background: false }, false],
   [
     "a call an older server recorded, which may have been cancelled long ago",
-    { ...root, subagent: true, background: false, cancelClears: false },
+    { ...root, owner: "owing", background: false, cancelClears: false },
     false,
   ],
 ]

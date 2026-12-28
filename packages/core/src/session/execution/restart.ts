@@ -5,7 +5,7 @@ import { isReadonlyArrayNonEmpty } from "effect/Array"
 import { and, asc, desc, eq, inArray, sql } from "drizzle-orm"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { Automation } from "@opencode/schema/automation"
-import { ID } from "@opencode/schema/shell"
+import { ID, type Info as ShellInfo } from "@opencode/schema/shell"
 import { ShellPersistent } from "@opencode/schema/shell-persistent"
 import { Agent } from "../../agent.js"
 import { BlobStore } from "../../blob-store.js"
@@ -918,6 +918,42 @@ export const layer = (options?: Options) =>
         )
       })
 
+      /** Whether a command was stopped on request. One its daemon lost also reads as killed, and its result says so. */
+      const wasStopped = (shell: Shell.Interface, info: ShellInfo) =>
+        info.status === "killed"
+          ? shell.result(info).pipe(Effect.map((result) => result.capture?.killed === undefined))
+          : Effect.succeed(false)
+
+      // Fork (RestartWake): the end notice of a shell job whose command is gone, or the restart's cancellation of it,
+      // wakes the idle owner once if work waits on it.
+      const cancelledShellJob = Effect.fnUntraced(function* (
+        background: Job.Background,
+        recovery: Extract<Job.Recovery, { kind: "shell" }>,
+        notices: Notices,
+      ) {
+        const message = yield* RestartWake.recover(kv, db, store, background, recovery)
+        yield* recoverToolJob(background, recovery, notices, undefined, undefined, message)
+      })
+
+      const reattachShellJob = Effect.fnUntraced(function* (
+        shell: Shell.Interface,
+        info: ShellInfo,
+        background: Job.Background,
+        recovery: Extract<Job.Recovery, { kind: "shell" }>,
+        notices: Notices,
+        reattached: Set<string>,
+      ) {
+        reattached.add(info.id)
+        yield* ShellTool.reattach({
+          shell,
+          jobs,
+          sessions: notices,
+          sessionID: recovery.sessionID,
+          info,
+          notificationID: background.notificationID,
+        })
+      })
+
       // A shell job the previous server left running is watched again if its command is still known (running or
       // finished during the restart); otherwise it is reported as lost.
       const recoverShellJob = Effect.fnUntraced(function* (
@@ -931,25 +967,8 @@ export const layer = (options?: Options) =>
           shell && Schema.is(ID)(recovery.shellID)
             ? yield* shell.get(recovery.shellID).pipe(Effect.option)
             : Option.none()
-        if (!shell || Option.isNone(info))
-          // Fork (RestartWake): its end notice, or the restart's cancellation of it, wakes the idle owner once.
-          return yield* recoverToolJob(
-            background,
-            recovery,
-            notices,
-            undefined,
-            undefined,
-            yield* RestartWake.recover(kv, db, store, background, recovery),
-          )
-        reattached.add(info.value.id)
-        yield* ShellTool.reattach({
-          shell,
-          jobs,
-          sessions: notices,
-          sessionID: recovery.sessionID,
-          info: info.value,
-          notificationID: background.notificationID,
-        })
+        if (!shell || Option.isNone(info)) return yield* cancelledShellJob(background, recovery, notices)
+        yield* reattachShellJob(shell, info.value, background, recovery, notices, reattached)
       })
 
       // A server that stopped (shut down or killed) during a foreground shell call leaves the call unsettled, its
@@ -1083,9 +1102,11 @@ export const layer = (options?: Options) =>
         const info = shell ? yield* shell.get(shellID).pipe(Effect.option) : Option.none()
         if (shell && Option.isSome(info)) {
           // Stopped while the last server ran, by its session: it did not end with the restart, and is told to nobody.
-          if (info.value.status === "killed") return
-          input.reattached.add(shellID)
-          return yield* ShellTool.reattach({ shell, jobs, sessions: input.notices, sessionID, info: info.value })
+          if (yield* wasStopped(shell, info.value)) return
+          if (info.value.status !== "killed") {
+            input.reattached.add(shellID)
+            return yield* ShellTool.reattach({ shell, jobs, sessions: input.notices, sessionID, info: info.value })
+          }
         }
         const message = yield* RestartWake.lost(kv, db, store, { ...mark, sessionID, shellID })
         yield* input.notices.synthetic({ ...message, sessionID, resume: false, source: "restart" }).pipe(
@@ -1695,7 +1716,8 @@ export const layer = (options?: Options) =>
             }
             // Fork (subagent end closes shell jobs): a child whose last turn was already reported to its parent (no Job
             // of its own runs, and no turn of its came after its report mark) owns no running shell but a detached one.
-            // A row a server left running for it is closed here, its command ended, untold and owed no wake.
+            // A row a server left running for it is closed here, its command ended. Its end waits in the inbox for the
+            // child's next turn; one the session itself stopped is told to nobody.
             const settledChild = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
               if (claimed.has(sessionID) || active.has(sessionID) || children.has(sessionID)) return false
               const session = yield* store.get(sessionID)
@@ -1722,9 +1744,19 @@ export const layer = (options?: Options) =>
                 return false
               if (!(yield* recoverable(background)) || !(yield* settledChild(recovery.sessionID))) return false
               const shell = yield* shellOf(recovery.sessionID)
-              if (shell && Schema.is(ID)(recovery.shellID))
-                yield* shell.stop(recovery.shellID, "killed").pipe(Effect.ignore)
-              yield* jobs.completeBackground(background.notificationID)
+              const info =
+                shell && Schema.is(ID)(recovery.shellID)
+                  ? yield* shell.get(recovery.shellID).pipe(Effect.option)
+                  : Option.none()
+              if (shell && Option.isSome(info) && info.value.status !== "running") {
+                if (info.value.status !== "killed")
+                  yield* reattachShellJob(shell, info.value, background, recovery, quiet, reattached)
+                else if (yield* wasStopped(shell, info.value)) yield* jobs.completeBackground(background.notificationID)
+                else yield* cancelledShellJob(background, recovery, quiet)
+                return true
+              }
+              if (shell && Option.isSome(info)) yield* shell.stop(info.value.id, "killed").pipe(Effect.ignore)
+              yield* cancelledShellJob(background, recovery, quiet)
               return true
             })
             // Shell, video and directly durable jobs resume after the Code Mode sweep. Recovered children start later

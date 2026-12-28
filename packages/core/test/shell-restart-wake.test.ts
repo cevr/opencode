@@ -6,6 +6,7 @@ import { describe, expect } from "bun:test"
 import path from "path"
 import { Context, Effect, Exit, Fiber, Layer, Schedule, Schema, Scope, Stream } from "effect"
 import type { ChildProcess } from "effect/process"
+import { eq, sql } from "drizzle-orm"
 import { AI } from "@opencode/ai/effect"
 import { ChatCompletions } from "@opencode/ai/apis"
 import { TestLLM } from "@opencode/ai/testing"
@@ -27,6 +28,7 @@ import { SessionRestart } from "@opencode/core/session/execution/restart"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { Shell } from "@opencode/core/shell"
 import { Job } from "@opencode/core/job"
+import { JobTable } from "@opencode/core/job/sql"
 import { KV } from "@opencode/core/kv"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { Tool } from "@opencode/core/tool"
@@ -121,7 +123,7 @@ const world = Effect.gen(function* () {
       )
       return session
     })
-  return { daemon, llm: Context.get(llm, TestLLM.Test), server, open }
+  return { daemon, llm: Context.get(llm, TestLLM.Test), server, open, db: Context.get(database, Database.Service).db }
 })
 
 // The last message of a model request, as text.
@@ -294,7 +296,7 @@ describe("RestartWake through the whole app", () => {
 
   // Fork (subagent end closes shell jobs): a child whose last turn its parent was already given (its report mark is
   // past its last turn) owns no running shell but a detached one. A row a server left running for it is closed at boot,
-  // untold and owed no wake. A detached one's end is kept, but nothing waits on it: the session is told at its next turn.
+  // and a detached one's is recovered. Nothing waits on either: the session is told of its end at its next turn, once.
   for (const detached of [false, true])
     it.live(`${detached ? "recovers" : "closes"} a ${detached ? "detached" : "plain"} shell row of a child that already reported`, () =>
       Effect.gen(function* () {
@@ -326,23 +328,19 @@ describe("RestartWake through the whole app", () => {
         yield* Context.get(two, SessionRestart.Service).resumeSuspendedSessions
         yield* Effect.sleep(300)
         yield* Context.get(two, Session.Service).wait(child.id)
-        if (detached) {
-          expect(notices).toEqual([])
-          const told = () =>
-            Context.get(two, Session.Service).context(child.id).pipe(
-              Effect.map((messages) =>
-                messages.filter((message) => message.type === "synthetic" && message.text.includes("server restarted")),
-              ),
-            )
-          expect(yield* told()).toEqual([])
-          for (const text of ["go on", "and on"]) {
-            yield* Context.get(two, Session.Service).prompt({ sessionID: child.id, text })
-            yield* Context.get(two, Session.Service).wait(child.id)
-            expect(yield* told()).toHaveLength(1)
-          }
-        } else {
-          expect(notices).toEqual([])
-          expect(yield* Context.get(two, Job.Service).pendingBackground).toEqual([])
+        expect(notices).toEqual([])
+        expect(yield* Context.get(two, Job.Service).pendingBackground).toEqual([])
+        const told = () =>
+          Context.get(two, Session.Service).context(child.id).pipe(
+            Effect.map((messages) =>
+              messages.filter((message) => message.type === "synthetic" && message.text.includes("server restarted")),
+            ),
+          )
+        expect(yield* told()).toEqual([])
+        for (const text of ["go on", "and on"]) {
+          yield* Context.get(two, Session.Service).prompt({ sessionID: child.id, text })
+          yield* Context.get(two, Session.Service).wait(child.id)
+          expect(yield* told()).toHaveLength(1)
         }
       }),
     )
@@ -632,7 +630,7 @@ describe("restart-cancelled shell routes over generated histories", () => {
         editor.add({
           name: "cell",
           description: "Runs a shell command from a cell.",
-          input: Schema.Struct({ command: Schema.String, mode: Schema.Literals(["background", "continued", "foreground"]) }),
+          input: Schema.Struct({ command: Schema.String, mode: Schema.Literals(["background", "continued", "foreground", "late"]) }),
           options: { codemode: false },
           execute: (input, context) =>
             registry.list().pipe(
@@ -645,9 +643,15 @@ describe("restart-cancelled shell routes over generated histories", () => {
                   return Effect.asVoid(shell.execute({ command: input.command, background: true }, context))
                 if (input.mode === "foreground") return Effect.asVoid(shell.execute({ command: input.command }, context))
                 // As the kernel's inner calls do, progress stays with the cell's own row.
-                return Effect.asVoid(
-                  Effect.forkIn(shell.execute({ command: input.command }, { ...context, progress: () => Effect.void }), scope),
-                )
+                const quiet = { ...context, progress: () => Effect.void }
+                // `late`: the continuation starts a background command once the turn is over.
+                const rest =
+                  input.mode === "late"
+                    ? Effect.sleep(1_500).pipe(
+                        Effect.andThen(shell.execute({ command: input.command, background: true }, quiet)),
+                      )
+                    : shell.execute({ command: input.command }, quiet)
+                return Effect.asVoid(Effect.forkIn(rest, scope))
               }),
               Effect.as({ content: "cell done" }),
             ),
@@ -745,9 +749,24 @@ describe("restart-cancelled shell routes over generated histories", () => {
             restarted = Context.get(two, Session.Service)
             yield* cell(Context.get(two, LocationServiceMap.Service).get(parent.location), scope)
             yield* Context.get(two, SessionRestart.Service).resumeSuspendedSessions
-            if (round === 0) yield* until(() => seen.child.some((text) => text.includes("background-result")))
-            // A continued call's turn already reported; its woken period carries no new task, so it stays quiet to its
-            // parent (quiet reports). A withheld report is released once.
+            // A continued call's turn already reported, so nothing waits on its killed command: no turn at either
+            // restart, and the notice at the child's next one. One that ended by itself wakes the child, whose period
+            // carries no new task and stays quiet to its parent (quiet reports).
+            const waits = history.via === "continued" && history.restart !== "takeover-ended"
+            if (waits) {
+              yield* Effect.sleep(1_000)
+              yield* restarted.wait(childID)
+              expect(seen.child.filter((text) => text.includes("background-result"))).toEqual([])
+              expect(yield* reports(restarted, parent.id)).toHaveLength(before)
+              if (round === 0) {
+                yield* Scope.close(scope, Exit.void)
+                continue
+              }
+              yield* restarted.synthetic({ sessionID: childID, text: "a watch fired" })
+              yield* restarted.wait(childID)
+            }
+            if (!waits && round === 0) yield* until(() => seen.child.some((text) => text.includes("background-result")))
+            // A withheld report is released once.
             const owed = history.via === "continued" ? 0 : 1
             yield* reports(restarted, parent.id).pipe(
               Effect.repeat({ until: (found) => found.length >= before + owed, times: 400, schedule: Schedule.spaced(25) }),
@@ -765,7 +784,7 @@ describe("restart-cancelled shell routes over generated histories", () => {
             const told = yield* reports(restarted, parent.id)
             expect(told).toHaveLength(before + owed)
             if (owed) expect(told.at(-1)!.text).toContain("rechecked")
-            expect(seen.child.filter((text) => text.includes("background-result"))).toHaveLength(1)
+            if (!waits) expect(seen.child.filter((text) => text.includes("background-result"))).toHaveLength(1)
             expect(yield* Context.get(two, Job.Service).pendingBackground).toEqual([])
             if (round === 0) yield* Scope.close(scope, Exit.void)
             else yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
@@ -773,7 +792,136 @@ describe("restart-cancelled shell routes over generated histories", () => {
         }),
       60_000,
     )
-// And never a false one: a continued call whose session was stopped, or archived, before the restart, and a
+
+  // Law: once its parent has a child's report, nobody waits on what that child runs. A restart that kills such a
+  // command starts no turn in the child nor its parent, however often; the child is told at its next turn, once.
+  const HOURS = 30 * 3_600_000
+  const reportedChildren = [
+    { name: "a notice's turn started the command", task: "say hi", end: "killed" },
+    { name: "a cell's foreground call outlived its turn", task: "use a continued cell", end: "killed" },
+    { name: "a cell's continuation started the command after its turn", task: "use a late cell", end: "killed" },
+    { name: "a later turn was interrupted while the command ran", task: "run job-0", end: "killed", cut: true },
+    // Its report was taken while the command ran: the mark is set, its subagent job row gone.
+    { name: "an older server's row", task: "run job-0", end: "killed", older: true },
+    { name: "an older server's row, handed over running", task: "run job-0", end: "running", older: true },
+    { name: "an older server's row, ended during the restart", task: "run job-0", end: "ended", older: true },
+    { name: "an older server's row, lost by the process daemon", task: "run job-0", end: "lost", older: true },
+    { name: "an older server's row, stopped by its session", task: "run job-0", end: "stopped", older: true },
+  ] as const
+  for (const each of reportedChildren)
+    for (const aged of each.end === "killed" ? [false, true] : [false])
+      it.live(
+        `a reported child, ${each.name}${aged ? ", 30 hours ago" : ""}: no turn, ${each.end === "stopped" ? "told nothing" : "told once at the next turn"}`,
+        () =>
+          Effect.gen(function* () {
+            const { daemon, llm, server, open, db } = yield* world
+            const asked: { readonly child: boolean; readonly last: string; readonly all: string }[] = []
+            yield* llm.serve((request) => {
+              const all = JSON.stringify(request.messages)
+              const text = last(request)
+              const child = all.includes("You are a subagent")
+              asked.push({ child, last: text, all })
+              if (!child)
+                return text.includes("spawn the child")
+                  ? TestLLM.toolCall("call-spawn", "subagent", {
+                      agent: "general",
+                      description: "restart child",
+                      prompt: each.task,
+                    })
+                  : TestLLM.text("parent ack", "parent-ack")
+              if (text.includes("hold the turn")) return Stream.never
+              const mode = /use a (late|continued) cell/.exec(text)?.[1]
+              if (mode) return TestLLM.toolCall("call-cell", "cell", { command: COMMAND, mode })
+              return text.includes("run job-0")
+                ? TestLLM.toolCall("call-job-0", "shell", { command: COMMAND, background: true })
+                : TestLLM.text("ok", "ok")
+            })
+            const first = yield* Scope.make()
+            const one = yield* server(first)
+            const sessions = Context.get(one, Session.Service)
+            const parent = yield* open(one)
+            yield* cell(Context.get(one, LocationServiceMap.Service).get(parent.location), first)
+            yield* sessions.prompt({ sessionID: parent.id, text: "spawn the child" })
+            yield* until(() => asked.some((request) => request.child))
+            const childID = (yield* sessions.descendants(parent.id))[0]!.id
+            const heard = reports(sessions, parent.id).pipe(
+              Effect.repeat({ until: (found) => found.length === 1, times: 400, schedule: Schedule.spaced(25) }),
+            )
+            if (each.task === "say hi") {
+              yield* heard
+              yield* sessions.synthetic({ sessionID: childID, text: "a watch fired: run job-0" })
+            }
+            yield* until(() => daemon.processes.length === 1)
+            yield* sessions.wait(childID)
+            if ("cut" in each) {
+              yield* sessions.synthetic({ sessionID: childID, text: "hold the turn" })
+              yield* until(() => asked.some((request) => request.last.includes("hold the turn")))
+              yield* sessions.interrupt(childID)
+              yield* sessions.wait(childID)
+            }
+            if ("older" in each)
+              yield* Context.get(one, KV.Service).set(SessionExecution.TOLD + childID, Number.MAX_SAFE_INTEGER)
+            else expect(yield* heard).toHaveLength(1)
+            yield* sessions.wait(parent.id)
+            yield* Effect.sleep(300)
+            const command = daemon.processes[0]!
+            expect(command.lifecycle.status).toBe("running")
+            if (each.end !== "killed")
+              expect(yield* Context.get(one, PersistentPty.Service).handoff()).not.toBeNull()
+            yield* Scope.close(first, Exit.void)
+            if (each.end === "killed") daemon.processes.splice(0)
+            if (each.end === "ended") daemon.exit(command.id, 0)
+            if (each.end === "lost") Object.assign(command, { lifecycle: { status: "failed", message: "lost" } })
+            if (each.end === "stopped") {
+              command.pipe!.metadata = { ...command.pipe!.metadata, stopReason: "killed" }
+              daemon.exit(command.id, 143)
+            }
+            if ("older" in each) yield* db.delete(JobTable).where(eq(JobTable.child_session_id, childID)).run()
+            if (aged) {
+              yield* db.run(sql`update session_message set time_created = time_created - ${HOURS}`)
+              yield* db.run(sql`update job set time_created = time_created - ${HOURS}`)
+              yield* db.run(
+                sql`update kv set value = json_set(value, '$.startedAt', json_extract(value, '$.startedAt') - ${HOURS}) where key like 'shell.inflight:%'`,
+              )
+            }
+
+            const before = asked.length
+            for (const round of [0, 1]) {
+              const scope = yield* Scope.make()
+              yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+              const two = yield* server(scope)
+              const restarted = Context.get(two, Session.Service)
+              yield* Context.get(two, SessionRestart.Service).resumeSuspendedSessions
+              yield* Effect.sleep(1_000)
+              yield* restarted.wait(childID)
+              yield* restarted.wait(parent.id)
+              expect(asked.slice(before).map((request) => request.last)).toEqual([])
+              expect(yield* Context.get(two, Job.Service).pendingBackground).toEqual([])
+              expect(daemon.processes.filter((process) => process.lifecycle.status === "running")).toEqual([])
+              if (round === 0) {
+                yield* Scope.close(scope, Exit.void)
+                daemon.processes.splice(0)
+                continue
+              }
+              const times = each.end === "stopped" ? 0 : 1
+              for (const text of ["what next", "and then"]) {
+                yield* restarted.prompt({ sessionID: childID, text })
+                yield* restarted.wait(childID)
+                const next = asked.filter((request) => request.child).at(-1)!
+                expect(next.all.split("<background-result").length - 1).toBe(times)
+                const notices = (yield* synthetic(restarted, childID)).filter((message) =>
+                  message.text.includes(`command="${COMMAND}"`),
+                )
+                expect(notices).toHaveLength(times)
+                if (times)
+                  expect(notices[0]!.text).toContain(`state="${each.end === "ended" ? "completed" : "cancelled"}"`)
+              }
+            }
+          }),
+        60_000,
+      )
+
+  // And never a false one: a continued call whose session was stopped, or archived, before the restart, and a
   // foreground cell call the user's interrupt cut (its mark stays, its turn ended interrupted), are told nothing and
   // woken by nothing, across two restarts.
   for (const end of ["stopped", "archived", "interrupted"] as const)

@@ -18,7 +18,7 @@ import type { Job } from "../../job.js"
 import { JobTable } from "../../job/sql.js"
 import type { KV } from "../../kv.js"
 import { ShellResult } from "../../shell/result.js"
-import type { SessionExecution } from "../execution.js"
+import { SessionExecution } from "../execution.js"
 import { SessionAdmission } from "../admission.js"
 import { SessionInbox } from "../inbox.js"
 import { SessionMessage } from "../message.js"
@@ -39,8 +39,11 @@ type DB = Database.Interface["db"]
 
 /** What the stored rows say of a command the restart killed. */
 export type Killed = {
-  /** Its session is a subagent: a parent hears its report. A settled one's plain rows are closed before this is asked. */
-  readonly subagent: boolean
+  /**
+   * Its session: a root, or a subagent that still owes its parent a report or has given it (`owesReport`). What a
+   * reported one runs for a notice since then is nobody's to wait on.
+   */
+  readonly owner: "root" | "owing" | "reported"
   /** It has a job row: it ran in the background. Without one it was a foreground call that outlived its turn. */
   readonly background: boolean
   /** Its call said it is not waited for. */
@@ -53,15 +56,36 @@ export type Killed = {
 }
 
 /**
- * Whether work still waits on a command the restart killed, so its notice starts a turn: a subagent's plain command, or
- * a root's plain background command of its newest task (started since the newest user message, which a turn another
+ * Whether work still waits on a command the restart killed, so its notice starts a turn: a plain command of a subagent
+ * that owes its parent a report, or a root's plain background command of its newest task (started since the newest user message, which a turn another
  * notice started does not move). Otherwise its session is told at its next turn. A session cut mid-turn is not asked
  * about: it goes on by its claim.
  */
 export const isAwaited = (killed: Killed) =>
   !killed.detached &&
   killed.cancelClears &&
-  (killed.subagent || (killed.background && (killed.askedAt === undefined || killed.startedAt >= killed.askedAt)))
+  (killed.owner === "owing" ||
+    (killed.owner === "root" &&
+      killed.background &&
+      (killed.askedAt === undefined || killed.startedAt >= killed.askedAt)))
+
+/**
+ * Whether the end of a subagent's work would give its parent a report, by the stored rows SubagentReport itself goes by:
+ * its subagent job is still running, no report of it was ever given (no `SessionExecution.TOLD` mark), or it was given
+ * a task after the last one.
+ */
+const owesReport = Effect.fnUntraced(function* (kv: KV.Interface, db: DB, sessionID: SessionSchema.ID) {
+  const job = yield* db
+    .select({ id: JobTable.id })
+    .from(JobTable)
+    .where(and(eq(JobTable.child_session_id, sessionID), eq(JobTable.kind, "subagent"), eq(JobTable.status, "running")))
+    .limit(1)
+    .get()
+    .pipe(Effect.orDie)
+  if (job !== undefined) return true
+  const mark = yield* kv.get(SessionExecution.TOLD + sessionID)
+  return typeof mark !== "number" || (yield* SessionExecution.isTasked(db, sessionID, mark))
+})
 
 /** Marks `notificationID` as owed a wake if work waits on its killed command (`isAwaited`). */
 const markAwaited = Effect.fnUntraced(function* (
@@ -70,7 +94,7 @@ const markAwaited = Effect.fnUntraced(function* (
   store: SessionStore.Interface,
   sessionID: SessionSchema.ID,
   notificationID: SessionMessage.ID,
-  killed: Omit<Killed, "askedAt" | "subagent">,
+  killed: Omit<Killed, "askedAt" | "owner">,
 ) {
   const session = yield* store.get(sessionID)
   // An automation's run hangs under a session that waits for no report of it.
@@ -83,7 +107,8 @@ const markAwaited = Effect.fnUntraced(function* (
     .limit(1)
     .get()
     .pipe(Effect.orDie)
-  if (isAwaited({ ...killed, subagent, askedAt: asked?.at })) yield* kv.set(MARK + notificationID, sessionID)
+  const owner = !subagent ? "root" : (yield* owesReport(kv, db, sessionID)) ? "owing" : "reported"
+  if (isAwaited({ ...killed, owner, askedAt: asked?.at })) yield* kv.set(MARK + notificationID, sessionID)
 })
 
 /**

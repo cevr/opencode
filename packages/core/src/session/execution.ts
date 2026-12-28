@@ -130,6 +130,25 @@ const STOPPED = "session.stopped:"
 /** Fork (report after cancel): the KV key prefix of a child's report mark (SubagentReport `told`). */
 export const TOLD = "subagent.told:"
 
+/** Whether the Session was given a task (a stored `user` message, not a notice's `synthetic` one) after `afterSeq`. */
+export const isTasked = (db: Database.Interface["db"], sessionID: SessionSchema.ID, afterSeq: number) =>
+  db
+    .select({ id: SessionMessageTable.id })
+    .from(SessionMessageTable)
+    .where(
+      and(
+        eq(SessionMessageTable.session_id, sessionID),
+        eq(SessionMessageTable.type, "user"),
+        gt(SessionMessageTable.seq, afterSeq),
+      ),
+    )
+    .limit(1)
+    .all()
+    .pipe(
+      Effect.orDie,
+      Effect.map((rows) => rows.length > 0),
+    )
+
 /** Routes execution from a Session ID to its selected instance's runner. */
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionExecution") {}
 
@@ -247,23 +266,7 @@ export const layer = Layer.effect(
       ),
       stopped,
       db,
-      tasked: (sessionID, afterSeq) =>
-        db
-          .select({ id: SessionMessageTable.id })
-          .from(SessionMessageTable)
-          .where(
-            and(
-              eq(SessionMessageTable.session_id, sessionID),
-              eq(SessionMessageTable.type, "user"),
-              gt(SessionMessageTable.seq, afterSeq),
-            ),
-          )
-          .limit(1)
-          .all()
-          .pipe(
-            Effect.orDie,
-            Effect.map((rows) => rows.length > 0),
-          ),
+      tasked: (sessionID, afterSeq) => isTasked(db, sessionID, afterSeq),
       answers: (sessionID, afterSeq) =>
         Effect.gen(function* () {
           const task = yield* db
