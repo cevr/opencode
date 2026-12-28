@@ -345,6 +345,43 @@ describe("RestartWake through the whole app", () => {
       }),
     )
 
+  // The same endings where work is open: a root's command of its newest task.
+  for (const [how, state] of [
+    ["ended by itself", "completed"],
+    ["failed by itself", "error"],
+    ["was lost by the process daemon", "cancelled"],
+  ] as const)
+    it.live(`wakes a root once for a command of its newest task that ${how} during the restart`, () =>
+      Effect.gen(function* () {
+        const { daemon, llm, server, open } = yield* world
+        const seen = { inFlight: 0, peak: 0, notices: [] as string[], started: [] as number[] }
+        yield* llm.serve(script(seen, 0))
+        const first = yield* Scope.make()
+        const one = yield* server(first)
+        const session = yield* open(one)
+        yield* Context.get(one, Session.Service).prompt({ sessionID: session.id, text: "run job-0" })
+        yield* until(() => daemon.processes.length === 1)
+        yield* Context.get(one, Session.Service).wait(session.id)
+        expect(yield* Context.get(one, PersistentPty.Service).handoff()).not.toBeNull()
+        yield* Scope.close(first, Exit.void)
+        const command = daemon.processes[0]!
+        if (state === "cancelled") Object.assign(command, { lifecycle: { status: "failed", message: "lost" } })
+        else daemon.exit(command.id, state === "error" ? 3 : 0)
+        for (const _ of [0, 1]) {
+          const scope = yield* Scope.make()
+          yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+          const two = yield* server(scope)
+          yield* Context.get(two, SessionRestart.Service).resumeSuspendedSessions
+          yield* until(() => seen.notices.length > 0)
+          yield* Effect.sleep(300)
+          yield* Context.get(two, Session.Service).wait(session.id)
+          expect(seen.notices).toHaveLength(1)
+          expect(seen.notices[0]).toContain(`state=\\"${state}\\"`)
+          yield* Scope.close(scope, Exit.void)
+        }
+      }),
+    )
+
   it.live("leaves a command that survived by handoff to wake its session at its real end", () =>
     Effect.gen(function* () {
       const { daemon, llm, server, open } = yield* world
@@ -749,10 +786,9 @@ describe("restart-cancelled shell routes over generated histories", () => {
             restarted = Context.get(two, Session.Service)
             yield* cell(Context.get(two, LocationServiceMap.Service).get(parent.location), scope)
             yield* Context.get(two, SessionRestart.Service).resumeSuspendedSessions
-            // A continued call's turn already reported, so nothing waits on its killed command: no turn at either
-            // restart, and the notice at the child's next one. One that ended by itself wakes the child, whose period
-            // carries no new task and stays quiet to its parent (quiet reports).
-            const waits = history.via === "continued" && history.restart !== "takeover-ended"
+            // A continued call's turn already reported, so nothing waits on its command, however it ended: no turn at
+            // either restart, and the notice at the child's next one.
+            const waits = history.via === "continued"
             if (waits) {
               yield* Effect.sleep(1_000)
               yield* restarted.wait(childID)
@@ -793,10 +829,38 @@ describe("restart-cancelled shell routes over generated histories", () => {
       60_000,
     )
 
-  // Law: once its parent has a child's report, nobody waits on what that child runs. A restart that kills such a
-  // command starts no turn in the child nor its parent, however often; the child is told at its next turn, once.
+  // Law: once its parent has a child's report, nobody waits on what that child runs. A restart that finds such a
+  // command killed, lost by the process daemon or ended by itself starts no turn in the child nor its parent, however
+  // often; the child is told its real end at its next turn, once. One the child itself stopped is told to nobody.
   const HOURS = 30 * 3_600_000
-  const reportedChildren = [
+  type Reported = {
+    readonly name: string
+    readonly task: string
+    readonly end: "killed" | "running" | "ended" | "failed" | "lost" | "stopped"
+    readonly cut?: boolean
+    readonly older?: boolean
+    /** The child's own kill call stops it, and the server stops before the command, which ignores SIGTERM, is dead. */
+    readonly killCall?: boolean
+    /** The old server settled the command's job row and stopped before it told its end. */
+    readonly settled?: boolean
+  }
+  /** How a reported child comes to own a running command. */
+  const owning = [
+    { name: "a notice's turn started the command", task: "say hi" },
+    { name: "a cell's foreground call outlived its turn", task: "use a continued cell" },
+    { name: "a cell's continuation started the command after its turn", task: "use a late cell" },
+    { name: "a later turn was interrupted while the command ran", task: "run job-0", cut: true },
+  ]
+  const endings = [
+    { end: "lost", how: "lost by the process daemon" },
+    { end: "ended", how: "ended by itself during the restart" },
+    { end: "failed", how: "failed by itself during the restart" },
+    { end: "stopped", how: "stopped by its session" },
+  ] as const
+  const reportedChildren: ReadonlyArray<Reported> = [
+    ...owning.flatMap((own) => endings.map(({ end, how }) => ({ ...own, name: `${own.name}, ${how}`, end }))),
+    { name: "its own kill call was cut by the restart", task: "say hi", end: "stopped", killCall: true },
+    { name: "the command ended just before the restart, its end not told", task: "say hi", end: "ended", settled: true },
     { name: "a notice's turn started the command", task: "say hi", end: "killed" },
     { name: "a cell's foreground call outlived its turn", task: "use a continued cell", end: "killed" },
     { name: "a cell's continuation started the command after its turn", task: "use a late cell", end: "killed" },
@@ -807,7 +871,7 @@ describe("restart-cancelled shell routes over generated histories", () => {
     { name: "an older server's row, ended during the restart", task: "run job-0", end: "ended", older: true },
     { name: "an older server's row, lost by the process daemon", task: "run job-0", end: "lost", older: true },
     { name: "an older server's row, stopped by its session", task: "run job-0", end: "stopped", older: true },
-  ] as const
+  ]
   for (const each of reportedChildren)
     for (const aged of each.end === "killed" ? [false, true] : [false])
       it.live(
@@ -830,6 +894,8 @@ describe("restart-cancelled shell routes over generated histories", () => {
                     })
                   : TestLLM.text("parent ack", "parent-ack")
               if (text.includes("hold the turn")) return Stream.never
+              if (text.includes("kill the command"))
+                return TestLLM.toolCall("call-kill", "shell", { action: "kill", id: /sh_\w+/.exec(all)![0] })
               const mode = /use a (late|continued) cell/.exec(text)?.[1]
               if (mode) return TestLLM.toolCall("call-cell", "cell", { command: COMMAND, mode })
               return text.includes("run job-0")
@@ -853,30 +919,38 @@ describe("restart-cancelled shell routes over generated histories", () => {
             }
             yield* until(() => daemon.processes.length === 1)
             yield* sessions.wait(childID)
-            if ("cut" in each) {
+            if (each.cut) {
               yield* sessions.synthetic({ sessionID: childID, text: "hold the turn" })
               yield* until(() => asked.some((request) => request.last.includes("hold the turn")))
               yield* sessions.interrupt(childID)
               yield* sessions.wait(childID)
             }
-            if ("older" in each)
+            if (each.older)
               yield* Context.get(one, KV.Service).set(SessionExecution.TOLD + childID, Number.MAX_SAFE_INTEGER)
             else expect(yield* heard).toHaveLength(1)
             yield* sessions.wait(parent.id)
             yield* Effect.sleep(300)
             const command = daemon.processes[0]!
             expect(command.lifecycle.status).toBe("running")
+            if (each.killCall) {
+              daemon.trap.add(command.id)
+              yield* sessions.synthetic({ sessionID: childID, text: "kill the command" })
+              yield* until(() => command.pipe!.metadata.stopReason !== undefined)
+            }
             if (each.end !== "killed")
               expect(yield* Context.get(one, PersistentPty.Service).handoff()).not.toBeNull()
             yield* Scope.close(first, Exit.void)
             if (each.end === "killed") daemon.processes.splice(0)
             if (each.end === "ended") daemon.exit(command.id, 0)
+            if (each.end === "failed") daemon.exit(command.id, 3)
+            if (each.settled) yield* db.update(JobTable).set({ status: "completed" }).where(eq(JobTable.kind, "shell")).run()
             if (each.end === "lost") Object.assign(command, { lifecycle: { status: "failed", message: "lost" } })
-            if (each.end === "stopped") {
+            if (each.end === "stopped" && !each.killCall) {
               command.pipe!.metadata = { ...command.pipe!.metadata, stopReason: "killed" }
               daemon.exit(command.id, 143)
             }
-            if ("older" in each) yield* db.delete(JobTable).where(eq(JobTable.child_session_id, childID)).run()
+            if (each.killCall && command.lifecycle.status === "running") daemon.exit(command.id, 143)
+            if (each.older) yield* db.delete(JobTable).where(eq(JobTable.child_session_id, childID)).run()
             if (aged) {
               yield* db.run(sql`update session_message set time_created = time_created - ${HOURS}`)
               yield* db.run(sql`update job set time_created = time_created - ${HOURS}`)
@@ -914,7 +988,9 @@ describe("restart-cancelled shell routes over generated histories", () => {
                 )
                 expect(notices).toHaveLength(times)
                 if (times)
-                  expect(notices[0]!.text).toContain(`state="${each.end === "ended" ? "completed" : "cancelled"}"`)
+                  expect(notices[0]!.text).toContain(
+                    `state="${each.end === "ended" ? "completed" : each.end === "failed" ? "error" : "cancelled"}"`,
+                  )
               }
             }
           }),
