@@ -939,7 +939,7 @@ export const layer = (options?: Options) =>
             notices,
             undefined,
             undefined,
-            yield* RestartWake.recover(kv, db, background, recovery),
+            yield* RestartWake.recover(kv, db, store, background, recovery),
           )
         reattached.add(info.value.id)
         yield* ShellTool.reattach({
@@ -1037,7 +1037,7 @@ export const layer = (options?: Options) =>
         if (!input.claimed.has(sessionID)) {
           // Fork (restart-cancelled shell wakes owner): a call that outlived its turn (a kernel cell's `tools.shell` the
           // cell left running as its continuation) is cut by the restart alone when no turn of its session was
-          // interrupted since: its idle owner is told, and woken by the notice's owed wake. An archived owner and a
+          // interrupted since: its idle owner is told, and woken if work waits on it (RestartWake.isAwaited). An archived owner and a
           // Code Mode worker get nothing, as for a job row.
           const session = yield* store.get(sessionID)
           if (!session || session.time.archived !== undefined) return
@@ -1082,10 +1082,12 @@ export const layer = (options?: Options) =>
         const shell = yield* shellOf(sessionID)
         const info = shell ? yield* shell.get(shellID).pipe(Effect.option) : Option.none()
         if (shell && Option.isSome(info)) {
+          // Stopped while the last server ran, by its session: it did not end with the restart, and is told to nobody.
+          if (info.value.status === "killed") return
           input.reattached.add(shellID)
           return yield* ShellTool.reattach({ shell, jobs, sessions: input.notices, sessionID, info: info.value })
         }
-        const message = yield* RestartWake.lost(kv, { ...mark, sessionID, shellID })
+        const message = yield* RestartWake.lost(kv, db, store, { ...mark, sessionID, shellID })
         yield* input.notices.synthetic({ ...message, sessionID, resume: false, source: "restart" }).pipe(
           // A session deleted since owes nobody the notice; a conflict means its ID was already admitted.
           Effect.catchTag("Session.NotFoundError", () => Effect.void),

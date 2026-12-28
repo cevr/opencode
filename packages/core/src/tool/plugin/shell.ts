@@ -358,6 +358,8 @@ const startJob = Effect.fnUntraced(function* (
     readonly info: ShellSchema.Info
     readonly background?: boolean
     readonly notificationID?: SessionMessage.ID
+    /** Another server started the command: its job is as old as the command. */
+    readonly takenOver?: boolean
   },
 ) {
   const info = input.info
@@ -379,6 +381,7 @@ const startJob = Effect.fnUntraced(function* (
     },
     ...(input.notificationID ? { notificationID: input.notificationID } : {}),
     background: input.background,
+    ...(input.takenOver ? { started_at: info.time.started } : {}),
     run: finished(shell, info).pipe(
       Effect.tap((ended) => Deferred.succeed(settled, ended)),
       // The job's own record of the end, which a restart recovers: the header, then the output.
@@ -519,9 +522,11 @@ export const reattach = Effect.fnUntraced(function* (input: {
   if (ids.has(input.info.id)) return
   ids.add(input.info.id)
   if ((yield* input.jobs.get(input.info.id)) !== undefined) return
-  const { job, settled } = yield* startJob(input.jobs, input.shell, { ...input, background: true }).pipe(
-    Effect.tapCause(() => Effect.sync(() => ids.delete(input.info.id))),
-  )
+  const { job, settled } = yield* startJob(input.jobs, input.shell, {
+    ...input,
+    background: true,
+    takenOver: true,
+  }).pipe(Effect.tapCause(() => Effect.sync(() => ids.delete(input.info.id))))
   const notifying = notify(input.sessions, input.jobs, {
     sessionID: input.sessionID,
     id: job.id,
@@ -548,6 +553,7 @@ export const Plugin = {
     const jobs = yield* Job.Service
     // Fork (shell-lost-at-restart): optional, as a host built without the KV store marks nothing.
     const kv = yield* Effect.serviceOption(KV.Service)
+    const scope = yield* Effect.scope
     const access = yield* FileAccess.Service
     const currentWorkingDirectory = yield* Environment.workingDirectoryResolver
     const shell = yield* Shell.Service
@@ -962,6 +968,7 @@ export const Plugin = {
                 command: info.command,
                 file: info.file,
                 startedAt: info.time.started,
+                cancelClears: true,
               })
             }
             // Stopped while the command was starting: stop it now.
@@ -1057,12 +1064,19 @@ export const Plugin = {
               content: [text(header(handle, ended.killed ? [ended.killed] : [])), text(ended.output)],
             }
           }).pipe(
-            // An interrupt is the turn's or the server's: the mark stays for the next boot, which tells the two apart.
-            Effect.onExit((exit) =>
-              inflight !== undefined && Option.isSome(kv) && !(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause))
-                ? ShellInflight.clear(kv.value, inflight)
-                : Effect.void,
-            ),
+            // Only a call the server's own stop cut keeps its mark, for the next boot. One its turn or its cell
+            // interrupted is cancelled, its command stopped above.
+            Effect.onExit((exit) => {
+              if (inflight === undefined || Option.isNone(kv)) return Effect.void
+              if (!(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)))
+                return ShellInflight.clear(kv.value, inflight)
+              if (shell.handoffPrepared(inflight)) return Effect.void
+              return ShellInflight.interrupted(kv.value, jobs, inflight).pipe(
+                Effect.interruptible,
+                Effect.forkIn(scope),
+                Effect.asVoid,
+              )
+            }),
             Effect.ensuring(listener ? Fiber.interrupt(listener) : Effect.void),
             Effect.ensuring(
               Effect.suspend(() => (retained ? shell.release(retained).pipe(Effect.ignore) : Effect.void)),

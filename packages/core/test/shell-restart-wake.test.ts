@@ -4,7 +4,7 @@
 // its session at its real end; one the agent killed before the restart wakes nobody.
 import { describe, expect } from "bun:test"
 import path from "path"
-import { Context, Effect, Exit, Layer, Schedule, Schema, Scope, Stream } from "effect"
+import { Context, Effect, Exit, Fiber, Layer, Schedule, Schema, Scope, Stream } from "effect"
 import type { ChildProcess } from "effect/process"
 import { AI } from "@opencode/ai/effect"
 import { ChatCompletions } from "@opencode/ai/apis"
@@ -294,7 +294,7 @@ describe("RestartWake through the whole app", () => {
 
   // Fork (subagent end closes shell jobs): a child whose last turn its parent was already given (its report mark is
   // past its last turn) owns no running shell but a detached one. A row a server left running for it is closed at boot,
-  // untold and owed no wake; a detached one is recovered as any other.
+  // untold and owed no wake. A detached one's end is kept, but nothing waits on it: the session is told at its next turn.
   for (const detached of [false, true])
     it.live(`${detached ? "recovers" : "closes"} a ${detached ? "detached" : "plain"} shell row of a child that already reported`, () =>
       Effect.gen(function* () {
@@ -327,8 +327,19 @@ describe("RestartWake through the whole app", () => {
         yield* Effect.sleep(300)
         yield* Context.get(two, Session.Service).wait(child.id)
         if (detached) {
-          expect(notices).toHaveLength(1)
-          expect(notices[0]).toContain("server restarted")
+          expect(notices).toEqual([])
+          const told = () =>
+            Context.get(two, Session.Service).context(child.id).pipe(
+              Effect.map((messages) =>
+                messages.filter((message) => message.type === "synthetic" && message.text.includes("server restarted")),
+              ),
+            )
+          expect(yield* told()).toEqual([])
+          for (const text of ["go on", "and on"]) {
+            yield* Context.get(two, Session.Service).prompt({ sessionID: child.id, text })
+            yield* Context.get(two, Session.Service).wait(child.id)
+            expect(yield* told()).toHaveLength(1)
+          }
         } else {
           expect(notices).toEqual([])
           expect(yield* Context.get(two, Job.Service).pendingBackground).toEqual([])
@@ -818,3 +829,119 @@ describe("restart-cancelled shell routes over generated histories", () => {
     )
 })
 
+
+// A foreground cell call that outlived its turn and is no killed command of this restart. Cancelled while its server ran
+// (its command with it), it leaves no mark, so the next boot tells nobody: `root` is the shape live hosts woke hours
+// later. A mark whose command its session stopped is passed over. A mark an older server wrote may be a cancelled
+// call's: its session is told at its next turn, and not woken. A root's own cut call is told the same way.
+describe("a foreground cell call no work waits on at the restart", () => {
+  const COMMAND = "sleep 600 # job-0"
+  const cases = [
+    { name: "a root's call, cancelled before the restart", child: false, cancel: true, mark: "own", told: 0 },
+    { name: "a subagent's call, cancelled before the restart", child: true, cancel: true, mark: "own", told: 0 },
+    { name: "a mark whose command its session stopped, handed over", child: true, cancel: true, mark: "stopped", told: 0 },
+    { name: "a subagent's mark from an older server", child: true, cancel: false, mark: "older", told: 1 },
+    { name: "a root's call cut by the restart", child: false, cancel: false, mark: "own", told: 1 },
+  ] as const
+  for (const each of cases)
+    it.live(`${each.name}: no turn, ${each.told ? "told once at the next turn" : "told nothing"}`, () =>
+      Effect.gen(function* () {
+        const { daemon, llm, server, open } = yield* world
+        const calls: Fiber.Fiber<unknown, unknown>[] = []
+        const cell = (located: ReturnType<LocationServiceMap.Interface["get"]>, scope: Scope.Scope) =>
+          Tool.Service.use((registry) =>
+            registry.transform((editor) =>
+              editor.add({
+                name: "cell",
+                description: "Starts a shell call that outlives the cell.",
+                input: Schema.Struct({ command: Schema.String }),
+                options: { codemode: false },
+                execute: (input, context) =>
+                  registry.list().pipe(
+                    Effect.flatMap((all) => {
+                      const shell = all.find((tool) => tool.id === "shell")
+                      if (!shell) return Effect.die(new Error("no shell tool"))
+                      return Effect.forkIn(shell.execute(input, { ...context, progress: () => Effect.void }), scope)
+                    }),
+                    Effect.map((fiber) => {
+                      calls.push(fiber)
+                      return { content: "cell done" }
+                    }),
+                  ),
+              }),
+            ),
+          ).pipe(Effect.provide(located), Scope.provide(scope))
+        const asked: string[] = []
+        yield* llm.serve((request) => {
+          asked.push(JSON.stringify(request.messages))
+          return last(request).includes("run job-0")
+            ? TestLLM.toolCall("call-cell", "cell", { command: COMMAND })
+            : TestLLM.text("ok", "ok")
+        })
+
+        const first = yield* Scope.make()
+        const one = yield* server(first)
+        const sessions = Context.get(one, Session.Service)
+        const parent = yield* open(one)
+        yield* cell(Context.get(one, LocationServiceMap.Service).get(parent.location), first)
+        const session = each.child ? yield* sessions.create({ parentID: parent.id }) : parent
+        yield* sessions.prompt({ sessionID: session.id, text: "run job-0" })
+        yield* until(() => daemon.processes.length === 1)
+        yield* sessions.wait(session.id)
+        yield* sessions.wait(parent.id)
+        const kv = Context.get(one, KV.Service)
+        // The mark is written just after the command starts.
+        const marks = yield* KV.scanAll(kv, "shell.inflight:").pipe(
+          Effect.repeat({ until: (found) => found.length === 1, times: 200, schedule: Schedule.spaced(25) }),
+        )
+        expect(marks).toHaveLength(1)
+        if (each.cancel) {
+          yield* Fiber.interrupt(calls[0]!)
+          yield* until(() => daemon.processes.every((command) => command.lifecycle.status === "exited"))
+          yield* KV.scanAll(kv, "shell.inflight:").pipe(
+            Effect.repeat({ until: (left) => left.length === 0, times: 200, schedule: Schedule.spaced(25) }),
+          )
+          expect(yield* KV.scanAll(kv, "shell.inflight:")).toEqual([])
+        }
+        const { cancelClears: _, ...older } = marks[0]!.value as Record<string, string | number | boolean>
+        if (each.mark === "older") yield* kv.set(marks[0]!.key, older)
+        if (each.mark === "stopped") yield* kv.set(marks[0]!.key, marks[0]!.value as typeof older)
+        if (each.mark === "stopped") expect(yield* Context.get(one, PersistentPty.Service).handoff()).not.toBeNull()
+        yield* Scope.close(first, Exit.void)
+        if (each.mark !== "stopped") daemon.processes.splice(0)
+
+        const before = asked.length
+        const told = (restarted: Session.Interface) =>
+          restarted
+            .context(session.id)
+            .pipe(
+              Effect.map((messages) =>
+                messages.filter((message) => message.type === "synthetic" && message.text.includes(`command="${COMMAND}"`)),
+              ),
+            )
+        for (const round of [0, 1]) {
+          const scope = yield* Scope.make()
+          yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+          const two = yield* server(scope)
+          const restarted = Context.get(two, Session.Service)
+          yield* Context.get(two, SessionRestart.Service).resumeSuspendedSessions
+          yield* Effect.sleep(300)
+          expect(asked).toHaveLength(before)
+          if (round === 0) {
+            yield* Scope.close(scope, Exit.void)
+            continue
+          }
+          yield* restarted.prompt({ sessionID: session.id, text: "go on" })
+          yield* restarted.wait(session.id)
+          expect(yield* told(restarted)).toHaveLength(each.told)
+          // One request answers the prompt (a new session's title is asked for apart), with the notice in it.
+          expect(
+            asked.slice(before).filter((all) => all.includes("go on") && all.includes("server restarted")),
+          ).toHaveLength(each.told)
+          yield* restarted.prompt({ sessionID: session.id, text: "and on" })
+          yield* restarted.wait(session.id)
+          expect(yield* told(restarted)).toHaveLength(each.told)
+        }
+      }),
+    )
+})

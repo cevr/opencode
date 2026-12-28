@@ -4,9 +4,14 @@ export * as RestartWake from "./restart-wake.js"
 // the notice would have woken it had the server not stopped. Upstream admits it with `resume: false` and leaves the
 // session waiting for its next prompt (664c8f0990); the owner chose the wake (2026-11-22). Shells only: every other
 // recovered tool job keeps upstream's behavior.
+//
+// A command the restart itself killed wakes its session only when work still waits on it (`isAwaited`). Any other
+// killed command's notice is admitted without a wake: it stays in the session's durable inbox (session_inbox), which no
+// restart or compaction empties, until the session's next turn takes it, once (its ID).
 
-import { eq } from "drizzle-orm"
+import { and, desc, eq } from "drizzle-orm"
 import { Clock, Effect, type Scope } from "effect"
+import { Automation } from "@opencode/schema/automation"
 import { duration } from "@opencode/util/duration"
 import type { Database } from "../../database/database.js"
 import type { Job } from "../../job.js"
@@ -18,6 +23,7 @@ import { SessionAdmission } from "../admission.js"
 import { SessionInbox } from "../inbox.js"
 import { SessionMessage } from "../message.js"
 import type { SessionSchema } from "../schema.js"
+import { SessionMessageTable } from "../sql.js"
 import type { SessionStore } from "../store.js"
 
 /**
@@ -31,18 +37,72 @@ const MARK = "session.restart-wake:"
 
 type DB = Database.Interface["db"]
 
+/** What the stored rows say of a command the restart killed. */
+export type Killed = {
+  /** Its session is a subagent: a parent hears its report. A settled one's plain rows are closed before this is asked. */
+  readonly subagent: boolean
+  /** It has a job row: it ran in the background. Without one it was a foreground call that outlived its turn. */
+  readonly background: boolean
+  /** Its call said it is not waited for. */
+  readonly detached: boolean
+  /** False for a call an older server recorded: a cancel left that record, so it may have been cancelled long ago. */
+  readonly cancelClears: boolean
+  readonly startedAt: number
+  /** When its session's newest user message was delivered; undefined if it has none. */
+  readonly askedAt: number | undefined
+}
+
+/**
+ * Whether work still waits on a command the restart killed, so its notice starts a turn: a subagent's plain command, or
+ * a root's plain background command of its newest task (started since the newest user message, which a turn another
+ * notice started does not move). Otherwise its session is told at its next turn. A session cut mid-turn is not asked
+ * about: it goes on by its claim.
+ */
+export const isAwaited = (killed: Killed) =>
+  !killed.detached &&
+  killed.cancelClears &&
+  (killed.subagent || (killed.background && (killed.askedAt === undefined || killed.startedAt >= killed.askedAt)))
+
+/** Marks `notificationID` as owed a wake if work waits on its killed command (`isAwaited`). */
+const markAwaited = Effect.fnUntraced(function* (
+  kv: KV.Interface,
+  db: DB,
+  store: SessionStore.Interface,
+  sessionID: SessionSchema.ID,
+  notificationID: SessionMessage.ID,
+  killed: Omit<Killed, "askedAt" | "subagent">,
+) {
+  const session = yield* store.get(sessionID)
+  // An automation's run hangs under a session that waits for no report of it.
+  const subagent = session?.parentID !== undefined && !Automation.isRunSession(sessionID)
+  const asked = yield* db
+    .select({ at: SessionMessageTable.time_created })
+    .from(SessionMessageTable)
+    .where(and(eq(SessionMessageTable.session_id, sessionID), eq(SessionMessageTable.type, "user")))
+    .orderBy(desc(SessionMessageTable.seq))
+    .limit(1)
+    .get()
+    .pipe(Effect.orDie)
+  if (isAwaited({ ...killed, subagent, askedAt: asked?.at })) yield* kv.set(MARK + notificationID, sessionID)
+})
+
 /**
  * For a shell job the restart recovers with no command left to watch: marks its notice as owed a wake (a cancel or a
- * stop is owed none), and gives the notice of a command the restart stopped, or undefined for upstream's own notice
- * of one that ended before it.
+ * stop is owed none, nor is a command the restart killed that nothing waits on), and gives the notice of a command the
+ * restart stopped, or undefined for upstream's own notice of one that ended before it.
  */
 export const recover = Effect.fnUntraced(function* (
   kv: KV.Interface,
   db: DB,
+  store: SessionStore.Interface,
   background: Job.Background,
   recovery: Extract<Job.Recovery, { kind: "shell" }>,
 ) {
   if (background.status === "cancelled") return undefined
+  if (background.status !== "running") {
+    yield* kv.set(MARK + background.notificationID, recovery.sessionID)
+    return undefined
+  }
   // Read before the row is completed: when the command started.
   const row = yield* db
     .select({ started: JobTable.time_created })
@@ -51,8 +111,12 @@ export const recover = Effect.fnUntraced(function* (
     .get()
     .pipe(Effect.orDie)
   const now = yield* Clock.currentTimeMillis
-  yield* kv.set(MARK + background.notificationID, recovery.sessionID)
-  if (background.status !== "running") return undefined
+  yield* markAwaited(kv, db, store, recovery.sessionID, background.notificationID, {
+    background: true,
+    detached: recovery.detached === true,
+    cancelClears: true,
+    startedAt: row?.started ?? now,
+  })
   return {
     description: recovery.command,
     ...ShellResult.notification({
@@ -67,21 +131,29 @@ export const recover = Effect.fnUntraced(function* (
 
 /**
  * Fork (shell-lost-at-restart): the notice of a foreground call's command the restart ended (ShellInflight), which no
- * job row recorded, marked as owed a wake like a recovered job's. Its own notification ID, as no row gave it one.
+ * job row recorded, marked as owed a wake as a recovered job's is (`isAwaited`). Its own notification ID, as no row gave it one.
  */
 export const lost = Effect.fnUntraced(function* (
   kv: KV.Interface,
+  db: DB,
+  store: SessionStore.Interface,
   input: {
     readonly sessionID: SessionSchema.ID
     readonly shellID: string
     readonly command: string
     readonly file: string
     readonly startedAt: number
+    readonly cancelClears?: boolean
   },
 ) {
   const id = SessionMessage.ID.create()
   const now = yield* Clock.currentTimeMillis
-  yield* kv.set(MARK + id, input.sessionID)
+  yield* markAwaited(kv, db, store, input.sessionID, id, {
+    background: false,
+    detached: false,
+    cancelClears: input.cancelClears === true,
+    startedAt: input.startedAt,
+  })
   return {
     id,
     description: input.command,

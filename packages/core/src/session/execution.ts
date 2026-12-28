@@ -21,6 +21,7 @@ import { SessionRunCoordinator } from "./run-coordinator.js"
 import { SessionRunner } from "./runner/index.js"
 import { SessionSchema } from "./schema.js"
 import { SessionStore } from "./store.js"
+import { ShellInflight } from "../shell/inflight.js"
 import { SessionMessageTable } from "./sql.js"
 import { and, asc, eq, gt } from "drizzle-orm"
 import { SubagentCompletion } from "./subagent-completion.js"
@@ -533,6 +534,9 @@ export const layer = Layer.effect(
         ),
     })
     holder.coordinator = coordinator
+    // Fork (shell-lost-at-restart): registered after the coordinator, whose Locations outlive it, so a server's stop is
+    // known before it interrupts any call (finalizers run last to first).
+    yield* Effect.addFinalizer(() => ShellInflight.stop(jobs))
     // Fork (agent kinds): an external agent's plugin hears that its child stopped, idle or not.
     const releaseExternal = (sessionID: SessionSchema.ID) =>
       store.get(sessionID).pipe(

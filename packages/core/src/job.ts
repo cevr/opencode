@@ -165,6 +165,8 @@ export type StartInput = {
   background?: boolean
   /** Start already idle-held across turns, as a deferred subagent report. */
   held?: boolean
+  /** When its work started, if before this call (a command taken over from another server). */
+  started_at?: number
   run: Effect.Effect<string, unknown>
   // Runs when the job is cancelled (`cancel`, `cancelSession`), before its work is interrupted. Teardown, such as
   // a server shutdown, interrupts the work without it.
@@ -578,7 +580,7 @@ export const make = Effect.gen(function* () {
   const start: Interface["start"] = Effect.fnUntraced(function* (input) {
     return yield* Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
-        const started_at = yield* Clock.currentTimeMillis
+        const started_at = input.started_at ?? (yield* Clock.currentTimeMillis)
         return yield* create({ ...input, started_at, persist: true, run: restore(input.run) })
       }),
     )
