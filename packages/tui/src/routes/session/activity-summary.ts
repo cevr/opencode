@@ -104,7 +104,7 @@ export function activitySummary(
   width?: number,
 ) {
   const counts = { command: 0, edit: 0, thought: 0, read: 0, tool: 0, instruction: instructions }
-  items.forEach((item) => {
+  items.flatMap(cellCalls).forEach((item) => {
     if (item.part.type === "reasoning") {
       // Redacted-only reasoning renders nothing, so it isn't a visible thought.
       if (!isActive(item, closed, running) && reasoningContent(item.part)) counts.thought++
@@ -182,6 +182,16 @@ export function fitActivity(
     kept.splice(kept.lastIndexOf(smallest), 1)
   }
   return [...kept, ...(kept.length < calls.length ? [more] : []), ...tail]
+}
+
+/** A Prime `kernel` cell as its finished nested calls, each counted by its own kind; with none, the cell itself. */
+function cellCalls(item: Item): Item[] {
+  const part = item.part
+  if (part.type === "reasoning" || part.name !== "kernel" || part.state.status === "streaming") return [item]
+  const calls = executeCalls(part.state.metadata?.operations).filter((call) => call.status !== "running")
+  if (calls.length === 0) return [item]
+  const state: typeof part.state = { status: "completed", input: {}, content: [{ type: "text", text: "" }] }
+  return calls.map((call) => ({ ...item, part: { ...part, name: call.tool, state } }))
 }
 
 function isActive(item: Item, closed: boolean, running: SessionRunning) {

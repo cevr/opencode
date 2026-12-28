@@ -221,6 +221,53 @@ test("execute counts its finished nested calls instead of itself", () => {
   })
 })
 
+const kernel = (
+  status: "running" | "completed",
+  operations: { tool: string; status: "running" | "completed" | "error" | "interrupted" }[],
+): SessionMessageAssistantTool => ({
+  ...tool("k", "kernel"),
+  state: { status, input: {}, content: [{ type: "text", text: "ok" }], metadata: { operations } },
+})
+
+test("a finished kernel cell counts its finished nested calls by kind instead of itself", () => {
+  const message = assistant("a", [])
+  const count = (part: SessionMessageAssistantTool) => activitySummary([{ message, part }], 0)
+  const calls = ["shell", "read", "bash", "read", "shell"].map((tool) => ({ tool, status: "completed" as const }))
+  expect(count(kernel("completed", calls))).toMatchObject({ label: "3 commands, 2 reads", active: false })
+  expect(
+    count(
+      kernel("completed", [
+        { tool: "edit", status: "completed" },
+        { tool: "shell", status: "error" },
+        { tool: "read", status: "interrupted" },
+        { tool: "custom.lookup", status: "error" },
+        { tool: "shell", status: "running" },
+      ]),
+    ),
+  ).toMatchObject({ label: "1 command, 1 edit, 1 read, 1 tool", active: false })
+  // With no finished nested calls to count, a finished cell counts as itself, as execute does.
+  expect(count(kernel("completed", []))).toMatchObject({ label: "1 tool", active: false })
+  expect(count(kernel("completed", [{ tool: "shell", status: "running" }]))).toMatchObject({ label: "1 tool" })
+})
+
+test("a running kernel cell reads its running status until a nested call finishes, then counts the finished ones", () => {
+  const summary = (operations: Parameters<typeof kernel>[1]) => {
+    const open = { ...assistant("a", [kernel("running", operations)]), time: { created: 1 } }
+    const activity = reduceSessionRows([open], new Set(), false, "low")[0]
+    if (activity.type !== "group") throw new Error("Expected activity")
+    return summarizeActivity(activity, () => open, [], false)
+  }
+  expect(summary([])).toMatchObject({ label: "Running kernel…", active: true })
+  expect(summary([{ tool: "shell", status: "running" }])).toMatchObject({ label: "Running kernel…", active: true })
+  expect(
+    summary([
+      { tool: "shell", status: "completed" },
+      { tool: "read", status: "completed" },
+      { tool: "shell", status: "running" },
+    ]),
+  ).toMatchObject({ label: "1 command, 1 read", active: true })
+})
+
 test("activity summary counts distinct instruction files and skips redacted thoughts", () => {
   const messages: SessionMessageInfo[] = [
     assistant("a", [
