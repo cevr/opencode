@@ -859,7 +859,7 @@ describe("restart-cancelled shell routes over generated histories", () => {
   ] as const
   const reportedChildren: ReadonlyArray<Reported> = [
     ...owning.flatMap((own) => endings.map(({ end, how }) => ({ ...own, name: `${own.name}, ${how}`, end }))),
-    { name: "its own kill call was cut by the restart", task: "say hi", end: "stopped", killCall: true },
+    { name: "its own kill call was cut by the restart, whose turn goes on", task: "say hi", end: "stopped", killCall: true },
     { name: "the command ended just before the restart, its end not told", task: "say hi", end: "ended", settled: true },
     { name: "a notice's turn started the command", task: "say hi", end: "killed" },
     { name: "a cell's foreground call outlived its turn", task: "use a continued cell", end: "killed" },
@@ -875,7 +875,7 @@ describe("restart-cancelled shell routes over generated histories", () => {
   for (const each of reportedChildren)
     for (const aged of each.end === "killed" ? [false, true] : [false])
       it.live(
-        `a reported child, ${each.name}${aged ? ", 30 hours ago" : ""}: no turn, ${each.end === "stopped" ? "told nothing" : "told once at the next turn"}`,
+        `a reported child, ${each.name}${aged ? ", 30 hours ago" : ""}: no ${each.killCall ? "other " : ""}turn, ${each.end === "stopped" ? "told nothing" : "told once at the next turn"}`,
         () =>
           Effect.gen(function* () {
             const { daemon, llm, server, open, db } = yield* world
@@ -969,7 +969,10 @@ describe("restart-cancelled shell routes over generated histories", () => {
               yield* Effect.sleep(1_000)
               yield* restarted.wait(childID)
               yield* restarted.wait(parent.id)
-              expect(asked.slice(before).map((request) => request.last)).toEqual([])
+              // A cut kill call leaves its turn open: that turn goes on, once, and hears nothing of the command.
+              const turns = asked.slice(before)
+              expect(turns.filter((turn) => !turn.last.includes("The server restarted while you were working"))).toEqual([])
+              expect(turns).toHaveLength(each.killCall ? 1 : 0)
               expect(yield* Context.get(two, Job.Service).pendingBackground).toEqual([])
               expect(daemon.processes.filter((process) => process.lifecycle.status === "running")).toEqual([])
               if (round === 0) {
