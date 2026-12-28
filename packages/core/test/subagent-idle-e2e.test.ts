@@ -1451,14 +1451,47 @@ const drivePeriods = Effect.fnUntraced(function* (history: ReadonlyArray<PeriodS
     if (!child) return yield* Effect.die(new Error("a prompt before the task"))
     yield* app.sessions.prompt({ sessionID: child, text })
   })
+  const restart = Effect.fnUntraced(function* () {
+    yield* Scope.close(scopes.at(-1)!, Exit.void)
+    ;({ app, registry } = yield* start())
+    yield* app.restart.resumeSuspendedSessions
+  })
+  /**
+   * A restart that kills the shell of a child whose parent has its report (RestartWake.isAwaited): nobody waits on it,
+   * so no request, notice or report comes of it. The child's next turn is told, once, also after a further restart.
+   */
+  const restartReported = Effect.fnUntraced(function* (id: Session.ID, before: ReturnType<typeof expectedOf>) {
+    const quiet = Effect.fnUntraced(function* (told: number) {
+      const asked = (yield* base.llm.requests()).length
+      yield* restart()
+      yield* Effect.sleep("1 second")
+      yield* app.sessions.wait(id)
+      yield* app.sessions.wait(parent.id)
+      expect(yield* base.llm.requests()).toHaveLength(asked)
+      expect(yield* shellNotices(app, id)).toBe(told)
+      expect(yield* deliveredReports(app, parent.id)).toHaveLength(before.reports.length)
+    })
+    const nextTurn = Effect.fnUntraced(function* () {
+      const asked = (yield* base.llm.requests()).length
+      yield* app.sessions.synthetic({ sessionID: id, text: "a watch fired" })
+      yield* app.sessions.wait(id)
+      const requests = (yield* base.llm.requests()).slice(asked)
+      expect(requests).toHaveLength(1)
+      const said = requests[0]!.messages.map((message) => simText(message.content)).join("\n")
+      expect(said.split('<background-result kind="shell"')).toHaveLength(before.ended + before.running + 1)
+      expect(yield* shellNotices(app, id)).toBe(before.ended + before.running)
+    })
+    yield* quiet(before.ended)
+    yield* nextTurn()
+    yield* quiet(before.ended + before.running)
+    yield* nextTurn()
+  })
   for (const [index, step] of history.entries()) {
     if (step === "end" || step === "restart") {
+      const before = expectedOf(history.slice(0, index))
       if (step === "end") yield* Effect.promise(() => Bun.write(files.at(-1)!, "go"))
-      else {
-        yield* Scope.close(scopes.at(-1)!, Exit.void)
-        ;({ app, registry } = yield* start())
-        yield* app.restart.resumeSuspendedSessions
-      }
+      else if (child && before.running > 0 && !before.owed) yield* restartReported(child, before)
+      else yield* restart()
     } else if (step === "prompt-end-inside") {
       yield* Effect.scoped(
         Effect.gen(function* () {
