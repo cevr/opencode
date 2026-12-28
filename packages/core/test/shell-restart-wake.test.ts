@@ -842,6 +842,8 @@ describe("a foreground cell call no work waits on at the restart", () => {
     { name: "a mark whose command its session stopped, handed over", child: true, cancel: true, mark: "stopped", told: 0 },
     { name: "a subagent's mark from an older server", child: true, cancel: false, mark: "older", told: 1 },
     { name: "a root's call cut by the restart", child: false, cancel: false, mark: "own", told: 1 },
+    // Its job row, written by the server that took it over, is as old as the command.
+    { name: "an earlier task's call, taken over and then killed", child: false, cancel: false, mark: "taken", told: 1 },
   ] as const
   for (const each of cases)
     it.live(`${each.name}: no turn, ${each.told ? "told once at the next turn" : "told nothing"}`, () =>
@@ -906,9 +908,14 @@ describe("a foreground cell call no work waits on at the restart", () => {
         const { cancelClears: _, ...older } = marks[0]!.value as Record<string, string | number | boolean>
         if (each.mark === "older") yield* kv.set(marks[0]!.key, older)
         if (each.mark === "stopped") yield* kv.set(marks[0]!.key, marks[0]!.value as typeof older)
-        if (each.mark === "stopped") expect(yield* Context.get(one, PersistentPty.Service).handoff()).not.toBeNull()
+        if (each.mark === "taken") {
+          yield* sessions.prompt({ sessionID: session.id, text: "another task" })
+          yield* sessions.wait(session.id)
+        }
+        const handedOver = each.mark === "stopped" || each.mark === "taken"
+        if (handedOver) expect(yield* Context.get(one, PersistentPty.Service).handoff()).not.toBeNull()
         yield* Scope.close(first, Exit.void)
-        if (each.mark !== "stopped") daemon.processes.splice(0)
+        if (!handedOver) daemon.processes.splice(0)
 
         const before = asked.length
         const told = (restarted: Session.Interface) =>
@@ -925,10 +932,12 @@ describe("a foreground cell call no work waits on at the restart", () => {
           const two = yield* server(scope)
           const restarted = Context.get(two, Session.Service)
           yield* Context.get(two, SessionRestart.Service).resumeSuspendedSessions
-          yield* Effect.sleep(300)
+          yield* Effect.sleep(1_000)
+          yield* restarted.wait(session.id)
           expect(asked).toHaveLength(before)
           if (round === 0) {
             yield* Scope.close(scope, Exit.void)
+            daemon.processes.splice(0)
             continue
           }
           yield* restarted.prompt({ sessionID: session.id, text: "go on" })
