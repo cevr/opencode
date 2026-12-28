@@ -205,7 +205,7 @@ test("expanded instructions stay adjacent to their summary and each other", asyn
   }
 })
 
-test("a low activity group with nothing finished stays collapsed behind its running count", async () => {
+test("a low activity group with nothing finished stays collapsed behind a status", async () => {
   const config = createTuiResolvedConfig({ animations: false })
   const shell = (id: string) => ({
     type: "tool" as const,
@@ -244,7 +244,7 @@ test("a low activity group with nothing finished stays collapsed behind its runn
   })
   try {
     app.renderer.start()
-    await app.waitForFrame((frame) => frame.includes("2 commands"))
+    await app.waitForFrame((frame) => frame.includes("Running command…"))
     expect(app.captureCharFrame()).not.toContain("Shell one")
     expect(app.captureCharFrame()).not.toContain("Shell two")
   } finally {
