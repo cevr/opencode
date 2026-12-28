@@ -153,7 +153,6 @@
         "packages/ai/test/transcription.test.ts",
         "packages/ai/test/video.test.ts",
         "packages/core/src/plugin/provider/claude-agent/claude/sdk.ts",
-        "packages/core/test/tool-webfetch.test.ts",
         "packages/data/core/src/config.ts",
         "packages/data/core/src/database.ts",
         "packages/data/core/src/domain/geo.ts",

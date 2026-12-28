@@ -63,7 +63,6 @@ const fetch = (input: string | URL, given: Init = {}) =>
       return yield* Effect.fail(new TypeError("fetch cannot be used with credentials in the URL."))
     const execution = yield* CodeModeExecution.Service
     const permission = yield* Permission.Service
-    // The same rules as the webfetch tool, so a URL denied there is denied here.
     yield* ask(permission, url, {
       action: "webfetch",
       resources: [url],
@@ -71,7 +70,7 @@ const fetch = (input: string | URL, given: Init = {}) =>
       metadata: display([input, init]),
       ...Permission.invocation(execution),
     })
-    // Redirects are followed here so each new URL meets the same deny rules as the webfetch tool's hops. A "manual"
+    // Redirects are followed here so each new URL meets the same webfetch deny rules. A "manual"
     // redirect returns the redirect response itself, as Bun's and Node's fetch do.
     const check = (next: string) =>
       permission.assertNotDenied({
