@@ -963,24 +963,34 @@ export const layer = (options?: Options) =>
       })
 
       // A shell job the previous server left running is watched again if its command is still known (running or
-      // finished during the restart); otherwise it is reported as lost.
+      // finished during the restart); otherwise it is reported as lost. One the previous server had settled, its end not
+      // told, is told by its row, but one its session stopped, and nothing waits on, is told to nobody.
       const recoverShellJob = Effect.fnUntraced(function* (
         background: Job.Background,
         recovery: Extract<Job.Recovery, { kind: "shell" }>,
         notices: Notices,
         reattached: Set<string>,
       ) {
-        const shell = background.status === "running" ? yield* shellOf(recovery.sessionID) : undefined
+        const shell = yield* shellOf(recovery.sessionID)
         const info =
           shell && Schema.is(ID)(recovery.shellID)
             ? yield* shell.get(recovery.shellID).pipe(Effect.option)
             : Option.none()
         if (!shell || Option.isNone(info)) return yield* cancelledShellJob(background, recovery, notices)
+        const command = yield* RestartWake.ofJob(db, background, recovery)
+        if (background.status !== "running") {
+          if (
+            (yield* wasStopped(shell, info.value)) &&
+            !(yield* RestartWake.awaits(kv, db, store, recovery.sessionID, command))
+          )
+            return yield* jobs.completeBackground(background.notificationID)
+          return yield* cancelledShellJob(background, recovery, notices)
+        }
         yield* takeOverShell(
           shell,
           info.value,
           { sessionID: recovery.sessionID, notificationID: background.notificationID },
-          yield* RestartWake.ofJob(db, background, recovery),
+          command,
           notices,
           reattached,
         )
