@@ -3593,7 +3593,10 @@ describe("RestartWake: recovered shell notices wake their owner", () => {
     return Layer.mergeAll(
       Layer.succeed(Plugin.Service, { awaitActivation: ready } as unknown as Plugin.Interface),
       Layer.succeed(Tool.Service, {
-        list: () => Effect.succeed(tools.map((name) => ({ id: name, name }))),
+        snapshot: (policy: Permission.Policy.Policy) =>
+          Effect.succeed({
+            offers: (name: string) => tools.includes(name) && !Permission.Policy.isActionDenied(policy, name),
+          }),
       } as unknown as Tool.Interface),
       Layer.succeed(Agent.Service, {
         select: () => Effect.succeed({ id, info: { id, permissions: denied ? deny : [] } }),

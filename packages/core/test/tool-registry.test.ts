@@ -2257,6 +2257,7 @@ describe("Tool runtime", () => {
       const snapshot = yield* service.snapshot()
       // A named tool the agent lacks is left out; the rest stay behind the runtime.
       expect(snapshot.definitions.map((tool) => tool.name)).toEqual(["kernel", "echo"])
+      expect(["kernel", "echo", "constant", "absent"].map(snapshot.offers)).toEqual([true, true, true, false])
       // Upstream runs a top-level call of a Code Mode tool as a Code Mode call (9aaa33013b, in `snapshot.execute`); a
       // runtime offers no `execute`, so its calls (the runtime's, its direct tools', or one of a tool behind it) are
       // never run that way: `constant`, behind the runtime, stays unavailable at the top level below.

@@ -113,12 +113,13 @@ const world = Effect.gen(function* () {
       ),
       scope,
     )
-  const open = (one: Effect.Success<ReturnType<typeof server>>) =>
+  const open = (one: Effect.Success<ReturnType<typeof server>>, permissions?: Permission.Ruleset) =>
     Effect.gen(function* () {
       const session = yield* Context.get(one, Session.Service).create({
         location: { directory: AbsolutePath.make(project) },
         agent: Agent.ID.make("build"),
         model: Model.Ref.make({ id: Model.ID.make("restart"), providerID: Provider.ID.make("test") }),
+        ...(permissions ? { permissions } : {}),
       })
       yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(
         Effect.provide(Context.get(one, LocationServiceMap.Service).get(session.location)),
@@ -1506,85 +1507,139 @@ describe("a foreground cell call no work waits on at the restart", () => {
     )
 })
 
-// Law: a command cut by a restart, or lost with the process daemon, names the job tool to a session that has one, once,
-// as the last thing said of how it ended. A session without the tool reads the notice as it was. A restart takes the
-// daemon's commands with it, so its notice is the restart's; the daemon's own line is read when the daemon alone is lost,
-// under the server that started the command or under the one that took it over.
+// Law: the notice of a command a restart cut names the job tool, once, as the last thing said of how it ended, exactly
+// when a request of its session offers that tool, wherever the request puts it. The daemon's own line for a command it
+// lost names it to nobody: a daemon killed outright leaves the command running, so a second run would be a double.
 describe("the notice of a cut command names the job tool", () => {
   const JOB = "To run it again so that it survives a restart, start it with the job tool."
   const COMMAND = "sleep 600 # job-0"
   const LEGACY = "Nothing was rerun: check what it left behind, and run it again if it is still needed."
   const LOST = "Command was killed: the process daemon stopped"
-  const job = (located: ReturnType<LocationServiceMap.Interface["get"]>, scope: Scope.Scope) =>
-    Tool.Service.use((registry) =>
-      registry.transform((editor) =>
-        editor.add({
-          name: "job",
-          description: "Runs a command that outlives the server.",
-          input: Schema.Struct({ command: Schema.String }),
-          execute: () => Effect.succeed({ content: "ok" }),
-        }),
-      ),
-    ).pipe(Effect.provide(located), Scope.provide(scope))
-  const cases = [
-    { name: "a background command the restart cut", background: true, restart: "cut", line: LEGACY },
-    { name: "a foreground call the restart cut", background: false, restart: "cut", line: LEGACY },
-    { name: "a command lost with the daemon", background: true, restart: "none", line: LOST },
-    { name: "a command taken over, then lost with the daemon", background: true, restart: "handoff", line: LOST },
-  ] as const
+  const OUTLIVES = "Runs a command that outlives the server."
+  const deny = [{ action: "job", resource: "*", effect: "deny" as const }]
+  type Case = {
+    readonly name: string
+    readonly tool?: "codemode" | "direct" | "runtime"
+    readonly denied?: "agent" | "session"
+    readonly foreground?: boolean
+    readonly restart?: "none" | "handoff"
+    readonly offered: boolean
+  }
+  const cases: ReadonlyArray<Case> = [
+    { name: "with the tool", tool: "codemode", offered: true },
+    { name: "with the tool, of a foreground call", tool: "codemode", foreground: true, offered: true },
+    { name: "with the tool offered on its own", tool: "direct", offered: true },
+    { name: "with the tool behind a runtime tool", tool: "runtime", offered: true },
+    { name: "without the tool", offered: false },
+    { name: "without the tool, of a foreground call", foreground: true, offered: false },
+    { name: "whose agent is denied it", tool: "codemode", denied: "agent", offered: false },
+    { name: "itself denied it", tool: "codemode", denied: "session", offered: false },
+    { name: "itself denied it behind a runtime tool", tool: "runtime", denied: "session", offered: false },
+    { name: "with the tool, lost with the daemon", tool: "codemode", restart: "none", offered: true },
+    {
+      name: "with the tool, taken over, then lost with the daemon",
+      tool: "codemode",
+      restart: "handoff",
+      offered: true,
+    },
+  ]
   for (const each of cases)
-    for (const offered of [true, false])
-      it.live(`${each.name}, in a session ${offered ? "with" : "without"} a job tool`, () =>
-        Effect.gen(function* () {
-          const { daemon, llm, server, open } = yield* world
-          yield* llm.serve((request) =>
-            last(request).includes("run job-0")
-              ? TestLLM.toolCall("call-shell", "shell", { command: COMMAND, background: each.background })
-              : TestLLM.text("ok", "ok"),
+    it.live(`a session ${each.name}`, () =>
+      Effect.gen(function* () {
+        const { daemon, llm, server, open } = yield* world
+        yield* llm.serve((request) =>
+          last(request).includes("run job-0")
+            ? TestLLM.toolCall("call-shell", "shell", { command: COMMAND, background: !each.foreground })
+            : TestLLM.text("ok", "ok"),
+        )
+        const first = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(first, Exit.void))
+        const one = yield* server(first)
+        const session = yield* open(one, each.denied === "session" ? deny : undefined)
+        const setup = (context: typeof one, scope: Scope.Scope) =>
+          Effect.gen(function* () {
+            const registry = yield* Tool.Service
+            const agents = yield* Agent.Service
+            if (each.tool)
+              yield* registry.transform((editor) => {
+                editor.add({
+                  name: "job",
+                  description: OUTLIVES,
+                  input: Schema.Struct({ command: Schema.String }),
+                  ...(each.tool === "direct" ? { options: { codemode: false } } : {}),
+                  execute: () => Effect.succeed({ content: "ok" }),
+                })
+                if (each.tool === "runtime")
+                  editor.add({
+                    name: "harness",
+                    description: "Runs the session's tools.",
+                    input: Schema.Struct({}),
+                    options: {
+                      codemode: false,
+                      runtime: {
+                        direct: ["shell"],
+                        describe: (tools) => tools.map((tool) => tool.description).join("\n"),
+                      },
+                    },
+                    execute: () => Effect.succeed({ content: "ok" }),
+                  })
+              })
+            if (each.denied === "agent")
+              yield* agents.transform((editor) =>
+                editor.update(Agent.ID.make("build"), (agent) => {
+                  agent.permissions.push(...deny)
+                }),
+              )
+          }).pipe(
+            Effect.provide(Context.get(context, LocationServiceMap.Service).get(session.location)),
+            Scope.provide(scope),
           )
-          const first = yield* Scope.make()
-          yield* Effect.addFinalizer(() => Scope.close(first, Exit.void))
-          const one = yield* server(first)
-          const session = yield* open(one)
-          const at = (context: typeof one) => Context.get(context, LocationServiceMap.Service).get(session.location)
-          if (offered) yield* job(at(one), first)
-          yield* Context.get(one, Session.Service).prompt({ sessionID: session.id, text: "run job-0" })
-          yield* until(() => daemon.processes.length === 1 && daemon.waiters(daemon.processes[0]!.id) > 0)
-          if (each.background) yield* Context.get(one, Session.Service).wait(session.id)
-          const command = daemon.processes[0]!
+        yield* setup(one, first)
+        yield* Context.get(one, Session.Service).prompt({ sessionID: session.id, text: "run job-0" })
+        yield* until(() => daemon.processes.length === 1 && daemon.waiters(daemon.processes[0]!.id) > 0)
+        if (!each.foreground) yield* Context.get(one, Session.Service).wait(session.id)
+        const command = daemon.processes[0]!
 
-          let current = one
-          if (each.restart !== "none") {
-            if (each.restart === "handoff")
-              expect(yield* Context.get(one, PersistentPty.Service).handoff()).not.toBeNull()
-            yield* Scope.close(first, Exit.void)
-            if (each.restart === "cut") daemon.processes.splice(0)
-            yield* until(() => daemon.waiters(command.id) === 0)
-            const second = yield* Scope.make()
-            yield* Effect.addFinalizer(() => Scope.close(second, Exit.void))
-            current = yield* server(second)
-            if (offered) yield* job(at(current), second)
-            yield* Context.get(current, SessionRestart.Service).resumeSuspendedSessions
-          }
-          if (each.line === LOST) {
-            yield* until(() => daemon.waiters(command.id) > 0)
-            daemon.drop(command.id)
-          }
+        let current = one
+        if (each.restart !== "none") {
+          if (each.restart === "handoff")
+            expect(yield* Context.get(one, PersistentPty.Service).handoff()).not.toBeNull()
+          yield* Scope.close(first, Exit.void)
+          if (each.restart === undefined) daemon.processes.splice(0)
+          yield* until(() => daemon.waiters(command.id) === 0)
+          const second = yield* Scope.make()
+          yield* Effect.addFinalizer(() => Scope.close(second, Exit.void))
+          current = yield* server(second)
+          yield* setup(current, second)
+          yield* Context.get(current, SessionRestart.Service).resumeSuspendedSessions
+        }
+        if (each.restart !== undefined) {
+          yield* until(() => daemon.waiters(command.id) > 0)
+          daemon.drop(command.id)
+        }
 
-          const sessions = Context.get(current, Session.Service)
-          const notices = yield* sessions.context(session.id).pipe(
-            Effect.map((messages) =>
-              messages.flatMap((message) =>
-                message.type === "synthetic" && message.text.includes(`command="${COMMAND}"`) ? [message.text] : [],
-              ),
+        const sessions = Context.get(current, Session.Service)
+        const notices = yield* sessions.context(session.id).pipe(
+          Effect.map((messages) =>
+            messages.flatMap((message) =>
+              message.type === "synthetic" && message.text.includes(`command="${COMMAND}"`) ? [message.text] : [],
             ),
-            Effect.repeat({ until: (found) => found.length > 0, times: 400, schedule: Schedule.spaced(25) }),
-          )
-          expect(notices).toHaveLength(1)
-          expect(notices[0]).toContain(each.line)
-          expect(notices[0]!.split(JOB)).toHaveLength(offered ? 2 : 1)
-          const said = offered ? JOB : each.line === LOST ? "(no new output)" : LEGACY
-          expect(notices[0]!.split("\n").filter((line) => !line.startsWith("Its output up to")).at(-2)).toEndWith(said)
-        }),
-      )
+          ),
+          Effect.repeat({ until: (found) => found.length > 0, times: 400, schedule: Schedule.spaced(25) }),
+        )
+        yield* sessions.prompt({ sessionID: session.id, text: "what can you call?" })
+        yield* sessions.wait(session.id)
+        const request = (yield* llm.requests()).at(-1)!
+        expect(last(request)).toContain("what can you call?")
+        expect(JSON.stringify([request.tools, request.system, request.messages]).includes(OUTLIVES)).toBe(each.offered)
+
+        const cut = each.restart === undefined
+        expect(notices).toHaveLength(1)
+        expect(notices[0]).toContain(cut ? LEGACY : LOST)
+        expect(notices[0]!.split(JOB)).toHaveLength(cut && each.offered ? 2 : 1)
+        const said = !cut ? "(no new output)" : each.offered ? JOB : LEGACY
+        const lines = notices[0]!.split("\n").filter((line) => !line.startsWith("Its output up to"))
+        expect(lines.at(-2)).toEndWith(said)
+      }),
+    )
 })

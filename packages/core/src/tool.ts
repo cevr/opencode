@@ -116,7 +116,7 @@ export interface SnapshotOptions {
 export interface Interface extends State.Transformable<Editor> {
   readonly list: () => Effect.Effect<ReadonlyArray<RegisteredTool>>
   readonly codeModeTools: (paths: ReadonlyArray<string>) => Effect.Effect<ReadonlyMap<string, RegisteredTool>>
-  readonly snapshot: (policy?: PermissionPolicy.Policy, options?: SnapshotOptions) => Effect.Effect<Snapshot>
+  readonly snapshot: (policy?: PermissionPolicy.Policy, options?: SnapshotOptions) => Effect.Effect<RegistrySnapshot>
   /**
    * Discards a saved Code Mode run a restarted server will not resume, through the execute tool's cancel phase: the
    * work its calls had running is stopped and its snapshot removed. Looks tools up in the whole registry, so it works
@@ -188,6 +188,12 @@ export interface Snapshot {
     /** The execute call's input, which its after hook reports when the resumed run settles. */
     readonly input?: unknown
   }) => Effect.Effect<Option.Option<Effect.Effect<NormalizedResult, Tool.Error>>>
+}
+
+/** What the registry gives a request: its snapshot, and the one answer to which tools that request can call. */
+export interface RegistrySnapshot extends Snapshot {
+  /** Whether the request can call the tool: by its own definition, inside Code Mode, or through a runtime tool. */
+  readonly offers: (id: string) => boolean
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Tool") {}
@@ -627,7 +633,7 @@ const layer = Layer.effect(
       data: Data,
       active: ReadonlyMap<string, Tool.Info>,
       [runtimeName, runtimeTool]: readonly [string, Tool.Info],
-    ): Snapshot => {
+    ): RegistrySnapshot => {
       const reachable = new Map(Array.from(active).filter(([name]) => name !== runtimeName))
       const tools = Array.from(reachable.keys())
         .sort()
@@ -670,6 +676,7 @@ const layer = Layer.effect(
             : offered,
           ...Array.from(direct.keys()).map((name) => data.definitions.get(name)!),
         ],
+        offers: (id) => active.has(id),
         execute: Effect.fnUntraced(function* (input: Parameters<Snapshot["execute"]>[0]) {
           const context = callContext(input)
           const initialName = input.definitions?.get(input.call.name)?.name ?? input.call.name
@@ -805,6 +812,7 @@ const layer = Layer.effect(
                 .map(([name]) => data.definitions.get(name)!),
               ...(codemode ? [codemode.definition] : []),
             ],
+            offers: (id) => reachable.has(id),
             execute: Effect.fnUntraced(function* (input: Parameters<Snapshot["execute"]>[0]) {
               const call: Call = {
                 sessionID: input.sessionID,

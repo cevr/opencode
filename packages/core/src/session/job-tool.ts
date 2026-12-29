@@ -4,7 +4,6 @@ export * as JobTool from "./job-tool.js"
 // process daemon a background shell's command ends with. The notice of a command cut that way names the tool to the
 // sessions that have it, so the agent's second run is not cut as well.
 
-import type { Tool as ToolSchema } from "@opencode/schema/tool"
 import { Cause, Clock, Duration, Effect, Fiber, Ref, type Scope } from "effect"
 import { Agent } from "../agent.js"
 import type { Instance } from "../instance/service.js"
@@ -22,22 +21,9 @@ export const RUN_AGAIN = "To run it again so that it survives a restart, start i
 export const PLUGINS_BOUND = Duration.seconds(5)
 
 /**
- * Whether `session` may call the job tool. Read from the registry, not from a request's snapshot: one with a runtime
- * tool names only that tool, though the session reaches every other through it.
- */
-export const allowed = (
-  tools: ReadonlyArray<ToolSchema.Info & { readonly id: string }>,
-  agent: Agent.Selection,
-  session: Pick<SessionSchema.Info, "permissions">,
-) => {
-  const tool = tools.find((tool) => tool.id === ID)
-  if (!tool || !agent.info) return false
-  const policy = Permission.Policy.fromRules(agent.info.permissions, session.permissions ?? [])
-  return !Permission.Policy.isActionDenied(policy, tool.options?.permission ?? ID)
-}
-
-/**
- * Asks it of a session whose Location may still be starting. False if its plugins are not there within the bound, or
+ * Whether a request of the session would offer it the job tool, as the registry's snapshot under the session's policy
+ * decides it for the request. (What a request hides besides, by its model, is built-in tools.) Its Location may still be
+ * starting. False if its plugins are not there within the bound, or
  * its directory or services are gone. Every question asked of one `make` draws on the same bound, so a restart with
  * many cut commands waits no longer than one with a single command. The work itself is left to `scope`: a Location that
  * cannot be interrupted while it starts does not hold the asker.
@@ -55,7 +41,12 @@ export const make = (input: {
       yield* Plugin.awaitActivation
       const tools = yield* Tool.Service
       const agents = yield* Agent.Service
-      return allowed(yield* tools.list(), yield* agents.select(session.agent), session)
+      const agent = yield* agents.select(session.agent)
+      if (!agent.info) return false
+      const snapshot = yield* tools.snapshot(
+        Permission.Policy.fromRules(agent.info.permissions, session.permissions ?? []),
+      )
+      return snapshot.offers(ID)
     }).pipe(
       input.instances.provide(session),
       Effect.catchCause((cause) =>

@@ -146,6 +146,7 @@ const tools = Layer.mock(Tool.Service, {
         ],
       },
       definitions: [ToolDefinition.make({ name: "lookup", description: "Lookup", inputSchema: { type: "object" } })],
+      offers: () => false,
       execute: () => Effect.die(new Error("unused")),
     }),
   transform: () => Effect.die(new Error("unused")),

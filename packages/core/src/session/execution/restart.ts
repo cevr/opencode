@@ -991,8 +991,6 @@ export const layer = (options?: Options) =>
           sessions: notices,
           info,
           rings,
-          // Its own bound: this end may come long after the sweep.
-          jobTool: Effect.suspend(() => JobTool.make({ store, instances, scope })(owner.sessionID)),
           ...owner,
         })
       })
