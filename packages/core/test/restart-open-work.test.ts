@@ -580,6 +580,32 @@ describe("a server restart starts turns only where work is open", () => {
       }),
     )
 
+  // Laws 1 and 3 for a subagent that is only recovered: it has no command, and the plugins load for another session's.
+  it.live("starts a cut subagent once when a plugin writes to it before the sweep reaches it, then none", () =>
+    Effect.gen(function* () {
+      const w = yield* world
+      const other = yield* w.open
+      yield* w.turn(other, as("other", "start job-1"))
+      const { parent, child } = yield* w.parentOf("hold the turn")
+      yield* w.letter(child, "the cell was lost")
+      w.slow.add("child")
+
+      const since = yield* w.restart()
+      yield* until("the parent hears its child", () => w.from("parent", since).length > 0)
+      const first = yield* w.counts(since, ["child", "parent"])
+      const turn = w.from("child", since)[0]!.all
+      yield* w.noLetter
+      const again = yield* w.restart()
+      expect({ first, second: yield* w.counts(again, ["child", "parent"]) }).toEqual({
+        first: { child: 1, parent: 1 },
+        second: { child: 0, parent: 0 },
+      })
+      expect(turn.includes("the cell was lost")).toBe(true)
+      expect(turn.includes("The server restarted while you were working")).toBe(true)
+      expect(yield* w.reports(parent)).toHaveLength(1)
+    }),
+  )
+
   // Law 4, state (b).
   it.live("goes on with a cut subagent, whose report starts one turn in its idle parent", () =>
     Effect.gen(function* () {
