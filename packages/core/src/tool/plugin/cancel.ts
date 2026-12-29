@@ -6,6 +6,7 @@ import { Flag } from "../../flag.js"
 import { Job } from "../../job.js"
 import type { JobList } from "../../job/list.js"
 import { Session } from "../../session.js"
+import { SessionInbox } from "../../session/inbox.js"
 import { SessionStopTree } from "../../session/stop-tree.js"
 import { SessionBackground } from "../../session/background.js"
 import { CodeModeAgents } from "../../codemode/agents.js"
@@ -79,7 +80,13 @@ export const Plugin = {
       const reported = sessions.inbox(callerID).pipe(
         Effect.orElseSucceed(() => []),
         Effect.map((inbox) =>
-          inbox.some((item) => item.type === "synthetic" && item.payload.metadata?.childID === child.id),
+          inbox.some(
+            (item) =>
+              item.type === "synthetic" &&
+              item.payload.metadata?.childID === child.id &&
+              // Fork (plugin holds): a plugin's own held input is no report of the child, whatever it names.
+              SessionInbox.holding(item.payload.metadata) !== "plugin",
+          ),
         ),
       )
       // Idle: either its report is still on the way, or nothing is coming, as when it was already cancelled.

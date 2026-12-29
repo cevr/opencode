@@ -362,7 +362,8 @@ type Wake = (sessionID: SessionSchema.ID) => Effect.Effect<void>
 
 /**
  * What a ring decided for committed input: `live` (woken, unless the caller asked for no wake or the session is
- * stopped), `held` (in an archived session: never woken for it), `quiet` (a staged revert: not woken, as upstream),
+ * stopped), `held` (in an archived session: never woken for it), `quiet` (a staged revert: not woken, as upstream; or
+ * held input, SessionInbox.holding, which waits for the next turn),
  * `gone` (no row to ring for: its admission rolled back, a turn already took it, or the session is deleted).
  */
 export type Decision = "live" | "held" | "quiet" | "gone"
@@ -460,9 +461,12 @@ export const ring = (input: {
         () =>
           Effect.gen(function* () {
             const inputID = input.inputID
+            let waits = false
             if (inputID !== undefined) {
               if (yield* isHeld(input.db, inputID)) return yield* tell("held")
-              if ((yield* SessionInbox.find(input.db, inputID)) === undefined) return yield* tell("gone")
+              const item = yield* SessionInbox.find(input.db, inputID)
+              if (item === undefined) return yield* tell("gone")
+              waits = SessionInbox.isHeldItem(item)
             }
             const state = yield* look(input.store, input.sessionID, input.rule === "user")
             if (state === "deleted") return yield* tell("gone")
@@ -470,6 +474,8 @@ export const ring = (input: {
               if (inputID !== undefined) yield* hold(input.db, input.sessionID, inputID)
               return yield* tell("held")
             }
+            // Fork (plugin holds): the committed row decides, so a report replayed at a restart rings nothing either.
+            if (waits) return yield* tell("quiet")
             yield* tell(state)
             if (state === "live" && input.wake) yield* input.wake(input.sessionID)
           }),

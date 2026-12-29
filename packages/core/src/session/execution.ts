@@ -390,6 +390,7 @@ export const layer = Layer.effect(
       // through the Session's Location. Tests without a Flag location default to the flag off.
       subagentJoinEnabled: SubagentReport.subagentJoinEnabledFor(store, instances),
       pending: (sessionID) => SessionBackground.pendingInbox(db, store, sessionID),
+      holds: SubagentReport.heldByPlugin(instances),
     })
     // One terminal observation of a busy period: the parent's report, committed with the terminal event.
     const settle = Effect.fnUntraced(function* (

@@ -2,12 +2,14 @@ export * as SubagentReport from "./subagent-report.js"
 
 import { Automation } from "@opencode/schema/automation"
 import { CodeModeAgents } from "../../codemode/agents.js"
-import { Cause, Clock, Deferred, Effect, Result } from "effect"
+import { Cause, Clock, Deferred, Effect, Option, Result } from "effect"
 import type { Bus } from "../../bus.js"
 import type { Database } from "../../database/database.js"
 import { Flag } from "../../flag.js"
 import type { Instance } from "../../instance/service.js"
 import type { Job } from "../../job.js"
+import { PluginHooks } from "../../plugin/hooks.js"
+import { Service as PluginService } from "../../plugin/service.js"
 import { SessionAdmission } from "../admission.js"
 import { SessionBackground } from "../background.js"
 import { SessionDoorbell } from "../doorbell.js"
@@ -82,6 +84,12 @@ export type Deps = {
    * report carries its period's last answer only.
    */
   readonly answers?: (sessionID: SessionSchema.ID, afterSeq: number | undefined) => Effect.Effect<ReadonlyArray<string>>
+  /**
+   * Fork (plugin holds): whether a plugin of the parent's Location holds this report ({@link heldByPlugin}): it is
+   * admitted as held input (SessionInbox.holding), rings nothing and is read at the parent's next turn. Never fails
+   * and always answers. Absent, no report is held.
+   */
+  readonly holds?: (parent: SessionSchema.Info, report: Job.SubagentOutboxReport) => Effect.Effect<boolean>
   readonly told?: {
     readonly get: (sessionID: SessionSchema.ID) => Effect.Effect<number | undefined>
     readonly set: (sessionID: SessionSchema.ID, seq: number) => Effect.Effect<void>
@@ -109,6 +117,62 @@ export const subagentJoinEnabledFor = (
       Effect.catchDefect(() => Effect.succeed(false)),
     )
   })
+
+/** How long a report waits for the plugins' answer before it wakes its parent as without one. */
+export const HOLD_ANSWER_WITHIN = "5 seconds"
+
+/**
+ * Fork (plugin holds): asks the plugins of the parent's Location, through `experimental.subagent.report`, whether to
+ * hold a report. Only the answer "held" holds it: no hook, another answer, a hook that throws and one that does not
+ * answer in {@link HOLD_ANSWER_WITHIN} all leave it to wake its parent. The hooks run in a fiber of their own, since a
+ * delivery cannot be interrupted: a stuck one is abandoned, and what it sets later is not read.
+ */
+export const heldByPlugin =
+  (instances: Pick<Instance.Interface, "provide">) =>
+  (parent: SessionSchema.Info, report: Job.SubagentOutboxReport): Effect.Effect<boolean> =>
+    Effect.gen(function* () {
+      const answer = yield* Deferred.make<boolean>()
+      const ask = Effect.gen(function* () {
+        const hooks = yield* Effect.serviceOption(PluginHooks.Service)
+        if (Option.isNone(hooks)) return false
+        const plugins = yield* Effect.serviceOption(PluginService)
+        if (Option.isSome(plugins)) yield* plugins.value.awaitActivation
+        if (!(yield* hooks.value.has("session", "experimental.subagent.report"))) return false
+        const event = yield* hooks.value.trigger("session", "experimental.subagent.report", {
+          sessionID: parent.id,
+          childID: report.recovery.childSessionID,
+          report: {
+            id: report.notificationID,
+            agent: report.recovery.agent,
+            description: report.recovery.description,
+            status: report.status,
+            text: report.output ?? report.error ?? "",
+          },
+        })
+        return event.answer === "held"
+      }).pipe(
+        instances.provide(parent),
+        Effect.catchCause((cause) =>
+          Effect.logWarning("subagent report hook failed", { sessionID: parent.id, cause: Cause.pretty(cause) }).pipe(
+            Effect.as(false),
+          ),
+        ),
+        Effect.flatMap((held) => Deferred.succeed(answer, held)),
+        Effect.interruptible,
+      )
+      const asking = yield* Effect.forkDetach(ask)
+      const bound = yield* Effect.sleep(HOLD_ANSWER_WITHIN).pipe(
+        Effect.andThen(Deferred.succeed(answer, false)),
+        Effect.interruptible,
+        Effect.forkDetach,
+      )
+      const held = yield* Deferred.await(answer)
+      yield* Effect.sync(() => {
+        asking.interruptUnsafe()
+        bound.interruptUnsafe()
+      })
+      return held
+    })
 
 /**
  * The single isolated branch point for failed-turn holding: today only a succeeded turn holds
@@ -280,14 +344,20 @@ export const make = (deps: Deps) => {
     options?: { readonly poke?: boolean },
   ) {
     const parentID = report.recovery.parentSessionID
-    if (
-      !(yield* deps.store.get(parentID)) ||
-      CodeModeAgents.isStopping(report.recovery.childSessionID) ||
-      (yield* hasInactiveWorkerAncestor(parentID))
-    ) {
+    // The parent while the report is still owed to it; one owed to nobody is acknowledged without an admission.
+    const owedTo = Effect.gen(function* () {
+      const parent = yield* deps.store.get(parentID)
+      if (
+        parent &&
+        !CodeModeAgents.isStopping(report.recovery.childSessionID) &&
+        !(yield* hasInactiveWorkerAncestor(parentID))
+      )
+        return parent
       yield* deps.jobs.completeBackground(report.notificationID)
-      return
-    }
+      return undefined
+    })
+    const asked = yield* owedTo
+    if (!asked) return
     const unhold = Effect.gen(function* () {
       const info = yield* deps.jobs.get(report.recovery.childSessionID)
       if (info?.status === "running") yield* deps.jobs.unhold(report.recovery.childSessionID)
@@ -306,7 +376,11 @@ export const make = (deps: Deps) => {
                 ),
           ),
         )
-      const parentSession = yield* deps.store.get(parentID)
+      // Fork (plugin holds): asked before the admission, which an archived parent holds by itself. The answer can take
+      // a while, so the parent is read again after it.
+      const holds = deps.holds !== undefined && !asked.time.archived && (yield* deps.holds(asked, report))
+      const parentSession = yield* owedTo
+      if (!parentSession) return
       const delivered = yield* SubagentCompletion.deliver(
         {
           synthetic: (notice) => {
@@ -322,7 +396,7 @@ export const make = (deps: Deps) => {
                 // The report's wake commits with it (upstream's doorbell durability): a crash after its acknowledgement
                 // still finds the parent rung. A stopped parent keeps the report unrung.
                 ring: stopped(notice.sessionID).pipe(
-                  Effect.flatMap((held) => (held ? Effect.void : SessionDoorbell.ring(db, notice.sessionID))),
+                  Effect.flatMap((held) => (held || holds ? Effect.void : SessionDoorbell.ring(db, notice.sessionID))),
                 ),
               })
             return deps.inbox.admit({
@@ -333,14 +407,14 @@ export const make = (deps: Deps) => {
                 payload: SessionInbox.SyntheticPayload.make({
                   text: notice.text,
                   description: notice.description,
-                  metadata: notice.metadata,
+                  metadata: holds ? { ...notice.metadata, held: true } : notice.metadata,
                 }),
                 // Fork (root turn stays short): a child's report waits for a root parent's turn to end.
-                delivery: parentSession ? SessionInbox.backgroundDelivery(parentSession) : "steer",
+                delivery: SessionInbox.backgroundDelivery(parentSession),
               },
               commit: decide,
               // Fork (synthetic-archived): with a database the report rings after its commit, under the rule (below).
-              wake: db ? undefined : true,
+              wake: db || holds ? undefined : true,
             })
           },
         },
@@ -379,7 +453,7 @@ export const make = (deps: Deps) => {
       if (!delivered) return
       if (db) {
         // Rung once the report is committed (a retried outbox row's too), under the same rule, for its row only: one held by
-        // an archived parent, or already taken, rings nothing.
+        // an archived parent or by a plugin, or already taken, rings nothing.
         yield* SessionAdmission.ring({
           db,
           store: deps.store,
@@ -391,6 +465,7 @@ export const make = (deps: Deps) => {
       }
       const parent = yield* deps.store.get(parentID)
       if (
+        !holds &&
         parent &&
         !parent.revert &&
         options?.poke !== false &&

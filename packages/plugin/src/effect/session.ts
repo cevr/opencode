@@ -356,6 +356,44 @@ export interface SessionStep {
    */
   readonly messages: Array<{ text: string; description?: string; metadata?: Record<string, unknown> }>
 }
+
+/**
+ * Runs before a subagent's report is admitted to its parent, whatever the parent is doing. Set `answer` to "held" and
+ * the report waits: it starts no turn and steers none, stays in the parent's inbox (a restart included), and is read
+ * once, with the parent's next turn. Leave it unset, or set anything else, and the report wakes the parent as without
+ * the hook; so does a hook that fails, or takes over five seconds. Not asked for an archived parent, nor for a report
+ * the server stopped before admitting: the restart admits that one, and it wakes. Experimental.
+ */
+export interface SessionSubagentReport {
+  /** The parent, which the report is for. */
+  readonly sessionID: Session.ID
+  /** The subagent whose report it is. */
+  readonly childID: Session.ID
+  readonly report: {
+    /** The report's ID in the parent's inbox, and its message's ID once read. */
+    readonly id: SessionMessage.ID
+    readonly agent: string
+    readonly description: string
+    readonly status: "completed" | "error" | "cancelled"
+    /** The subagent's answer, or its failure's message. */
+    readonly text: string
+  }
+  answer?: "held"
+}
+
+/**
+ * The `metadata` that asks for held input: a `ctx.session.synthetic` message given it starts no turn and steers none
+ * (whatever `resume` and `delivery` say), stays in the inbox (a restart included), and is read once, with the
+ * session's next turn. Every such message is delivered, oldest first. `source` is the plugin's own name, not one of
+ * the host's ("subagent", "subagent-waiting", "shell"); a `childID` or `jobID` beside it is the plugin's own note,
+ * never taken for a subagent's or a job's news. Experimental.
+ */
+export interface SessionHeldMetadata {
+  readonly source: string
+  readonly held: true
+  readonly [key: string]: unknown
+}
+
 export interface SessionHooks {
   readonly fork: { readonly sessionID: Session.ID }
   readonly prompt: SessionPrompt
@@ -376,6 +414,7 @@ export interface SessionHooks {
   readonly "experimental.step": SessionStep
   readonly "experimental.idle": SessionIdle
   readonly "experimental.queue.deliver": SessionQueueDeliver
+  readonly "experimental.subagent.report": SessionSubagentReport
   readonly "experimental.search.index": SessionSearchIndexing
 }
 

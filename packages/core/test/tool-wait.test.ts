@@ -362,6 +362,26 @@ describe("WaitTool", () => {
     }),
   )
 
+  env.it.live("leaves a plugin's held input alone, whatever child or job it names", () =>
+    Effect.gen(function* () {
+      const waitTool = yield* registerWait
+      const sessions = yield* Session.Service
+      const session = yield* sessions.create({
+        title: "wait-held-test",
+        location: { directory: AbsolutePath.make("/project") },
+      })
+      const held = yield* sessions.synthetic({
+        sessionID: session.id,
+        text: "Unit moved on",
+        metadata: { source: "my-plugin", held: true, childID: "ses_child", jobID: "cm_named" },
+        resume: false,
+      })
+      const result = yield* waitTool!.execute({}, ctxFor(session.id))
+      expect(String(result.output)).toBe("No background jobs are currently running.")
+      expect((yield* sessions.inbox(session.id)).map((item) => item.id)).toEqual([held.id])
+    }),
+  )
+
   env.it.live("keeps the shell exit after a character-limited preview claimed during wait", () =>
     Effect.gen(function* () {
       const wait = yield* registerWait

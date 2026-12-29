@@ -37,6 +37,7 @@ import { Snapshot } from "@opencode/core/snapshot"
 import { StepFailedError } from "@opencode/core/session/error"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionCompaction } from "@opencode/core/session/compaction"
+import { SessionDoorbell } from "@opencode/core/session/doorbell"
 import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionModelTransport } from "@opencode/core/session/model-transport"
@@ -9801,6 +9802,127 @@ describe("SessionRunnerLLM", () => {
     expect(allUserTexts(s)).not.toContain("Child a is waiting")
     expect((yield* s.inbox).map((item) => item.type)).toEqual(["synthetic"])
   })
+
+  // Fork (plugin holds): input a plugin holds under its own source (`metadata: { source, held: true }`), and a report
+  // held through `experimental.subagent.report`: the same guarantees, never taken for a child's waiting notice.
+  const holdOwn = (s: Scenario, text: string, extra: Record<string, unknown> = {}) =>
+    s.session.synthetic({
+      sessionID,
+      text,
+      metadata: { source: "my-plugin", held: true, ...extra },
+      source: "plugin",
+      resume: true,
+    })
+
+  scenario("a plugin's held input alone starts no turn and rings nothing, whoever sends it", function* (s) {
+    yield* holdOwn(s, "Unit moved on")
+    // Without a source it is the user's own input, as inside the user's command.
+    yield* s.session.synthetic({ sessionID, text: "Unit done", metadata: { source: "my-plugin", held: true } })
+    const execution = yield* SessionExecution.Service
+    yield* execution.awaitIdle(sessionID)
+    yield* wake
+    expect(s.requests).toHaveLength(0)
+    expect(yield* SessionDoorbell.peek(s.db, sessionID)).toBe(false)
+    yield* s.llm.push(TestLLM.text("Answer", "text-own-1"), TestLLM.text("Answer", "text-own-2"))
+    yield* s.runPrompt("Owner prompt")
+    expect(userTexts(s.requests[0]!)).toEqual(["Unit moved on", "Unit done", "Owner prompt"])
+    yield* s.runPrompt("Again")
+    // Read once: history carries the first reading, and nothing is delivered a second time.
+    expect(s.requests).toHaveLength(2)
+    expect(userTexts(s.requests[1]!).filter((text) => text === "Unit moved on")).toHaveLength(1)
+    expect(yield* s.inbox).toEqual([])
+  })
+
+  scenario("a turn started without input reads what a plugin held", function* (s) {
+    yield* holdOwn(s, "Unit moved on")
+    yield* s.llm.push(TestLLM.text("Answer", "text-own-resume"))
+    yield* s.resume
+    expect(s.requests).toHaveLength(1)
+    expect(userTexts(s.requests[0]!)).toContain("Unit moved on")
+    expect(yield* s.inbox).toEqual([])
+  })
+
+  scenario("a plugin's held input that names a child is neither its waiting notice nor its news", function* (s) {
+    yield* admitWaiting(s, "ses_child_a", "Child a is waiting")
+    yield* holdOwn(s, "Line one", { childID: "ses_child_a" })
+    yield* holdOwn(s, "Line two", { childID: "ses_child_a" })
+    yield* s.llm.push(TestLLM.text("Answer", "text-own-child"))
+    yield* s.runPrompt("Owner prompt")
+    expect(userTexts(s.requests[0]!)).toEqual(["Child a is waiting", "Line one", "Line two", "Owner prompt"])
+    // Nor does the child's own news drop it.
+    yield* holdOwn(s, "Line three", { childID: "ses_child_a" })
+    yield* admitNews(s, "ses_child_a", "subagent", "completed", "Child a report")
+    yield* s.llm.push(TestLLM.text("Answer", "text-own-child-news"))
+    yield* wake
+    expect(userTexts(s.requests[1]!).slice(-2)).toEqual(["Line three", "Child a report"])
+    expect(yield* s.inbox).toEqual([])
+  })
+
+  scenario("a held report drops the notices of its child from before it, not one after it", function* (s) {
+    const admitReport = (text: string) =>
+      s.sessionInbox.admit({
+        id: SessionMessage.ID.create(),
+        sessionID,
+        item: {
+          type: "synthetic",
+          payload: SessionInbox.SyntheticPayload.make({
+            text,
+            metadata: { source: "subagent", childID: "ses_child_a", state: "completed", held: true },
+          }),
+          delivery: "queue",
+        },
+      })
+    yield* admitWaiting(s, "ses_child_a", "Waiting before")
+    yield* admitReport("Report one")
+    yield* admitReport("Report two")
+    yield* wake
+    expect(s.requests).toHaveLength(0)
+    yield* s.llm.push(TestLLM.text("Answer", "text-held-report-1"), TestLLM.text("Answer", "text-held-report-2"))
+    yield* s.runPrompt("First")
+    expect(userTexts(s.requests[0]!)).toEqual(["Report one", "Report two", "First"])
+    yield* admitReport("Report three")
+    yield* admitWaiting(s, "ses_child_a", "Waiting after")
+    yield* s.runPrompt("Second")
+    expect(userTexts(s.requests[1]!).slice(-3)).toEqual(["Report three", "Waiting after", "Second"])
+    expect(yield* s.inbox).toEqual([])
+  })
+
+  // The landing points of an admission against a root's turn, up to its very end.
+  for (const point of ["experimental.wake", "experimental.step", "tool", "experimental.idle"] as const) {
+    scenario(`a plugin's held input admitted at the turn's ${point} starts no turn and is read once`, function* (s) {
+      yield* s.admit("Work")
+      yield* s.llm.push(
+        TestLLM.toolCall("call-own-landing", "echo", { text: "working" }),
+        TestLLM.text("Done", "text-own-landing"),
+      )
+      let landed = false
+      const land = Effect.suspend(() => {
+        if (landed) return Effect.void
+        landed = true
+        return holdOwn(s, "Unit moved on").pipe(Effect.orDie, Effect.asVoid)
+      })
+      if (point === "tool") {
+        const tools = yield* s.blockTools()
+        const run = yield* s.resume.pipe(Effect.forkChild)
+        yield* tools.started
+        yield* land
+        yield* tools.release
+        yield* Fiber.join(run)
+      } else {
+        const hooks = yield* PluginHooks.Service
+        yield* hooks.register("session", point, () => land)
+        yield* s.resume
+      }
+      yield* s.session.wait(sessionID)
+      expect(landed).toBe(true)
+      expect(s.requests).toHaveLength(2)
+      yield* s.llm.push(TestLLM.text("Answer", "text-own-landing-next"))
+      yield* s.runPrompt("Next")
+      expect(s.requests).toHaveLength(3)
+      expect(userTexts(s.requests[2]!).filter((text) => text === "Unit moved on")).toHaveLength(1)
+      expect(yield* s.inbox).toEqual([])
+    })
+  }
 
   scenario("replays provider-executed Responses hosted tool items verbatim on follow-up turns", function* (s) {
     s.currentModel = openai({ apiKey: "test" }).model("gpt-5")

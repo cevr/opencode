@@ -107,6 +107,31 @@ describe("SessionInbox.plan", () => {
   })
 })
 
+// Fork (plugin holds): the held classes, told apart by their metadata alone.
+describe("SessionInbox.holding", () => {
+  test("a plugin holds input under its own source; only the host's classes are about a child", () => {
+    const childID = "ses_child"
+    expect(SessionInbox.holding({ source: "subagent-waiting", childID })).toBe("waiting")
+    expect(SessionInbox.holding({ source: "subagent", childID, held: true })).toBe("report")
+    expect(SessionInbox.holding({ source: "my-plugin", held: true })).toBe("plugin")
+    expect(SessionInbox.holding({ source: "my-plugin", held: true, childID })).toBe("plugin")
+  })
+
+  test("anything else wakes", () => {
+    for (const metadata of [
+      undefined,
+      {},
+      { held: true },
+      { source: "", held: true },
+      { source: "my-plugin" },
+      { source: "my-plugin", held: "true" },
+      { source: "subagent", childID: "ses_child" },
+      { source: "subagent-waiting" },
+    ])
+      expect(SessionInbox.holding(metadata)).toBeUndefined()
+  })
+})
+
 describe("SessionRunner.reach", () => {
   test("follows position, entry and the drain's promotable input", () => {
     const fresh = { _tag: "Fresh", forced: false } as const
