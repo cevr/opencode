@@ -85,7 +85,9 @@ export const Plugin = {
               item.type === "synthetic" &&
               item.payload.metadata?.childID === child.id &&
               // Fork (plugin holds): a plugin's own held input is no report of the child, whatever it names.
-              SessionInbox.holding(item.payload.metadata) !== "plugin",
+              SessionInbox.holding(item.payload.metadata) !== "plugin" &&
+              // Fork (waiting report): nor is its word that it still waits: the stop then cancelled it, unfinished.
+              !SessionInbox.saysWaiting(item.payload.metadata),
           ),
         ),
       )

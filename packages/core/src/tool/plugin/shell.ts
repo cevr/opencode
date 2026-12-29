@@ -130,7 +130,7 @@ export const Input = Schema.StructWithRest(
     }),
     detached: Schema.optionalKey(Schema.Boolean).annotate({
       description:
-        "Run, with background: true: the command outlives your turn, such as a server left running. As a subagent you report without waiting for it to end, and it keeps running after your report; a plain background command is waited for, and ended if you report before it ends.",
+        "Run, with background: true: the command outlives your turn, such as a server left running. As a subagent, what you say at the end of your turn goes to your parent at once, as progress, and your task stays open until the command ends or you are stopped: when it ends you are woken, and what you say then is your result. After a plain background command your parent gets your words only once it has ended; if your turn fails, it is ended.",
     }),
     id: Schema.optionalKey(Schema.String).annotate({
       description: "Check, wait, kill: the shell ID (sh_…) an earlier shell call returned.",

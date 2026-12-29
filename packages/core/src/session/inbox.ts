@@ -597,8 +597,19 @@ export type Prompt = {
 export const HELD_SOURCE = "subagent-waiting"
 
 /**
+ * Fork (waiting report): the source of a child's progress notice: what it said while work it started still runs
+ * (execution/subagent-report.ts `tellProgress`). It wakes the parent as a report does, and a plugin may hold it as one,
+ * but it settles nothing: the child's task is still open.
+ */
+export const PROGRESS_SOURCE = "subagent-progress"
+
+/** Fork (waiting report): whether a synthetic message says that its child still waits on work, so is no result of it. */
+export const saysWaiting = (metadata: { readonly [key: string]: unknown } | undefined) =>
+  metadata?.source === HELD_SOURCE || metadata?.source === PROGRESS_SOURCE
+
+/**
  * Fork (plugin holds): whether a synthetic message is held input, and what it is: `waiting`, a child's waiting notice
- * ({@link HELD_SOURCE}); `report`, a child's report a plugin answered "held" for (`experimental.subagent.report`); or
+ * ({@link HELD_SOURCE}); `report`, a child's report or progress a plugin answered "held" for (`experimental.subagent.report`); or
  * `plugin`, any other message a sender marked `metadata.held: true` under a `metadata.source` of its own. All three
  * start no turn and steer none, wait in the inbox (a restart included) and are delivered once with the next turn's
  * start. Only the first two are about a child: a reader that looks for a child's news skips `plugin`.
@@ -609,7 +620,9 @@ export const holding = (
   const source = metadata?.source
   if (source === HELD_SOURCE) return typeof metadata?.childID === "string" ? "waiting" : undefined
   if (metadata?.held !== true || typeof source !== "string" || source === "") return undefined
-  return source === "subagent" && typeof metadata.childID === "string" ? "report" : "plugin"
+  return (source === "subagent" || source === PROGRESS_SOURCE) && typeof metadata.childID === "string"
+    ? "report"
+    : "plugin"
 }
 
 /** Fork (plugin holds): {@link holding} of a pending item: input that keeps no session working and that nobody waits for. */

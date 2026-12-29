@@ -180,6 +180,32 @@ describe("CancelTool under subagent_join", () => {
     }),
   )
 
+  it.effect("a child whose parent has only its word that it waits is cancelled, not finished", () =>
+    Effect.gen(function* () {
+      const jobs = yield* Job.Service
+      for (const source of ["subagent-waiting", "subagent-progress"]) {
+        const notice: SessionInbox.Info = {
+          id: SessionMessage.ID.create(),
+          sessionID: parent,
+          type: "synthetic",
+          payload: { text: "Still waiting", metadata: { source, state: "waiting", childID: child } },
+          delivery: "steer",
+          time: { created: DateTime.makeUnsafe(0) },
+        }
+        const { service } = makeSessions(new Map([[parent, [notice]]]))
+        yield* jobs.start({
+          id: "sh_" + source,
+          type: "shell",
+          recovery: { kind: "shell", sessionID: child, shellID: "sh_" + source, command: "serve", detached: true },
+          background: true,
+          run: Effect.never,
+        })
+        const captured: { tool?: { execute: (input: unknown, context: unknown) => Effect.Effect<unknown> } } = {}
+        expect(yield* runCancel(captured, service, [child])).toContain(`Cancelled ${child}`)
+      }
+    }),
+  )
+
   it.effect("a plugin's held input is no report of the child it names, nor work of the session it waits in", () =>
     Effect.gen(function* () {
       const held = (sessionID: SessionID): SessionInbox.Info => ({

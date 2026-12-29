@@ -113,6 +113,7 @@ describe("SessionInbox.holding", () => {
     const childID = "ses_child"
     expect(SessionInbox.holding({ source: "subagent-waiting", childID })).toBe("waiting")
     expect(SessionInbox.holding({ source: "subagent", childID, held: true })).toBe("report")
+    expect(SessionInbox.holding({ source: "subagent-progress", childID, held: true })).toBe("report")
     expect(SessionInbox.holding({ source: "my-plugin", held: true })).toBe("plugin")
     expect(SessionInbox.holding({ source: "my-plugin", held: true, childID })).toBe("plugin")
   })
@@ -126,6 +127,7 @@ describe("SessionInbox.holding", () => {
       { source: "my-plugin" },
       { source: "my-plugin", held: "true" },
       { source: "subagent", childID: "ses_child" },
+      { source: "subagent-progress", childID: "ses_child" },
       { source: "subagent-waiting" },
     ])
       expect(SessionInbox.holding(metadata)).toBeUndefined()

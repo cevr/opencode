@@ -13,7 +13,7 @@ const Shell = Schema.Struct({
   sessionID: SessionSchema.ID,
   shellID: Schema.String,
   command: Schema.String,
-  /** Started with `detached: true`: it neither holds back its session's report nor ends with it. */
+  /** Started with `detached: true`: it outlives its session's turn, and a subagent's words while it runs are progress, not its report. */
   detached: Schema.optionalKey(Schema.Boolean),
   /** Fork (cancelled only when gone): its local process, by which a later server knows whether it is over. */
   process: Schema.optionalKey(ProcessGroup.Leader),

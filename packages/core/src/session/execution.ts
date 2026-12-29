@@ -1,13 +1,15 @@
 export * as SessionExecution from "./execution.js"
 
-import { Cause, Clock, Context, Effect, Exit, Layer, Option, type Scope } from "effect"
+import { Cause, Clock, Context, DateTime, Effect, Exit, Layer, Option, Schema, type Scope } from "effect"
 import { Bus } from "../bus.js"
 import { CodeModeJob } from "../codemode/job.js"
 import { Database } from "../database/database.js"
 import { Flag } from "../flag.js"
 import { Job } from "../job.js"
 import { Instance } from "../instance/service.js"
+import { JobTable } from "../job/sql.js"
 import { KV } from "../kv.js"
+import { KVTable } from "../kv/sql.js"
 import { SessionBackground } from "./background.js"
 import { SessionCompaction } from "./compaction.js"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
@@ -19,11 +21,12 @@ import { SubagentReport } from "./execution/subagent-report.js"
 import { SessionProjector } from "./projector.js"
 import { SessionRunCoordinator } from "./run-coordinator.js"
 import { SessionRunner } from "./runner/index.js"
+import { SessionMessage } from "./message.js"
 import { SessionSchema } from "./schema.js"
 import { SessionStore } from "./store.js"
 import { ShellInflight } from "../shell/inflight.js"
-import { SessionMessageTable } from "./sql.js"
-import { and, asc, eq, gt } from "drizzle-orm"
+import { SessionInboxTable, SessionMessageTable } from "./sql.js"
+import { and, asc, desc, eq, gt, gte, lt, lte, ne, sql } from "drizzle-orm"
 import { SubagentCompletion } from "./subagent-completion.js"
 import { SessionHistory } from "./history.js"
 import { SessionSynthetic } from "./synthetic.js"
@@ -109,6 +112,11 @@ export interface Interface {
   readonly silenceIdle?: (sessionID: SessionSchema.ID) => Effect.Effect<boolean>
   /** Rechecks every held subagent report after blocking inbox work is cancelled. */
   readonly recheckSubagentReports?: () => Effect.Effect<void>
+  /**
+   * Fork (waiting report): delivers, once, each finished child's answer its parent never got, and settles open tasks
+   * nothing will wake. For a server's start, after its restart sweep. Runs on in the background.
+   */
+  readonly redeliverSubagentReports?: () => Effect.Effect<void>
   /** Restores held-report bookkeeping for a rehydrated unclaimed subagent row after restart. */
   readonly restoreHeldSubagent?: (sessionID: SessionSchema.ID, afterSeq?: number) => Effect.Effect<void>
   /** Stops a cancelled idle held subagent's tree and optionally delivers its cancelled report. */
@@ -139,6 +147,10 @@ export interface Recovery {
 const STOPPED = "session.stopped:"
 /** Fork (report after cancel): the KV key prefix of a child's report mark (SubagentReport `told`). */
 export const TOLD = "subagent.told:"
+/** Fork (waiting report): the KV key prefix of a child's hand-over record (SubagentReport `Given`). */
+export const GIVEN = "subagent.given:"
+/** How far back the guard looks at a server's start: an answer lost longer ago is stale news to its parent. */
+const UNPROVEN_FOR = 7 * 24 * 60 * 60 * 1000
 
 /** Whether the Session was given a task (a stored `user` message, not a notice's `synthetic` one) after `afterSeq`. */
 export const isTasked = (db: Database.Interface["db"], sessionID: SessionSchema.ID, afterSeq: number) =>
@@ -163,6 +175,36 @@ export const isTasked = (db: Database.Interface["db"], sessionID: SessionSchema.
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionExecution") {}
 
 type InterruptReason = "user" | "shutdown"
+
+const decodeGiven = Schema.decodeUnknownOption(
+  Schema.Struct({
+    seq: Schema.Number,
+    id: Schema.optionalKey(SessionMessage.ID),
+    from: Schema.optionalKey(Schema.Number),
+    held: Schema.optionalKey(Schema.Boolean),
+    open: Schema.optionalKey(Schema.Boolean),
+  }),
+)
+
+/** Fork (waiting report): whether the child's task is still open after what its parent was last given: progress, not a result. */
+export const isOpen = (kv: KV.Interface, sessionID: SessionSchema.ID) =>
+  kv.get(GIVEN + sessionID).pipe(Effect.map((value) => Option.getOrUndefined(decodeGiven(value))?.open === true))
+
+const Carried = { source: Schema.optionalKey(Schema.String), childID: Schema.optionalKey(Schema.String) }
+/** What is read of a synthetic message to know whose report it carries (SubagentCompletion.deliver, a digest). */
+const decodeCarrier = Schema.decodeUnknownOption(
+  Schema.Struct({
+    text: Schema.String,
+    metadata: Schema.optionalKey(
+      Schema.Struct({
+        ...Carried,
+        results: Schema.optionalKey(
+          Schema.Array(Schema.Struct({ metadata: Schema.optionalKey(Schema.Struct(Carried)) })),
+        ),
+      }),
+    ),
+  }),
+)
 
 /** Rolls back `Execution.Started` when a stop silenced the doorbell before the start could take it. */
 class Silenced {
@@ -252,6 +294,197 @@ export const layer = Layer.effect(
           }),
         )
         .pipe(Effect.orDie)
+    // Each answer the child gave (a finished reply that called no tool), as a single-turn report reads its last.
+    const answersBetween = Effect.fnUntraced(function* (sessionID: SessionSchema.ID, after: number, through?: number) {
+      const rows = yield* db
+        .select()
+        .from(SessionMessageTable)
+        .where(
+          and(
+            eq(SessionMessageTable.session_id, sessionID),
+            eq(SessionMessageTable.type, "assistant"),
+            gt(SessionMessageTable.seq, after),
+            through === undefined ? undefined : lte(SessionMessageTable.seq, through),
+          ),
+        )
+        .orderBy(asc(SessionMessageTable.seq))
+        .all()
+        .pipe(Effect.orDie)
+      return (yield* SessionHistory.decodeMessageRows(db, rows).pipe(Effect.orDie)).flatMap((message) => {
+        if (
+          message.type !== "assistant" ||
+          message.time.completed === undefined ||
+          message.error !== undefined ||
+          message.finish === "tool-calls"
+        )
+          return []
+        const text = SubagentCompletion.text(message)
+        if (text === SubagentCompletion.NO_TEXT) return []
+        return [{ completed: DateTime.toEpochMillis(message.time.completed), text }]
+      })
+    })
+    // Fork (waiting report): the durable facts the re-delivery guard decides by.
+    const lastOf = (sessionID: SessionSchema.ID, type: "user" | "idle", through: number) =>
+      db
+        .select({
+          seq: SessionMessageTable.seq,
+          time: SessionMessageTable.time_created,
+          outcome: sql<string | null>`json_extract(${SessionMessageTable.data}, '$.outcome')`,
+        })
+        .from(SessionMessageTable)
+        .where(
+          and(
+            eq(SessionMessageTable.session_id, sessionID),
+            eq(SessionMessageTable.type, type),
+            lte(SessionMessageTable.seq, through),
+          ),
+        )
+        .orderBy(desc(SessionMessageTable.seq))
+        .limit(1)
+        .get()
+        .pipe(Effect.orDie)
+    const marks = (prefix: string) =>
+      db
+        .select({ key: KVTable.key, value: KVTable.value, time: KVTable.time_updated })
+        .from(KVTable)
+        .where(and(gte(KVTable.key, prefix), lt(KVTable.key, `${prefix}\uffff`)))
+        .all()
+        .pipe(Effect.orDie)
+    // The synthetic messages a parent holds since `since` that carry a child's report, alone or folded in a digest.
+    const reportsSince = Effect.fnUntraced(function* (parentID: SessionSchema.ID, since: number) {
+      const delivered = yield* db
+        .select({ data: SessionMessageTable.data, time: SessionMessageTable.time_created })
+        .from(SessionMessageTable)
+        .where(
+          and(
+            eq(SessionMessageTable.session_id, parentID),
+            eq(SessionMessageTable.type, "synthetic"),
+            gte(SessionMessageTable.time_created, since),
+            sql`instr(${SessionMessageTable.data}, '"subagent"') > 0`,
+          ),
+        )
+        .orderBy(asc(SessionMessageTable.seq))
+        .all()
+        .pipe(Effect.orDie)
+      const pending = yield* db
+        .select({ data: SessionInboxTable.payload, time: SessionInboxTable.time_created })
+        .from(SessionInboxTable)
+        .where(and(eq(SessionInboxTable.session_id, parentID), eq(SessionInboxTable.type, "synthetic")))
+        .orderBy(asc(SessionInboxTable.enqueued_seq))
+        .all()
+        .pipe(Effect.orDie)
+      const found = new Map<string, { readonly time: number; readonly running: boolean }>()
+      for (const row of [...delivered, ...pending]) {
+        const message = Option.getOrUndefined(decodeCarrier(row.data))
+        if (message?.metadata === undefined) continue
+        const carried = [
+          message.metadata,
+          ...(message.metadata.results ?? []).flatMap((result) => result.metadata ?? []),
+        ]
+        for (const metadata of carried) {
+          if (metadata.source !== "subagent" || metadata.childID === undefined) continue
+          // The report's own heading (SubagentCompletion.deliver), not what the child said.
+          const running = message.text.includes(
+            `<background-result kind="subagent" sessionID="${metadata.childID}" state="running"`,
+          )
+          found.set(metadata.childID, { time: row.time, running })
+        }
+      }
+      return found
+    })
+    const reportEvidence: SubagentReport.Evidence = {
+      unproven: Effect.gen(function* () {
+        const since = (yield* Clock.currentTimeMillis) - UNPROVEN_FOR
+        const given = new Map(
+          (yield* marks(GIVEN)).map((row) => [
+            row.key.slice(GIVEN.length),
+            Option.getOrUndefined(decodeGiven(row.value)),
+          ]),
+        )
+        return (yield* marks(TOLD)).flatMap((row) => {
+          const last = given.get(row.key.slice(TOLD.length))
+          const proven = last?.held === true && typeof row.value === "number" && last.seq >= row.value
+          if (last?.open !== true && (proven || row.time < since)) return []
+          return [SessionSchema.ID.make(row.key.slice(TOLD.length))]
+        })
+      }),
+      holds: (parentID, id) =>
+        Effect.gen(function* () {
+          if ((yield* SessionInbox.find(db, id)) !== undefined) return true
+          // A digest names the messages it folded, pending or delivered. It is younger than what it folds.
+          const own = yield* db
+            .select({ id: SessionMessageTable.id })
+            .from(SessionMessageTable)
+            .where(eq(SessionMessageTable.id, id))
+            .get()
+            .pipe(Effect.orDie)
+          if (own) return true
+          const folded = yield* db
+            .select({ id: SessionMessageTable.id })
+            .from(SessionMessageTable)
+            .where(
+              and(
+                eq(SessionMessageTable.session_id, parentID),
+                eq(SessionMessageTable.type, "synthetic"),
+                sql`instr(${SessionMessageTable.data}, ${id}) > 0`,
+              ),
+            )
+            .limit(1)
+            .get()
+            .pipe(Effect.orDie)
+          if (folded) return true
+          const pending = yield* db
+            .select({ id: SessionInboxTable.id })
+            .from(SessionInboxTable)
+            .where(and(eq(SessionInboxTable.session_id, parentID), sql`instr(${SessionInboxTable.payload}, ${id}) > 0`))
+            .limit(1)
+            .get()
+            .pipe(Effect.orDie)
+          return pending !== undefined
+        }),
+      outbox: (childID) =>
+        db
+          .select({ id: JobTable.notification_id })
+          .from(JobTable)
+          .where(and(eq(JobTable.child_session_id, childID), ne(JobTable.status, "running")))
+          .limit(1)
+          .get()
+          .pipe(
+            Effect.orDie,
+            Effect.map((row) => row !== undefined),
+          ),
+      ended: Effect.fnUntraced(function* (childID, through, after) {
+        const idle = yield* lastOf(childID, "idle", through)
+        if (!idle) return undefined
+        const task = yield* lastOf(childID, "user", through)
+        const from = after ?? task?.seq
+        return {
+          outcome: idle.outcome ?? undefined,
+          task: task?.time,
+          answers: from === undefined ? [] : yield* answersBetween(childID, from, through),
+        }
+      }),
+      reports: () => {
+        const read = new Map<
+          SessionSchema.ID,
+          { readonly since: number; readonly found: Effect.Success<ReturnType<typeof reportsSince>> }
+        >()
+        return Effect.fnUntraced(function* (parentID, childID, since) {
+          const known = read.get(parentID)
+          if (known && known.since <= since) {
+            const last = known.found.get(childID)
+            return last && last.time >= since ? last : undefined
+          }
+          const found = yield* reportsSince(parentID, since)
+          read.set(parentID, { since, found })
+          return found.get(childID)
+        })
+      },
+      due: (sessionID) =>
+        Effect.gen(function* () {
+          return (yield* SessionDoorbell.peek(db, sessionID)) || (yield* SessionInbox.has(db, sessionID, "input"))
+        }),
+    }
     // Fork: the Sessions held by `holdStarts`: whether a start was asked for, and the user's prompts from before the hold.
     type Held = { asked: boolean; prompts: ReadonlySet<string> }
     const heldStarts = new Map<SessionSchema.ID, Held>()
@@ -330,8 +563,10 @@ export const layer = Layer.effect(
       stopped,
       db,
       tasked: (sessionID, afterSeq) => isTasked(db, sessionID, afterSeq),
-      answers: (sessionID, afterSeq) =>
+      answers: (sessionID, afterSeq, open) =>
         Effect.gen(function* () {
+          if (open && afterSeq !== undefined)
+            return (yield* answersBetween(sessionID, afterSeq)).map((answer) => answer.text)
           const task = yield* db
             .select({ seq: SessionMessageTable.seq })
             .from(SessionMessageTable)
@@ -347,29 +582,15 @@ export const layer = Layer.effect(
             .get()
             .pipe(Effect.orDie)
           if (!task) return []
-          const rows = yield* db
-            .select()
-            .from(SessionMessageTable)
-            .where(
-              and(
-                eq(SessionMessageTable.session_id, sessionID),
-                eq(SessionMessageTable.type, "assistant"),
-                gt(SessionMessageTable.seq, task.seq),
-              ),
-            )
-            .orderBy(asc(SessionMessageTable.seq))
-            .all()
-            .pipe(Effect.orDie)
-          // Each answer the child gave (a finished reply that called no tool), as a single-turn report reads its last.
-          return (yield* SessionHistory.decodeMessageRows(db, rows).pipe(Effect.orDie)).flatMap((message) =>
-            message.type === "assistant" &&
-            message.time.completed !== undefined &&
-            message.error === undefined &&
-            message.finish !== "tool-calls"
-              ? [SubagentCompletion.text(message)].filter((text) => text !== SubagentCompletion.NO_TEXT)
-              : [],
-          )
+          return (yield* answersBetween(sessionID, task.seq)).map((answer) => answer.text)
         }),
+      given: {
+        get: (sessionID) =>
+          kv.get(GIVEN + sessionID).pipe(Effect.map((value) => Option.getOrUndefined(decodeGiven(value)))),
+        set: (sessionID, given) => kv.set(GIVEN + sessionID, given),
+      },
+      evidence: reportEvidence,
+      scope,
       told: {
         get: (sessionID) =>
           kv.get(TOLD + sessionID).pipe(Effect.map((mark) => (typeof mark === "number" ? mark : undefined))),
@@ -397,6 +618,9 @@ export const layer = Layer.effect(
       sessionID: SessionSchema.ID,
       outcome: Exclude<ReturnType<typeof terminal>, { readonly type: "interrupted"; readonly reason: "shutdown" }>,
     ) {
+      // Fork (waiting report): an answer from before this period that the parent never got goes first, before this
+      // period's report replaces its record.
+      yield* subagentReport.redeliver(sessionID)
       // Claim the Job generation before cancelling it so the settlement commit owns its outbox row.
       const settlement = yield* subagentReport.prepare(sessionID, outcome)
       if (outcome.type === "interrupted") yield* jobs.cancel(sessionID)
@@ -678,6 +902,8 @@ export const layer = Layer.effect(
           // Fork (quiet reports): an idle child whose Job a quiet period left open settles as the stop's cancelled report.
           if (!interrupted && subagentReport.waiting(sessionID))
             yield* reportLifecycle(sessionID, settle(sessionID, { type: "interrupted", reason: "user" }))
+          // Fork (waiting report): a stop ends an open task no Job stands for too.
+          yield* subagentReport.close(sessionID)
           yield* releaseExternal(sessionID)
           return interrupted
         }),
@@ -695,6 +921,14 @@ export const layer = Layer.effect(
             ),
           ),
       recheckSubagentReports: () => subagentReport.recheckAll(),
+      redeliverSubagentReports: () =>
+        subagentReport
+          .reconcile()
+          .pipe(
+            Effect.ignoreCause({ log: "Warn", message: "Failed to look for undelivered subagent answers" }),
+            Effect.forkIn(scope),
+            Effect.asVoid,
+          ),
       restoreHeldSubagent: (sessionID, afterSeq) => subagentReport.restoreHeld(sessionID, afterSeq),
       cancelIdleSubagent: (sessionID, stop, options) =>
         subagentReport

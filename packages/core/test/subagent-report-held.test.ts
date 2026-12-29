@@ -23,6 +23,7 @@ import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { SessionDoorbell } from "@opencode/core/session/doorbell"
 import { SessionExecution } from "@opencode/core/session/execution"
+import { SessionAwaited } from "@opencode/core/session/execution/awaited"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
 import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionMessage } from "@opencode/core/session/message"
@@ -299,6 +300,53 @@ describe("a subagent's report a plugin holds", () => {
       yield* server.execution.wake(parent)
       yield* server.execution.awaitIdle(parent)
       expect(turns).toEqual([[expect.stringContaining("Answer to one"), "Which one?"]])
+    }),
+  )
+
+  it.effect("a waiting child's held words settle nothing: its answer once the work ends is the one result", () =>
+    Effect.gen(function* () {
+      yield* seed
+      const asked: Report[] = []
+      yield* onReport((event) => Effect.sync(() => void asked.push(event)).pipe(Effect.andThen(hold(event))))
+      const { db } = yield* Database.Service
+      const kv = yield* KV.Service
+      const jobs = yield* Job.Service
+      const inbox = yield* SessionInbox.Service
+      const ended = yield* Deferred.make<string>()
+      yield* jobs.start({
+        id: "sh_server",
+        type: "shell",
+        recovery: { kind: "shell", sessionID: child, shellID: "sh_server", command: "serve", detached: true },
+        background: true,
+        run: Deferred.await(ended),
+      })
+      const sources = SessionInbox.list(db, parent).pipe(
+        Effect.map((items) => items.map((item) => (item.type === "synthetic" ? item.payload.metadata?.source : ""))),
+      )
+      const owner = SessionAwaited.standing(kv, db, child, parent).pipe(Effect.map((standing) => standing.owner))
+      const turns: string[][] = []
+      const server = yield* boot({ turns })
+      yield* server.task("one")
+
+      expect(turns).toEqual([])
+      expect((yield* waiting).rings).toBe(false)
+      expect(asked.map((event) => event.report.text)).toEqual(["Answer to one"])
+      expect(yield* sources).toEqual(["subagent-progress"])
+      expect(yield* owner).toBe("owing")
+
+      yield* Deferred.succeed(ended, "done")
+      yield* jobs.wait({ id: "sh_server" })
+      yield* inbox.admit({
+        id: SessionMessage.ID.create(),
+        sessionID: child,
+        item: { type: "synthetic", payload: SessionInbox.SyntheticPayload.make({ text: "ended" }), delivery: "steer" },
+        wake: true,
+      })
+      yield* server.execution.wake(child)
+      yield* server.execution.awaitIdle(child)
+      expect(turns).toEqual([])
+      expect(yield* sources).toEqual(["subagent-progress", "subagent"])
+      expect(yield* owner).toBe("reported")
     }),
   )
 

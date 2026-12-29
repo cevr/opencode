@@ -191,7 +191,7 @@ describe("subagent idle reports end to end", () => {
   )
 
   e2e.live(
-    "a detached shell holds no report back and outlives it",
+    "a detached shell holds the child's task open, not its words, and outlives its turn",
     () =>
       Effect.gen(function* () {
         const h = yield* harness()
@@ -206,13 +206,25 @@ describe("subagent idle reports end to end", () => {
           }),
         )
         const childID = outputSessionID((yield* h.call("call-launch")).metadata)
-        yield* waitForReports(h, h.parent.id, 1)
+        const progress = h.sessions
+          .context(h.parent.id)
+          .pipe(
+            Effect.map((messages) =>
+              messages.flatMap((message) =>
+                message.type === "synthetic" && message.metadata?.source === "subagent-progress" ? [message.text] : [],
+              ),
+            ),
+          )
+        const told = yield* until(progress, (notices) => notices.length > 0, "the child's words")
         yield* h.sessions.wait(childID)
         yield* h.sessions.wait(h.parent.id)
-        const reports = yield* deliveredReports(h, h.parent.id)
-        expect(reports).toHaveLength(1)
-        expect(reports[0]!.text).toContain("Server up\n\nBackground work still running:\n- shell (")
-        expect(reports[0]!.text).toContain(`): ${command}`)
+        expect(told).toHaveLength(1)
+        expect(told[0]).toContain("is still waiting on its own background work:\n- shell (")
+        expect(told[0]).toContain(`): ${command}`)
+        expect(told[0]).toContain("Server up")
+        // The parent was woken to read them; the task has no result while the shell runs.
+        expect((yield* h.llm.requests()).filter((request) => request.model.id === "build")).toHaveLength(1)
+        expect(yield* deliveredReports(h, h.parent.id)).toEqual([])
         const rows = (yield* h.jobs.pendingBackground).filter((row) => row.recovery.kind === "shell")
         expect(rows).toMatchObject([
           { status: "running", recovery: { kind: "shell", sessionID: childID, detached: true } },
@@ -221,6 +233,8 @@ describe("subagent idle reports end to end", () => {
         // A stop still ends everything the child owns, a detached shell included.
         yield* h.sessions.stop(childID)
         yield* until(runningShells(h), (running) => running.length === 0, "the detached shell ending at the stop")
+        yield* waitForReports(h, h.parent.id, 1)
+        expect((yield* deliveredReports(h, h.parent.id)).map((report) => report.metadata?.state)).toEqual(["cancelled"])
       }),
     30_000,
   )
