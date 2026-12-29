@@ -74,6 +74,12 @@ export interface Options {
 
 const DEFAULT_MAX_ATTEMPTS = 10
 
+/**
+ * Fork (RestartWake): how long after its sweep a server that never says it is ready is still taken as starting. Past it
+ * a command's end wakes its session as any does: a wake too many is seen, one that never comes is not.
+ */
+const READY_BOUND = "1 minute"
+
 type Notices = Pick<Session.Interface, "synthetic">
 
 /** How a recovered claim resumes; `onRunnable` is its deferred budget charge (see `prepareResume`). */
@@ -116,7 +122,8 @@ export interface Interface {
   readonly resumeSuspendedSessions: Effect.Effect<void>
   /**
    * `resumeSuspendedSessions` for a server that is still starting: `ready` completes when it answers requests. A
-   * command's end up to then, or up to the sweep's own end if that is later, is one the restart found.
+   * command's end up to then, or up to the sweep's own end if that is later, is one the restart found. A `ready` still
+   * open a minute after the sweep counts as completed (`READY_BOUND`).
    */
   readonly resumeWhileStarting: (ready: Effect.Effect<void>) => Effect.Effect<void>
 }
@@ -2017,6 +2024,10 @@ export const layer = (options?: Options) =>
         sweep.resumeSuspendedSessions.pipe(
           Effect.ensuring(
             ready.pipe(
+              Effect.timeoutOrElse({
+                duration: READY_BOUND,
+                orElse: () => Effect.logWarning("the server has not said it is ready; taking it as started"),
+              }),
               Effect.andThen(Effect.sync(() => void (startup.over ??= Date.now()))),
               Effect.forkIn(scope, { startImmediately: true }),
             ),

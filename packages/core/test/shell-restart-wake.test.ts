@@ -4,8 +4,9 @@
 // its session at its real end; one the agent killed before the restart wakes nobody.
 import { describe, expect } from "bun:test"
 import path from "path"
-import { Context, Effect, Exit, Fiber, Latch, Layer, Schedule, Schema, Scope, Stream } from "effect"
+import { Clock, Context, Effect, Exit, Fiber, identity, Latch, Layer, Schedule, Schema, Scope, Stream } from "effect"
 import type { ChildProcess } from "effect/process"
+import { TestClock } from "effect/testing"
 import { eq, sql } from "drizzle-orm"
 import { AI } from "@opencode/ai/effect"
 import { ChatCompletions } from "@opencode/ai/apis"
@@ -1125,7 +1126,7 @@ describe("restart-cancelled shell routes over generated histories", () => {
   // itself tells its session as any command's end does.
   type StartupCase = {
     readonly name: string
-    readonly at: "sweep" | "starting" | "ready" | "found"
+    readonly at: "sweep" | "starting" | "ready" | "found" | "unsaid"
     readonly how: "ended" | "failed" | "lost" | "killed" | "timeout"
     readonly task?: string
     readonly newest?: boolean
@@ -1148,6 +1149,7 @@ describe("restart-cancelled shell routes over generated histories", () => {
     { name: "an earlier task's command", at: "starting", how: "killed", turns: 0 },
     { name: "an earlier task's command", at: "ready", how: "timeout", turns: 0 },
     { name: "an earlier task's command", at: "ready", how: "ended", turns: 1 },
+    { name: "an earlier task's command", at: "unsaid", how: "ended", turns: 1 },
     { name: "the newest task's command", at: "sweep", how: "ended", newest: true, turns: 1 },
     { name: "the newest task's command", at: "starting", how: "ended", newest: true, turns: 1 },
     { name: "the newest task's command", at: "ready", how: "killed", newest: true, turns: 1 },
@@ -1157,6 +1159,7 @@ describe("restart-cancelled shell routes over generated histories", () => {
     starting: "after the sweep and before the server is ready",
     ready: "after the server is ready",
     found: "as the next server takes it over",
+    unsaid: "a minute after the sweep of a server that never said it is ready",
   }
   const manners = {
     ended: "ends by itself",
@@ -1219,9 +1222,10 @@ describe("restart-cancelled shell routes over generated histories", () => {
           const two = yield* server(second)
           const restarted = Context.get(two, Session.Service)
           const ready = yield* Latch.make()
+          const clock = yield* TestClock.make()
           const sweep = yield* Context.get(two, SessionRestart.Service)
             .resumeWhileStarting(ready.await)
-            .pipe(Effect.forkIn(second))
+            .pipe(each.at === "unsaid" ? Effect.provideService(Clock.Clock, clock) : identity, Effect.forkIn(second))
           // Taken over while it still ran.
           if (each.at !== "found") yield* until(() => daemon.waiters(command.id) > 0)
           if (each.at === "sweep") yield* end
@@ -1229,8 +1233,9 @@ describe("restart-cancelled shell routes over generated histories", () => {
           yield* Effect.sleep(300)
           if (each.at === "starting") yield* end
           yield* Effect.sleep(300)
-          yield* ready.open
-          if (each.at === "ready") {
+          if (each.at === "unsaid") yield* clock.adjust("1 minute")
+          else yield* ready.open
+          if (each.at === "ready" || each.at === "unsaid") {
             yield* Effect.sleep(50)
             yield* end
           }
