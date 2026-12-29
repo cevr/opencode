@@ -15,22 +15,27 @@ export * as RestartWake from "./restart-wake.js"
 // A command no daemon knows is cancelled only once its process group is gone (ProcessGroup): a server or a daemon
 // killed outright leaves it running. No server will see the end of one still running, so its session is told that, once,
 // by the notice and the wake the cancellation would have had, and nothing of running it again.
+//
+// One lost command gives its session one turn. The sweep holds the starts of every session it may tell of a command
+// (`owners`, SessionExecution.holdStarts) until it has told them all, so what a plugin writes to one of them meanwhile
+// is read in the same turn as the notice, whichever of the two starts it.
 
 import { eq } from "drizzle-orm"
-import { Clock, Effect, type Scope } from "effect"
+import { Clock, Effect, Option, type Scope } from "effect"
 import { duration } from "@opencode/util/duration"
 import type { Database } from "../../database/database.js"
 import type { Job } from "../../job.js"
 import { JobTable } from "../../job/sql.js"
 import type { KV } from "../../kv.js"
 import { ProcessGroup } from "../../shell/process-group.js"
+import { ShellInflight } from "../../shell/inflight.js"
 import { ShellResult } from "../../shell/result.js"
 import type { SessionExecution } from "../execution.js"
 import { SessionAdmission } from "../admission.js"
 import { SessionInbox } from "../inbox.js"
 import { JobTool } from "../job-tool.js"
 import { SessionMessage } from "../message.js"
-import type { SessionSchema } from "../schema.js"
+import { SessionSchema } from "../schema.js"
 import type { SessionStore } from "../store.js"
 import { SessionAwaited } from "./awaited.js"
 
@@ -92,6 +97,15 @@ export const awaits = Effect.fnUntraced(function* (
 ) {
   const session = yield* store.get(sessionID)
   return isAwaited({ ...killed, ...(yield* SessionAwaited.standing(kv, db, sessionID, session?.parentID)) })
+})
+
+/** The sessions a sweep over `pending` may tell of a command: one of a shell job, or of a call the restart cut. */
+export const owners = Effect.fnUntraced(function* (kv: KV.Interface, pending: ReadonlyArray<Job.Background>) {
+  const found = new Set<SessionSchema.ID>()
+  for (const { recovery } of pending) if (recovery.kind === "shell") found.add(recovery.sessionID)
+  for (const { mark } of yield* ShellInflight.left(kv))
+    if (Option.isSome(mark)) found.add(SessionSchema.ID.make(mark.value.sessionID))
+  return found
 })
 
 /** What a shell job's row says of its command. */
@@ -185,7 +199,7 @@ export const lost = Effect.fnUntraced(function* (
       jobID: input.shellID,
       shellID: input.shellID,
       command: input.command,
-      state: told.state,
+      ...told,
       text: [told.text, `Its output up to the restart is in ${input.file}.`].join("\n"),
     }),
   }
@@ -217,6 +231,7 @@ const cut = Effect.fnUntraced(function* (input: {
   }[found]
   return {
     state,
+    endFollows: false,
     text: [[input.shellID, state, `started ${since} before this notice`].join(" · "), said].join("\n"),
   }
 })

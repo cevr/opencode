@@ -375,8 +375,9 @@ describe("ctx.session.awaited", () => {
         expect(Object.fromEntries([...before].map(([name, answer]) => [name, answer.owner]))).toEqual(
           Object.fromEntries(histories.map((history) => [history.name, history.owner])),
         )
-        for (const answer of before.values()) expect(answer).toMatchObject({ claimed: false, notices: [] })
-        expect(cut).toEqual({ owner: "root", askedAt: expect.any(Number), claimed: true, notices: [] })
+        for (const answer of before.values())
+          expect(answer).toMatchObject({ claimed: false, notices: [], commands: [] })
+        expect(cut).toEqual({ owner: "root", askedAt: expect.any(Number), claimed: true, notices: [], commands: [] })
 
         yield* app.sweep
         for (const history of histories.filter((history) => history.wakes))
@@ -411,7 +412,9 @@ describe("ctx.session.awaited", () => {
         // Asked after the sweep, an idle session answers the same, and names the command whose notice waits.
         for (const { name } of histories.filter((history) => !history.wakes)) {
           const { id, shellID } = sessions.get(name)!
-          expect(yield* read(id)).toEqual({ ...before.get(name)!, notices: [shellID] })
+          // The restart ended it: no later notice tells its end.
+          const commands = [{ shellID, state: "cancelled" as const, endFollows: false }]
+          expect(yield* read(id)).toEqual({ ...before.get(name)!, notices: [shellID], commands })
         }
       }),
     60_000,
@@ -430,7 +433,11 @@ describe("ctx.session.awaited", () => {
         yield* app.sweep
         const api = yield* app.plugin
         const read = Effect.promise(() => api.awaited({ sessionID: child }))
-        expect(yield* read).toMatchObject({ owner: "reported", notices: [shellID] })
+        expect(yield* read).toMatchObject({
+          owner: "reported",
+          notices: [shellID],
+          commands: [{ shellID, state: "cancelled", endFollows: false }],
+        })
         yield* app.turn(child, "what next")
         expect((yield* read).notices).toEqual([])
       }),

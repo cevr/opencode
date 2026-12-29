@@ -95,6 +95,13 @@ export interface Interface {
     sessionID: SessionSchema.ID,
     options?: { readonly restart?: boolean; readonly poke?: () => boolean },
   ) => Effect.Effect<void>
+  /**
+   * Fork (RestartWake): until the returned effect runs, a doorbell of these Sessions rings (durably) but starts no
+   * turn, whoever rings it: the restart sweep has yet to tell them of a command it lost, and a plugin that waited on
+   * the same command writes to them as soon as it runs. The turn that starts once they are let go reads both. A user's
+   * prompt, an active turn, a `resume` and a `recover` are not held.
+   */
+  readonly holdStarts?: (sessionIDs: ReadonlySet<SessionSchema.ID>) => Effect.Effect<Effect.Effect<void>>
   /** Clears a ringing doorbell when the inbox has nothing drainable left. */
   readonly silenceIdle?: (sessionID: SessionSchema.ID) => Effect.Effect<boolean>
   /** Rechecks every held subagent report after blocking inbox work is cancelled. */
@@ -247,10 +254,33 @@ export const layer = Layer.effect(
     const holder: {
       coordinator?: SessionRunCoordinator.Coordinator<SessionSchema.ID, SessionRunner.RunError, InterruptReason>
     } = {}
+    /** Sessions whose starts wait (`holdStarts`), each with whether it was poked meanwhile. */
+    const heldStarts = new Map<SessionSchema.ID, boolean>()
     const poke = (sessionID: SessionSchema.ID) =>
-      Effect.suspend(() => (holder.coordinator ? holder.coordinator.poke(sessionID) : Effect.void))
+      Effect.suspend(() => {
+        const coordinator = holder.coordinator
+        if (!coordinator) return Effect.void
+        if (!heldStarts.has(sessionID)) return coordinator.poke(sessionID)
+        return Effect.gen(function* () {
+          const starts =
+            (yield* coordinator.isActive(sessionID)) ||
+            (yield* SessionInbox.list(db, sessionID)).some((item) => item.type === "user")
+          // Let go while it was read: nothing pokes it after this.
+          if (starts || !heldStarts.has(sessionID)) return yield* coordinator.poke(sessionID)
+          heldStarts.set(sessionID, true)
+        })
+      })
     const wake = (sessionID: SessionSchema.ID) =>
-      Effect.suspend(() => (holder.coordinator ? holder.coordinator.wake(sessionID) : Effect.void))
+      SessionDoorbell.ring(db, sessionID).pipe(Effect.andThen(poke(sessionID)))
+    const holdStarts = (sessionIDs: ReadonlySet<SessionSchema.ID>) =>
+      Effect.sync(() => {
+        for (const sessionID of sessionIDs) heldStarts.set(sessionID, false)
+        return Effect.suspend(() => {
+          const poked = [...sessionIDs].filter((sessionID) => heldStarts.get(sessionID))
+          for (const sessionID of sessionIDs) heldStarts.delete(sessionID)
+          return Effect.forEach(poked, poke, { discard: true })
+        })
+      })
     // A stopped Session keeps a notice for its next task instead of running on it (stop).
     const wakeUnlessStopped = (sessionID: SessionSchema.ID) =>
       stopped(sessionID).pipe(Effect.flatMap((held) => (held ? Effect.void : wake(sessionID))))
@@ -599,8 +629,9 @@ export const layer = Layer.effect(
               : Effect.failCause(cause),
           ),
         ),
-      wake: coordinator.wake,
-      poke: coordinator.poke,
+      wake,
+      poke,
+      holdStarts,
       awaitIdle: coordinator.awaitIdle,
       stop: (sessionID) =>
         Effect.gen(function* () {

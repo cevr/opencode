@@ -99,6 +99,9 @@ export function notification(input: {
   command: string
   // `running` and `unknown`: a restart lost sight of the command, which is no end of it (RestartWake).
   state: "completed" | "cancelled" | "error" | "running" | "unknown"
+  // Whether a later notice will tell the command's end: false on every notice of a command a restart cut. With
+  // `state` it says what the text says, for a plugin.
+  endFollows?: boolean
   text: string
   output?: Output
   // The final handle of a shell the shell tool started: its state, exit, runtime and read offset.
@@ -114,6 +117,7 @@ export function notification(input: {
       shellID: input.shellID,
       ...(input.jobID !== undefined ? { jobID: input.jobID } : {}),
       state: input.state,
+      ...(input.endFollows === undefined ? {} : { endFollows: input.endFollows }),
       ...(input.output ? metadata(input.output) : {}),
       ...(input.handle ? { handle: input.handle } : {}),
       ...(input.jobID !== undefined && input.output ? backgroundMetadata(input.output) : {}),

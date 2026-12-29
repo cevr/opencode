@@ -271,6 +271,8 @@ const run = Effect.fnUntraced(function* (id: string, scenario: Scenario) {
   for (const event of events.slice(0, crash)) {
     if (event === "U") {
       yield* Context.get(server, Session.Service).synthetic({ sessionID: first, text: "work the new server was given" })
+      // The sweep holds a turn for a doorbell until it has told the session of its shells; the user's resume is not held.
+      if (turnAt === "none") yield* execution.resume(first).pipe(Effect.ignoreCause, Effect.forkIn(firstScope))
       // Its turn is under way (claimed, at its check) before anything else happens, a crash included.
       if (turnAt === "none") yield* g.reach("check")
       if (turnAt === "none") turnAt = "check"

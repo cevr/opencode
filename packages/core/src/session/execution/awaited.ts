@@ -60,14 +60,19 @@ export const standing = Effect.fnUntraced(function* (
   return { owner, askedAt: asked?.at }
 })
 
-/** The shells whose end notice waits in the session's inbox for a turn to take it, oldest first. */
+const STATES = ["completed", "error", "cancelled", "running", "unknown"] as const
+
+/** The shells whose notice waits in the session's inbox for a turn to take it, and what each notice says, oldest first. */
 const waitingShells = (db: DB, sessionID: SessionSchema.ID) =>
   SessionInbox.listWithRefs(db, sessionID).pipe(
     Effect.map((items) =>
       items.flatMap((item) => {
         if (item.type !== "synthetic" || item.payload.metadata?.source !== "shell") return []
-        const shellID = item.payload.metadata.shellID
-        return typeof shellID === "string" ? [shellID] : []
+        const { shellID, endFollows } = item.payload.metadata
+        const state = STATES.find((each) => each === item.payload.metadata?.state)
+        return typeof shellID === "string"
+          ? [{ shellID, state: state ?? "unknown", endFollows: endFollows === true }]
+          : []
       }),
     ),
   )
@@ -80,10 +85,12 @@ export const read = Effect.fnUntraced(function* (
   session: Pick<SessionSchema.Info, "id" | "parentID">,
 ) {
   const { owner, askedAt } = yield* standing(kv, db, session.id, session.parentID)
+  const commands = yield* waitingShells(db, session.id)
   return {
     owner,
     ...(askedAt === undefined ? {} : { askedAt }),
     claimed: (yield* store.listSuspended()).includes(session.id),
-    notices: yield* waitingShells(db, session.id),
+    notices: commands.map((command) => command.shellID),
+    commands,
   }
 })

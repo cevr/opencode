@@ -20,4 +20,15 @@ export interface SessionAwaited {
   readonly claimed: boolean
   /** The IDs of the shells whose end notice waits in its inbox for its next turn, oldest first. */
   readonly notices: string[]
+  /**
+   * What each of those notices says of its command, in the same order; absent on a host from before it. `state`:
+   * `completed`, `error` or `cancelled` once it is over; `running` or `unknown` if a restart lost it while it is still
+   * alive, or cannot tell. `endFollows`: a later notice will tell its end. The notice itself carries both under the same
+   * names in its metadata, for once a turn took it.
+   */
+  readonly commands?: ReadonlyArray<{
+    readonly shellID: string
+    readonly state: "completed" | "error" | "cancelled" | "running" | "unknown"
+    readonly endFollows: boolean
+  }>
 }
