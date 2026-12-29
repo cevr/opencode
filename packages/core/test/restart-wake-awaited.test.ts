@@ -39,14 +39,25 @@ const table: ReadonlyArray<readonly [string, RestartWake.Killed, boolean]> = [
   ["a reported subagent's command", { ...root, owner: "reported" }, false],
   ["a reported subagent's from before its newest prompt", { ...root, owner: "reported", startedAt: ASKED - 1 }, false],
   ["a reported subagent's that ended by itself", { ...root, owner: "reported", ended: true }, false],
-  // One that ended by itself is news to any session with work still open.
+  // One that ended by itself is news to any session with work still open, and to no other.
   ["a waited-on subagent's that ended by itself", { ...root, owner: "owing", ended: true }, true],
   [
     "a waited-on subagent's detached one that ended by itself",
     { ...root, owner: "owing", ended: true, detached: true },
     true,
   ],
-  ["a root's that ended by itself, of an earlier task", { ...root, ended: true, startedAt: ASKED - 1 }, true],
+  ["a root's that ended by itself, of an earlier task", { ...root, ended: true, startedAt: ASKED - 1 }, false],
+  ["a root's that ended by itself, of its newest task", { ...root, ended: true }, true],
+  [
+    "a root's foreground cell call of its newest task that ended by itself",
+    { ...root, ended: true, background: false },
+    true,
+  ],
+  [
+    "a root's foreground cell call of an earlier task that ended by itself",
+    { ...root, ended: true, background: false, startedAt: ASKED - 1 },
+    false,
+  ],
   ["a reported subagent's foreground cell call", { ...root, owner: "reported", background: false }, false],
   [
     "a call an older server recorded, which may have been cancelled long ago",

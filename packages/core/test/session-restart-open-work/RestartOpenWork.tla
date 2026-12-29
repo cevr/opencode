@@ -7,7 +7,8 @@
 \*   (e) alarm                                          (f) nothing
 \*   (g) handback, its row written while no server reads it
 \*   (h) idle, a command nothing waits on that the restart kills: ~awaited
-\*   (i) idle, a command that ended by itself, untold, before the sweep found it: awaited or not
+\*   (i) idle, a command that ended by itself, untold, before the sweep found it: awaited or not (not: its parent
+\*       has w's report, or w is a root asked for something else since)
 \*   (j) idle, a command its session stopped, its row not settled before the restart
 \* A restart may cut a boot's sweep anywhere. "awaited" is the fact that some work waits on the command's end; which
 \* stored rows decide it is the host's rule, and this law holds for any rule that decides it before the sweep.

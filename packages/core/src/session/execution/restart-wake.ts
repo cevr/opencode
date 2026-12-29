@@ -59,18 +59,20 @@ export type Killed = {
 
 /**
  * Whether work still waits on a command the sweep found over, so its notice starts a turn. Nothing waits on what a
- * subagent runs once its parent has its report. Otherwise a command that ended by itself is waited on, and a killed one
- * is when it is a plain command of a subagent that owes its parent a report, or a root's plain background command of
- * its newest task (started since the newest user message, which a turn another notice started does not move). A session
- * not woken is told at its next turn. One cut mid-turn goes on by its claim, whatever this says.
+ * subagent runs once its parent has its report, nor on what a root ran for an earlier task (started before the newest
+ * user message, which a turn another notice started does not move). Of the rest, a command that ended by itself is
+ * waited on, and a killed one is when it is a plain command of a subagent that owes its parent a report, or a root's
+ * plain background command. A session not woken is told at its next turn. One cut mid-turn goes on by its claim,
+ * whatever this says.
  */
-export const isAwaited = (killed: Killed) =>
-  killed.owner !== "reported" &&
-  (killed.ended === true ||
-    (!killed.detached &&
-      killed.cancelClears &&
-      (killed.owner === "owing" ||
-        (killed.background && (killed.askedAt === undefined || killed.startedAt >= killed.askedAt)))))
+export const isAwaited = (killed: Killed) => {
+  if (killed.owner === "reported") return false
+  if (killed.owner === "root" && killed.askedAt !== undefined && killed.startedAt < killed.askedAt) return false
+  return (
+    killed.ended === true ||
+    (!killed.detached && killed.cancelClears && (killed.owner === "owing" || killed.background))
+  )
+}
 
 /** `isAwaited` of a command of `sessionID`: the one question every path of the sweep asks before it starts a turn. */
 export const awaits = Effect.fnUntraced(function* (
