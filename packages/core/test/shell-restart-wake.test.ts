@@ -4,7 +4,7 @@
 // its session at its real end; one the agent killed before the restart wakes nobody.
 import { describe, expect } from "bun:test"
 import path from "path"
-import { Context, Effect, Exit, Fiber, Layer, Schedule, Schema, Scope, Stream } from "effect"
+import { Context, Effect, Exit, Fiber, Latch, Layer, Schedule, Schema, Scope, Stream } from "effect"
 import type { ChildProcess } from "effect/process"
 import { eq, sql } from "drizzle-orm"
 import { AI } from "@opencode/ai/effect"
@@ -27,6 +27,7 @@ import { Session } from "@opencode/core/session"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { Shell } from "@opencode/core/shell"
+import { ID as ShellID } from "@opencode/schema/shell"
 import { Job } from "@opencode/core/job"
 import { JobTable } from "@opencode/core/job/sql"
 import { KV } from "@opencode/core/kv"
@@ -1113,6 +1114,150 @@ describe("restart-cancelled shell routes over generated histories", () => {
               if (each.end === "failed") expect(notices[0]!.text).toContain("exited 3")
             }
           }
+        }),
+      60_000,
+    )
+
+  // Law: an end the restart accounts for starts a turn only where work waits on it, however late it comes. The command
+  // was still running when the sweep took it over, and ends before the server is ready (while the sweep runs, or after
+  // it), or it dies of a stop from before the restart (a kill call the restart cut, a timeout that fell due with no
+  // server there). A root idle on a later task is told once, at its next turn. After ready, a command that ends by
+  // itself tells its session as any command's end does.
+  type StartupCase = {
+    readonly name: string
+    readonly at: "sweep" | "starting" | "ready" | "found"
+    readonly how: "ended" | "failed" | "lost" | "killed" | "timeout"
+    readonly task?: string
+    readonly newest?: boolean
+    readonly turns: 0 | 1
+  }
+  const tasks = [
+    { name: "an earlier task's background command", task: "run job-0" },
+    { name: "an earlier task's cell call that outlived its turn", task: "use a continued cell" },
+    { name: "a command an earlier task's cell started after its turn", task: "use a late cell" },
+  ]
+  const startupCases: ReadonlyArray<StartupCase> = [
+    ...tasks.flatMap((own) => [
+      { ...own, at: "sweep", how: "ended", turns: 0 } as const,
+      { ...own, at: "starting", how: "ended", turns: 0 } as const,
+      { ...own, at: "found", how: "killed", turns: 0 } as const,
+      { ...own, at: "ready", how: "killed", turns: 0 } as const,
+    ]),
+    { name: "an earlier task's command", at: "starting", how: "failed", turns: 0 },
+    { name: "an earlier task's command", at: "starting", how: "lost", turns: 0 },
+    { name: "an earlier task's command", at: "starting", how: "killed", turns: 0 },
+    { name: "an earlier task's command", at: "ready", how: "timeout", turns: 0 },
+    { name: "an earlier task's command", at: "ready", how: "ended", turns: 1 },
+    { name: "the newest task's command", at: "sweep", how: "ended", newest: true, turns: 1 },
+    { name: "the newest task's command", at: "starting", how: "ended", newest: true, turns: 1 },
+    { name: "the newest task's command", at: "ready", how: "killed", newest: true, turns: 1 },
+  ]
+  const moments = {
+    sweep: "while the sweep runs",
+    starting: "after the sweep and before the server is ready",
+    ready: "after the server is ready",
+    found: "as the next server takes it over",
+  }
+  const manners = {
+    ended: "ends by itself",
+    failed: "fails by itself",
+    lost: "is lost by the process daemon",
+    killed: "dies of a kill call the restart cut",
+    timeout: "dies of a timeout that fell due during the restart",
+  }
+  for (const each of startupCases)
+    it.live(
+      `a root, ${each.name} ${manners[each.how]} ${moments[each.at]}: ${each.turns ? "one turn, told once" : "no turn, told once at the next turn"}`,
+      () =>
+        Effect.gen(function* () {
+          const { daemon, llm, server, open } = yield* world
+          const asked: string[] = []
+          yield* llm.serve((request) => {
+            const text = last(request)
+            asked.push(JSON.stringify(request.messages))
+            const mode = /use a (late|continued) cell/.exec(text)?.[1]
+            if (mode && request.tools.some((tool) => tool.name === "cell"))
+              return TestLLM.toolCall("call-cell", "cell", { command: COMMAND, mode })
+            return text.includes("run job-0") && request.tools.some((tool) => tool.name === "shell")
+              ? TestLLM.toolCall("call-job-0", "shell", { command: COMMAND, background: true })
+              : TestLLM.text("ok", "ok")
+          })
+          const first = yield* Scope.make()
+          const one = yield* server(first)
+          const sessions = Context.get(one, Session.Service)
+          const { id: sessionID, location } = yield* open(one)
+          const located = Context.get(one, LocationServiceMap.Service).get(location)
+          yield* cell(located, first)
+          yield* sessions.prompt({ sessionID, text: each.task ?? "run job-0" })
+          yield* until(() => daemon.processes.length === 1)
+          yield* sessions.wait(sessionID)
+          yield* Effect.sleep(300)
+          if (!each.newest) yield* sessions.prompt({ sessionID, text: "another task" })
+          yield* sessions.wait(sessionID)
+          const command = daemon.processes[0]!
+          if (each.at !== "found") daemon.slow.add(command.id)
+          if (each.how === "killed") {
+            daemon.trap.add(command.id)
+            const id = ShellID.make(String(command.pipe!.metadata.id))
+            yield* Shell.Service.use((shell) => shell.kill(id)).pipe(Effect.provide(located), Effect.forkIn(first))
+            yield* until(() => command.pipe!.metadata.stopReason !== undefined)
+          }
+          expect(yield* Context.get(one, PersistentPty.Service).handoff()).not.toBeNull()
+          yield* Scope.close(first, Exit.void)
+          if (each.how === "timeout") command.pipe!.metadata = { ...command.pipe!.metadata, timeoutDeadline: Date.now() }
+          expect(command.lifecycle.status).toBe("running")
+          yield* until(() => daemon.waiters(command.id) === 0)
+
+          const end = Effect.sync(() => {
+            if (each.how === "lost") return daemon.drop(command.id)
+            const signal = each.how === "killed" ? "SIGKILL" : each.how === "timeout" ? "SIGTERM" : undefined
+            daemon.exit(command.id, signal ? null : each.how === "failed" ? 3 : 0, signal)
+          })
+          const before = asked.length
+          const second = yield* Scope.make()
+          yield* Effect.addFinalizer(() => Scope.close(second, Exit.void))
+          const two = yield* server(second)
+          const restarted = Context.get(two, Session.Service)
+          const ready = yield* Latch.make()
+          const sweep = yield* Context.get(two, SessionRestart.Service)
+            .resumeWhileStarting(ready.await)
+            .pipe(Effect.forkIn(second))
+          // Taken over while it still ran.
+          if (each.at !== "found") yield* until(() => daemon.waiters(command.id) > 0)
+          if (each.at === "sweep") yield* end
+          yield* Fiber.join(sweep)
+          yield* Effect.sleep(300)
+          if (each.at === "starting") yield* end
+          yield* Effect.sleep(300)
+          yield* ready.open
+          if (each.at === "ready") {
+            yield* Effect.sleep(50)
+            yield* end
+          }
+          yield* Effect.sleep(700)
+          yield* restarted.wait(sessionID)
+          expect(asked.slice(before)).toHaveLength(each.turns)
+          for (const text of ["what next", "and then"]) {
+            yield* restarted.prompt({ sessionID, text })
+            yield* restarted.wait(sessionID)
+            expect(asked.at(-1)!.split("<background-result").length - 1).toBe(1)
+          }
+          const notices = (yield* synthetic(restarted, sessionID)).filter((message) =>
+            message.text.includes(`command="${COMMAND}"`),
+          )
+          expect(notices).toHaveLength(1)
+          // Its real end, never the restart's guess.
+          expect(notices[0]!.text).not.toContain("because the server restarted")
+          expect(yield* Context.get(two, Job.Service).pendingBackground).toEqual([])
+          // The next restart starts no turn for it.
+          const told = asked.length
+          yield* Scope.close(second, Exit.void)
+          const third = yield* Scope.make()
+          yield* Effect.addFinalizer(() => Scope.close(third, Exit.void))
+          const three = yield* server(third)
+          yield* Context.get(three, SessionRestart.Service).resumeSuspendedSessions
+          yield* Effect.sleep(500)
+          expect(asked).toHaveLength(told)
         }),
       60_000,
     )

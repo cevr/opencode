@@ -153,6 +153,8 @@ type Run = {
   toolCall?: ToolCall
   timeoutDeadline?: number
   stopReason?: StopReason
+  /** Fork (RestartWake): its stop was sent, or fell due, before this server took the still running command over. */
+  stopTakenOver?: boolean
   retain?: boolean
   killed?: string
   done: Deferred.Deferred<Info, NotFoundError>
@@ -220,6 +222,8 @@ export interface Interface {
   readonly watch: DaemonInterface["watch"]
   /** Whether the server is handing this daemon-run command over to the next one, which takes it over. */
   readonly handoffPrepared: (id: Shell.ID) => boolean
+  /** Whether this server only finishes the command's stop: a previous one sent it, or was gone when it fell due. */
+  readonly stopTakenOver: (id: Shell.ID) => boolean
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Shell") {}
@@ -608,6 +612,10 @@ const makeRunPool = <E, Extra = {}>(options: {
         toolCall: stored.toolCall,
         timeoutDeadline: stored.timeoutDeadline,
         stopReason: stored.stopReason,
+        stopTakenOver:
+          running &&
+          (stored.stopReason !== undefined ||
+            (stored.timeoutDeadline !== undefined && stored.timeoutDeadline <= Date.now())),
         retain: stored.retain,
         ...(pipe.lifecycle.status === "failed" && !stored.stopReason
           ? { killed: `Command was killed: ${pipe.lifecycle.message}` }
@@ -1134,6 +1142,7 @@ const layer = () =>
         release: Effect.fn("Shell.release")((id: Shell.ID) => withRun(id, (_run, pool) => pool.release(id))),
         watch: daemon.watch,
         handoffPrepared: (id) => daemonRuns?.get(id) !== undefined && daemon.handoffPrepared(),
+        stopTakenOver: (id) => daemonRuns?.get(id)?.stopTakenOver === true,
       })
     }),
   )

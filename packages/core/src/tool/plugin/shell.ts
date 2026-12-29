@@ -414,6 +414,8 @@ const notify = Effect.fnUntraced(function* (
     readonly settled: Deferred.Deferred<Settled>
     readonly final?: (ended: Settled) => Effect.Effect<{ handle: Handle; notes: ReadonlyArray<string> }>
     readonly answered?: () => boolean
+    /** Whether the end starts a turn in its idle session, asked once it is known; without it, it does. */
+    readonly rings?: (ended: ShellSchema.Info | undefined) => Effect.Effect<boolean>
     readonly worker?: boolean
     readonly isClosed?: () => Effect.Effect<boolean>
   },
@@ -450,6 +452,7 @@ const notify = Effect.fnUntraced(function* (
     : info.status === "error"
       ? (info.error ?? "Command failed")
       : "Cancelled"
+  const quiet = input.worker || (input.rings !== undefined && !(yield* input.rings(ended?.info)))
   // A session deleted while its command ran has no one left to tell.
   yield* sessions
     .synthetic({
@@ -457,7 +460,7 @@ const notify = Effect.fnUntraced(function* (
       sessionID: input.sessionID,
       source: "shell",
       description: input.command,
-      ...(input.worker ? { resume: false } : {}),
+      ...(quiet ? { resume: false } : {}),
       ...ShellResult.notification({
         jobID: input.id,
         shellID: input.shellID,
@@ -516,6 +519,8 @@ export const reattach = Effect.fnUntraced(function* (input: {
   readonly info: ShellSchema.Info
   // The job's existing durable row, if the previous server had backgrounded it.
   readonly notificationID?: SessionMessage.ID
+  /** Whether the command's end starts a turn in its idle session (`notify`). */
+  readonly rings?: (ended: ShellSchema.Info | undefined) => Effect.Effect<boolean>
 }) {
   const ids = reattached.get(input.jobs) ?? new Set<ShellSchema.ID>()
   if (!reattached.has(input.jobs)) reattached.set(input.jobs, ids)
@@ -534,6 +539,7 @@ export const reattach = Effect.fnUntraced(function* (input: {
     command: input.info.command,
     timeout: 0,
     settled,
+    rings: input.rings,
   })
   const current = yield* input.shell.get(input.info.id).pipe(Effect.option)
   if (Option.isSome(current) && current.value.status !== "running")

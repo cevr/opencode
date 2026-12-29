@@ -114,6 +114,11 @@ export interface Interface {
    * the resume path leaves the same orphaned claim for the next boot.
    */
   readonly resumeSuspendedSessions: Effect.Effect<void>
+  /**
+   * `resumeSuspendedSessions` for a server that is still starting: `ready` completes when it answers requests. A
+   * command's end up to then, or up to the sweep's own end if that is later, is one the restart found.
+   */
+  readonly resumeWhileStarting: (ready: Effect.Effect<void>) => Effect.Effect<void>
 }
 
 /**
@@ -151,6 +156,9 @@ export const layer = (options?: Options) =>
       const kv = yield* KV.Service
       const scope = yield* Effect.scope
       const maxAttempts = options?.maxAttempts ?? DEFAULT_MAX_ATTEMPTS
+
+      // Fork (RestartWake): when this server had both swept and become ready, in the clock a command's end is stamped with.
+      const startup: { over?: number } = {}
 
       const { stopTree } = SessionStopTree.make(sessions, jobs)
 
@@ -920,7 +928,7 @@ export const layer = (options?: Options) =>
 
       /** Whether a command was stopped on request. One its daemon lost also reads as killed, and its result says so. */
       const wasStopped = (shell: Shell.Interface, info: ShellInfo) =>
-        info.status === "killed"
+        info.status === "killed" && !shell.stopTakenOver(info.id)
           ? shell.result(info).pipe(Effect.map((result) => result.capture?.killed === undefined))
           : Effect.succeed(false)
 
@@ -936,9 +944,10 @@ export const layer = (options?: Options) =>
       })
 
       // Fork (RestartWake): the one way the sweep takes over a command its daemon still knows. One still running is
-      // watched, and its end tells its session as any command's does. One found over is told with its real end, which
-      // starts a turn only if work waits on it; a job's command that its session stopped, and nothing waits on, is told
-      // to nobody.
+      // watched. An end the restart accounts for is told with its real end, which starts a turn only if work waits on
+      // it: the end came before the server was ready, or it finishes a stop from before the restart, however late. Any
+      // other end tells its session as any command's does. A job's command that its session stopped, and nothing waits
+      // on, is told to nobody.
       const takeOverShell = Effect.fnUntraced(function* (
         shell: Shell.Interface,
         info: ShellInfo,
@@ -948,16 +957,22 @@ export const layer = (options?: Options) =>
         reattached: Set<string>,
       ) {
         reattached.add(info.id)
-        const rings =
-          info.status === "running" ||
-          (yield* RestartWake.awaits(kv, db, store, owner.sessionID, { ...command, ended: info.status !== "killed" }))
-        if (!rings && owner.notificationID && (yield* wasStopped(shell, info)))
+        const rings = Effect.fnUntraced(function* (ended: ShellInfo | undefined) {
+          const at = ended?.time.completed ?? Date.now()
+          if (startup.over !== undefined && at > startup.over && !shell.stopTakenOver(info.id)) return true
+          return yield* RestartWake.awaits(kv, db, store, owner.sessionID, {
+            ...command,
+            ended: ended !== undefined && ended.status !== "killed",
+          })
+        })
+        if (owner.notificationID && (yield* wasStopped(shell, info)) && !(yield* rings(info)))
           return yield* jobs.completeBackground(owner.notificationID)
         yield* ShellTool.reattach({
           shell,
           jobs,
-          sessions: rings ? notices : { synthetic: (input) => notices.synthetic({ ...input, resume: false }) },
+          sessions: notices,
           info,
+          rings,
           ...owner,
         })
       })
@@ -1123,7 +1138,7 @@ export const layer = (options?: Options) =>
         if (shell && Option.isSome(info)) {
           // Stopped while the last server ran, by its session: it did not end with the restart, and is told to nobody.
           if (yield* wasStopped(shell, info.value)) return
-          if (info.value.status !== "killed") {
+          if (info.value.status !== "killed" || shell.stopTakenOver(shellID)) {
             const command = {
               background: false,
               detached: false,
@@ -1287,7 +1302,7 @@ export const layer = (options?: Options) =>
         readonly resume: Resume
       }
 
-      return Service.of({
+      const sweep = {
         resumeSuspendedSessions: Effect.gen(function* () {
           yield* transferWakeOnRestart()
           const active = yield* execution.active
@@ -1996,7 +2011,19 @@ export const layer = (options?: Options) =>
           yield* Effect.ignoreCause(RestartWake.wakeOwed({ kv, db, store, execution, skip: claimed, scope }))
           yield* Effect.ignoreCause(SessionAdmission.sweep(db))
         }),
-      })
+      }
+
+      const resumeWhileStarting = (ready: Effect.Effect<void>) =>
+        sweep.resumeSuspendedSessions.pipe(
+          Effect.ensuring(
+            ready.pipe(
+              Effect.andThen(Effect.sync(() => void (startup.over ??= Date.now()))),
+              Effect.forkIn(scope, { startImmediately: true }),
+            ),
+          ),
+        )
+
+      return Service.of({ resumeSuspendedSessions: resumeWhileStarting(Effect.void), resumeWhileStarting })
     }),
   )
 

@@ -8,7 +8,9 @@ export * as RestartWake from "./restart-wake.js"
 // A command the sweep finds over, killed by the restart, lost by the process daemon or ended by itself, wakes its
 // session only when work still waits on it (`isAwaited`, which every path of the sweep asks). Any other's notice is
 // admitted without a wake: it stays in the session's durable inbox (session_inbox), which no
-// restart or compaction empties, until the session's next turn takes it, once (its ID).
+// restart or compaction empties, until the session's next turn takes it, once (its ID). The same is asked at the end of
+// a command it found running, if the restart still accounts for that end: it came before the server was ready, or it
+// finishes a stop from before the restart.
 
 import { eq } from "drizzle-orm"
 import { Clock, Effect, type Scope } from "effect"

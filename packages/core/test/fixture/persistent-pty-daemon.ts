@@ -137,6 +137,8 @@ export const fakeDaemon = Effect.fn(function* () {
   const waiters = new Map<number, net.Socket[]>()
   const failTerminate = new Set<string>()
   const trap = new Set<number>()
+  // Processes slow to die: a SIGKILL is taken, but only `exit` ends them.
+  const slow = new Set<number>()
   const failCreate = { message: undefined as string | undefined }
   // How long a prepared handoff's ticket stays valid.
   const handoffTTL = { ms: 60_000 }
@@ -244,7 +246,8 @@ export const fakeDaemon = Effect.fn(function* () {
     if (request.op === "signal") {
       const found = find(request.id)
       if (!found?.pipe) return { type: "error", message: `terminal ${String(request.id)} not found` }
-      if (request.signal !== "SIGTERM" || !trap.has(found.id)) exit(found.id, null, String(request.signal))
+      if (!slow.has(found.id) && (request.signal !== "SIGTERM" || !trap.has(found.id)))
+        exit(found.id, null, String(request.signal))
       return { type: "ok" }
     }
     if (request.op === "set_metadata") {
@@ -276,6 +279,7 @@ export const fakeDaemon = Effect.fn(function* () {
     holdList,
     handoffTTL,
     trap,
+    slow,
     ops,
     requests,
     exit,

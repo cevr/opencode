@@ -130,6 +130,7 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
   const port = Option.fromNullishOr(options.port)
   const shutdown = yield* Latch.make()
   const status = yield* Status.make()
+  const ready = yield* Latch.make()
   const bound = yield* listen({ hostname, port })
   const localURLs = () => {
     const address = bound.server.address()
@@ -202,7 +203,7 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
       applicationScope,
     )
     if (lifecycle) {
-      yield* installRestartContinuity(context).pipe(Effect.provideService(Scope.Scope, applicationScope))
+      yield* installRestartContinuity(context, ready.await).pipe(Effect.provideService(Scope.Scope, applicationScope))
     }
     // Automations run from any server process (`service`, `opencode serve`, or `--standalone`); the table holds all their state.
     // Fork: the scheduler runs in the context the routes get, so a simulated server's clock (routes.ts provides it in
@@ -219,6 +220,7 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
     yield* Ref.set(machinesFlag, yield* machinesEnabled.pipe(Effect.provide(context)))
     yield* Ref.set(application, Option.some(Context.get(context, HttpRouter.HttpRouter).asHttpEffect()))
     yield* status.ready
+    yield* ready.open
     const bus = Context.get(context, Bus.Service)
     return {
       address: bound.http.address,
@@ -378,10 +380,11 @@ function unavailable(status: Status.State) {
  * never released. Claims are written when execution starts (see SessionExecution), so recovery covers
  * graceful restarts and unclean deaths alike — no shutdown hook participates.
  */
-const installRestartContinuity = Effect.fnUntraced(function* (context: Context.Context<SessionRestart.Service>) {
-  yield* Context.get(context, SessionRestart.Service).resumeSuspendedSessions.pipe(
-    Effect.provideContext(context),
-    withoutParentSpan,
-    Effect.forkScoped,
-  )
+const installRestartContinuity = Effect.fnUntraced(function* (
+  context: Context.Context<SessionRestart.Service>,
+  ready: Effect.Effect<void>,
+) {
+  yield* Context.get(context, SessionRestart.Service)
+    .resumeWhileStarting(ready)
+    .pipe(Effect.provideContext(context), withoutParentSpan, Effect.forkScoped)
 })
