@@ -1328,16 +1328,25 @@ export const layer = (options?: Options) =>
 
       const sweep = {
         resumeSuspendedSessions: Effect.gen(function* () {
-          const allPending = yield* jobs.pendingBackground
-          // Fork (RestartWake): a session told of a command by this sweep starts no turn before it is. Telling it loads
-          // its plugins and looks for the command's process, and a plugin that waited on the command writes to it
-          // meanwhile: started by that, its turn would miss the notice, which would then start a second one.
-          const letGo = yield* execution.holdStarts?.(yield* RestartWake.owners(kv, allPending)) ??
-            Effect.succeed(Effect.void)
-          // A sweep the server's end cuts lets nothing go: the bells are durable, and the next server hears them.
-          yield* Effect.addFinalizer((exit) => (Exit.hasInterrupts(exit) ? Effect.void : letGo))
-          yield* transferWakeOnRestart()
           const active = yield* execution.active
+          const allPending = yield* jobs.pendingBackground
+          // Fork (RestartWake, settled child stays settled): the sweep loads its sessions' plugins well before it is done
+          // with them, and a plugin may write to one as it loads. Until the sweep is done, that starts no turn in
+          //  - a session it may tell of a command: the turn would miss the notice, which would then start a second one;
+          //  - a session it is to recover: the turn would know neither the claim nor the job left running.
+          // A sweep cut short lets them go too (the scope's end).
+          const startHeld = yield* execution.holdStarts?.(
+            new Set([
+              ...(yield* RestartWake.owners(kv, allPending)),
+              ...[
+                ...(yield* store.listSuspended()),
+                ...allPending.flatMap(({ status, recovery }) =>
+                  status === "running" && recovery.kind === "subagent" ? [recovery.childSessionID] : [],
+                ),
+              ].filter((sessionID) => !active.has(sessionID)),
+            ]),
+          ) ?? Effect.succeed(Effect.void)
+          yield* transferWakeOnRestart()
           // Cancelled unsettled subagent children stop for good: their claim and doorbell are abandoned
           // below, so their unsettled calls must not be recovered or settled as live work first. A stale
           // cancelled row is superseded when a newer running row names the same child.
@@ -2023,7 +2032,7 @@ export const layer = (options?: Options) =>
           // Phase 4: only after Phases 1-3 complete normally, every doorbell left ringing without
           // a claim gets its drain after clearing stale bells whose work is already gone.
           state.defer = false
-          yield* letGo
+          yield* startHeld
           yield* SessionDoorbell.listRinging(db).pipe(
             Effect.flatMap((ringing) =>
               Effect.forEach(

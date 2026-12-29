@@ -3,7 +3,6 @@
 // cancelled, and wakes it, once, as the command's own end notice would have. A command that survived by handoff wakes
 // its session at its real end; one the agent killed before the restart wakes nobody.
 import { describe, expect } from "bun:test"
-import { spawn } from "node:child_process"
 import path from "path"
 import { Clock, Context, Effect, Exit, Fiber, identity, Latch, Layer, Schedule, Schema, Scope, Stream } from "effect"
 import type { ChildProcess } from "effect/process"
@@ -42,6 +41,7 @@ import { fakeDaemon } from "./fixture/persistent-pty-daemon"
 import { recordingEnvironmentLayer } from "./fixture/environment"
 import { tempGlobalLayer } from "./fixture/global"
 import { offlineModels } from "./fixture/models"
+import { started } from "./fixture/started-command"
 import { tmpdirScoped } from "./fixture/tmpdir"
 import { testEffect } from "./lib/effect"
 import { permissionLayer } from "./lib/permission"
@@ -1776,22 +1776,6 @@ describe("the notice of a cut command names the job tool", () => {
     )
 })
 
-// A command in a process group of its own, as the daemon starts one, ended with the test.
-const started = (script: string) =>
-  Effect.acquireRelease(
-    Effect.sync(() => {
-      const child = spawn("sh", ["-c", script], { detached: true, stdio: "ignore" })
-      const ended = new Promise<void>((resolve) => child.once("exit", () => resolve()))
-      return { pid: child.pid!, ended }
-    }),
-    ({ pid }) =>
-      Effect.sync(() => {
-        try {
-          process.kill(-pid, "SIGKILL")
-        } catch {}
-      }),
-  )
-
 // Law: a command no daemon knows after a restart is told as cancelled only when its process group is gone. While it is
 // alive its session is told that it still runs, by the one notice and the one turn the cancellation would have had, and
 // nothing of running it again: a server or a daemon killed outright leaves its commands running.
@@ -1986,15 +1970,64 @@ describe("a lost command and the plugin that waited on it start one turn", () =>
       yield* sessions.prompt({ sessionID: session.id, text: "run job-0" })
       yield* until(() => daemon.processes.length === 1 && daemon.waiters(daemon.processes[0]!.id) > 0)
       yield* sessions.wait(session.id)
-      // A sweep that has not yet told the session: only its hold is up.
+      // The hold alone, as of a sweep that has not yet told the session. A prompt from before it is the sweep's to start.
+      yield* sessions.prompt({ sessionID: session.id, text: "an earlier question", resume: false })
       const letGo = yield* Context.get(one, SessionExecution.Service).holdStarts!(new Set([session.id]))
       yield* sessions.synthetic({ sessionID: session.id, text: LETTER, description: "lost cell", source: "plugin" })
       yield* Effect.sleep(300)
+      expect(yield* Context.get(one, SessionExecution.Service).isActive(session.id)).toBe(false)
       expect(JSON.stringify(yield* sessions.context(session.id))).not.toContain(LETTER)
       yield* sessions.prompt({ sessionID: session.id, text: "my own question" })
       yield* until(() => answered > 0)
       yield* sessions.wait(session.id)
+      // The bell that rang meanwhile has nothing behind it by now.
+      const before = (yield* llm.requests()).length
       yield* letGo
+      yield* Effect.sleep(300)
+      expect(yield* llm.requests()).toHaveLength(before)
     }),
   )
+})
+
+// The sweep's hold is over with the sweep, however that ends.
+describe("a sweep cut short", () => {
+  const LETTER = "the cell that waited on the command was lost"
+  for (const cut of [false, true])
+    it.live(`${cut ? "by an interruption" : "by a failure"} leaves no session held`, () =>
+      Effect.gen(function* () {
+        const { llm, server, open } = yield* world
+        let answered = 0
+        yield* llm.serve((request) => {
+          if (JSON.stringify(request.messages).includes(LETTER)) answered++
+          return TestLLM.text("ok", "ok")
+        })
+        const scope = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+        const one = yield* server(scope)
+        const session = yield* open(one)
+        const sessions = Context.get(one, Session.Service)
+        const execution = Context.get(one, SessionExecution.Service)
+        const letter = sessions.synthetic({
+          sessionID: session.id,
+          text: LETTER,
+          description: "lost cell",
+          source: "plugin",
+        })
+        yield* execution.holdStarts!([session.id]).pipe(
+          Effect.andThen(letter),
+          Effect.andThen(cut ? Effect.interrupt : Effect.fail("cut short")),
+          Effect.scoped,
+          Effect.exit,
+        )
+        yield* Effect.sleep(300)
+        // The server is going: the next one hears the bell. This one is free to, if it lives on.
+        if (cut) {
+          expect(answered).toBe(0)
+          yield* execution.poke(session.id)
+        }
+        yield* until(() => answered > 0)
+        yield* sessions.wait(session.id)
+        expect(answered).toBe(1)
+      }),
+    )
 })

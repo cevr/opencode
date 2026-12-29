@@ -8,8 +8,9 @@
 // (f) idle with nothing open, (g) idle with a hand-back written but not read, (h) idle, a killed command that nothing
 // waits on: an earlier task's, or a detached one (its call says the command is not waited for).
 import { describe, expect } from "bun:test"
+import { copyFile, rm } from "node:fs/promises"
 import path from "path"
-import { eq } from "drizzle-orm"
+import { eq, sql } from "drizzle-orm"
 import { Context, Effect, Exit, Layer, Scope, Stream } from "effect"
 import { AI } from "@opencode/ai/effect"
 import { ChatCompletions } from "@opencode/ai/apis"
@@ -35,12 +36,14 @@ import { SessionRestart } from "@opencode/core/session/execution/restart"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { SessionTable } from "@opencode/core/session/sql"
 import { Shell } from "@opencode/core/shell"
+import { ID as ShellID } from "@opencode/schema/shell"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
 import { recordingEnvironmentLayer } from "./fixture/environment"
 import { tempGlobalLayer } from "./fixture/global"
 import { offlineModels } from "./fixture/models"
 import { fakeDaemon } from "./fixture/persistent-pty-daemon"
+import { started } from "./fixture/started-command"
 import { tmpdirScoped } from "./fixture/tmpdir"
 import { testEffect } from "./lib/effect"
 import { permissionLayer } from "./lib/permission"
@@ -106,10 +109,13 @@ const world = Effect.gen(function* () {
   const asked: Asked[] = []
   let restarts = 0
   let calls = 0
+  /** Sessions whose answers take a while, as a real provider's do. */
+  const slow = new Set<string>()
   yield* Context.get(llm, TestLLM.Test).serve((request) => {
     const all = JSON.stringify(request.messages)
     const last = JSON.stringify(request.messages.at(-1) ?? "")
-    asked.push({ from: /\[session:(\w+)\]/.exec(all)?.[1] ?? "unknown", last, all })
+    const from = /\[session:(\w+)\]/.exec(all)?.[1] ?? "unknown"
+    asked.push({ from, last, all })
     const child = /spawn a child to (.+?)"/.exec(last)
     if (child)
       return TestLLM.toolCall("call-" + calls++, "subagent", {
@@ -126,7 +132,10 @@ const world = Effect.gen(function* () {
         background: true,
         ...(command[2] ? { detached: true } : {}),
       })
-    return TestLLM.text("ok", "ok")
+    const answer = TestLLM.text("ok", "ok")
+    return slow.has(from)
+      ? Stream.unwrap(Effect.sleep("1 second").pipe(Effect.as(Stream.fromIterable(answer))))
+      : answer
   })
 
   const start = Effect.gen(function* () {
@@ -135,6 +144,7 @@ const world = Effect.gen(function* () {
     const context = yield* Layer.buildWithScope(
       AppNodeBuilder.build(
         LayerNode.group([
+          Database.node,
           PersistentPty.node,
           Shell.daemonNode,
           Session.node,
@@ -197,6 +207,7 @@ const world = Effect.gen(function* () {
       if (options?.handoff) expect(yield* Context.get(server.context, PersistentPty.Service).handoff()).not.toBeNull()
       yield* Scope.close(server.scope, Exit.void)
       if (!options?.handoff) {
+        for (const id of daemon.trap) daemon.exit(id, null, "SIGKILL")
         expect(daemon.processes.every((command) => command.lifecycle.status === "exited")).toBe(true)
         daemon.processes.splice(0)
       }
@@ -206,6 +217,63 @@ const world = Effect.gen(function* () {
       server = yield* start
       yield* Context.get(server.context, SessionRestart.Service).resumeSuspendedSessions
       return since
+    })
+
+  /**
+   * The server and the process daemon are killed outright, then the next server starts and sweeps: the database is as it
+   * was at that moment, with nothing of a teardown in it.
+   */
+  const crash = Effect.gen(function* () {
+    const saved = path.join(root, "crashed.db")
+    yield* Context.get(server.context, Database.Service)
+      .db.run(sql`VACUUM INTO ${saved}`)
+      .pipe(Effect.orDie)
+    yield* Scope.close(server.scope, Exit.void)
+    yield* Effect.promise(() => Promise.all(["", "-wal", "-shm"].map((end) => rm(file + end, { force: true }))))
+    yield* Effect.promise(() => copyFile(saved, file))
+    yield* Effect.promise(() => rm(saved))
+    daemon.processes.splice(0)
+    restarts++
+    const since = asked.length
+    server = yield* start
+    yield* Context.get(server.context, SessionRestart.Service).resumeSuspendedSessions
+    return since
+  })
+
+  /** From the next start on, a plugin writes `text` to the session as soon as its project's plugins load. */
+  const letter = (sessionID: Session.ID, text: string) =>
+    Effect.promise(() =>
+      Bun.write(
+        path.join(project, ".opencode/plugins/letter.ts"),
+        `export default {
+          id: "letter",
+          setup(ctx) {
+            void ctx.session.synthetic(${JSON.stringify({ sessionID, text })})
+          },
+        }`,
+      ),
+    )
+  const noLetter = Effect.promise(() => rm(path.join(project, ".opencode/plugins/letter.ts")))
+
+  /** Begins to kill the session's command, which takes its time to end. */
+  const killing = (sessionID: Session.ID) =>
+    Effect.gen(function* () {
+      const command = daemon.processes[0]!
+      daemon.trap.add(command.id)
+      const session = yield* server.sessions.get(sessionID)
+      yield* Shell.Service.use((shell) => shell.kill(ShellID.make(String(command.pipe!.metadata.id)))).pipe(
+        Effect.provide(Context.get(server.context, LocationServiceMap.Service).get(session.location)),
+        Effect.forkIn(server.scope),
+      )
+      yield* until("the kill is sent", () => command.pipe!.metadata.stopReason !== undefined)
+    })
+
+  /** The session is in a turn that does not end before the restart. */
+  const hold = (sessionID: Session.ID) =>
+    Effect.gen(function* () {
+      const since = asked.length
+      yield* server.sessions.synthetic({ sessionID, text: "hold the turn" })
+      yield* until("the turn is held", () => asked.length > since)
     })
 
   /** Requests per session since `since`, once `busy` (if any) went on and nothing more came for a while. */
@@ -273,6 +341,12 @@ const world = Effect.gen(function* () {
     turn,
     midTurn,
     restart,
+    crash,
+    letter,
+    noLetter,
+    killing,
+    hold,
+    slow,
     counts,
     from,
     notices,
@@ -429,6 +503,82 @@ describe("a server restart starts turns only where work is open", () => {
       expect(yield* counts(again, ["child", "parent"])).toEqual({ child: 0, parent: 0 })
     }),
   )
+
+  // Law 3, state (d), then law 1 for the child that reported. The sweep loads the project's plugins to word the notice of
+  // the cut command, and one of them writes to the child then, before the sweep has come to the child: that is part of
+  // the child's one turn, whose report settles the job the restart found.
+  for (const how of ["service restart", "crash"] as const)
+    for (const cell of ["waited on its command", "was killing its command", "was in its turn"] as const)
+      it.live(`starts a child that reported after a ${how} no more at the next: it ${cell}`, () =>
+        Effect.gen(function* () {
+          const w = yield* world
+          const { parent, child } = yield* w.parentOf("start job-1")
+          yield* until("the command runs", () => w.daemon.processes.length === 1)
+          yield* w.wait(child)
+          yield* w.wait(parent)
+          if (cell === "was killing its command") yield* w.killing(child)
+          if (cell === "was in its turn") yield* w.hold(child)
+          yield* w.letter(child, "the cell was lost")
+          w.slow.add("child")
+
+          const since = yield* how === "crash" ? w.crash : w.restart()
+          yield* until("the parent hears its child", () => w.from("parent", since).length > 0)
+          const first = yield* w.counts(since, ["child", "parent"])
+          const turn = w.from("child", since)[0]!.all
+          yield* w.noLetter
+          const later: Record<string, number>[] = []
+          for (const _ of [0, 1]) {
+            const again = yield* w.restart()
+            yield* Effect.sleep(1_000)
+            later.push(yield* w.counts(again, ["child", "parent"]))
+          }
+          expect({ first, later }).toEqual({
+            first: { child: 1, parent: 1 },
+            later: [
+              { child: 0, parent: 0 },
+              { child: 0, parent: 0 },
+            ],
+          })
+          expect(yield* w.reports(parent)).toHaveLength(1)
+          expect(turn.includes("The server restarted while you were working")).toBe(true)
+          expect(turn.includes("the cell was lost")).toBe(true)
+          expect(turn.includes("Command cancelled because the server restarted")).toBe(true)
+        }),
+      )
+
+  // Laws 1, 3 and 5 for a subagent that is both told of its command and recovered: the command outlived its server and
+  // daemon, and the letter of the plugin that waited on it comes while the sweep has done neither yet.
+  for (const how of ["service restart", "crash"] as const)
+    it.live(`gives an owing subagent whose command outlives a ${how} one turn with notice and letter, then none`, () =>
+      Effect.gen(function* () {
+        const w = yield* world
+        const command = yield* started("exec sleep 60")
+        w.daemon.born.pid = command.pid
+        const { parent, child } = yield* w.parentOf("start job-1")
+        yield* until("the command runs", () => w.daemon.processes.length === 1)
+        yield* w.wait(child)
+        yield* w.wait(parent)
+        expect(yield* w.reports(parent)).toEqual([])
+        yield* w.letter(child, "the cell was lost")
+        w.slow.add("child")
+
+        const since = yield* how === "crash" ? w.crash : w.restart()
+        yield* until("the parent hears its child", () => w.from("parent", since).length > 0)
+        const first = yield* w.counts(since, ["child", "parent"])
+        const turn = w.from("child", since)[0]!.all
+        yield* w.noLetter
+        const again = yield* w.restart()
+        yield* Effect.sleep(1_000)
+        expect({ first, second: yield* w.counts(again, ["child", "parent"]) }).toEqual({
+          first: { child: 1, parent: 1 },
+          second: { child: 0, parent: 0 },
+        })
+        expect(turn.includes("the cell was lost")).toBe(true)
+        expect(turn.includes(`still running under pid ${command.pid} `)).toBe(true)
+        expect(yield* w.reports(parent)).toHaveLength(1)
+        expect(yield* w.notices(child, "job-1")).toHaveLength(1)
+      }),
+    )
 
   // Law 4, state (b).
   it.live("goes on with a cut subagent, whose report starts one turn in its idle parent", () =>
