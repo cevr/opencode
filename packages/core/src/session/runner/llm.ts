@@ -57,6 +57,7 @@ import { PluginHooks } from "../../plugin/hooks.js"
 import { createStreamEventPublisher } from "./publish-stream-event.js"
 import { Money } from "@opencode/schema/money"
 import { StepReads } from "../../step-reads.js"
+import { SessionSide } from "../side.js"
 
 const MAX_MEDIA_RECOVERIES = 4
 
@@ -938,6 +939,7 @@ const layer = Layer.effect(
           initial: loaded.initial,
           messages: loaded.messages,
           attachmentPaths: loaded.attachmentPaths,
+          ...(loaded.added ? { added: { tools: loaded.added, at: SessionSide.ownStart(loaded.messages) } } : {}),
         })
         const prepared = yield* context.request
           .primary({
@@ -945,6 +947,7 @@ const layer = Layer.effect(
             agent: loaded.agent.id,
             model: loaded.model,
             tools: loaded.tools,
+            added: loaded.added,
             system: transcript.system,
             messages: stepLimitReached
               ? [

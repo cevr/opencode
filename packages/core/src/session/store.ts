@@ -18,6 +18,7 @@ import { fromRow } from "./info.js"
 import { SessionReads } from "./reads.js"
 import { StepReads } from "../step-reads.js"
 import { SessionOutline } from "./outline.js"
+import { SessionSide } from "./side.js"
 import { LiveText } from "./runner/live-text.js"
 import { LiveToolMetadata } from "./runner/live-tool-metadata.js"
 import { SessionStepRoute } from "./step-route.js"
@@ -75,6 +76,8 @@ export type OutlineInput = {
 
 export interface Interface {
   readonly get: (sessionID: Session.ID) => Effect.Effect<Session.Info | undefined>
+  readonly listSides: (sessionID: Session.ID) => Effect.Effect<Session.Info[]>
+  readonly sideParent: (sessionID: Session.ID) => Effect.Effect<Session.ID | undefined>
   readonly list: (input?: ListInput) => Effect.Effect<Session.Info[]>
   /**
    * Every Session under one, in a single read: breadth-first, and each parent's children newest
@@ -203,6 +206,35 @@ const layer = Layer.effect(
               Effect.map((row) => (row ? fromRow(row) : undefined)),
             ),
         ),
+      listSides: Effect.fnUntraced(function* (sessionID) {
+        const rows = yield* db
+          .select()
+          .from(SessionTable)
+          .where(
+            and(
+              eq(SessionTable.fork_session_id, sessionID),
+              sql`json_type(${SessionTable.metadata}, ${SessionSide.METADATA_PATH}) = 'true'`,
+            ),
+          )
+          .orderBy(desc(SessionTable.time_updated), desc(SessionTable.id))
+          .all()
+          .pipe(Effect.orDie)
+        return rows.map(fromRow)
+      }),
+      sideParent: Effect.fnUntraced(function* (sessionID) {
+        const row = yield* db
+          .select({ parent: SessionTable.fork_session_id })
+          .from(SessionTable)
+          .where(
+            and(
+              eq(SessionTable.id, sessionID),
+              sql`json_type(${SessionTable.metadata}, ${SessionSide.METADATA_PATH}) = 'true'`,
+            ),
+          )
+          .get()
+          .pipe(Effect.orDie)
+        return row?.parent ?? undefined
+      }),
       list: Effect.fn("SessionStore.list")(function* (input = {}) {
         const direction = input.anchor?.direction ?? "next"
         const requestedOrder = input.order ?? "desc"

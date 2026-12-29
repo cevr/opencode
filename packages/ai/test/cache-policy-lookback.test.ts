@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { ai, Message, ToolCallPart, ToolResultPart } from "../src/effect.js"
 import { applyCachePolicy, gatewayCache } from "../src/cache-policy.js"
 import { anthropic } from "../src/providers/anthropic.js"
-import type { LLMRequest } from "../src/schema/messages.js"
+import type { TextRequest } from "../src/schema/messages.js"
 import { languageModel } from "./lib/model.js"
 
 /** How many content blocks back from a breakpoint Anthropic looks for an earlier cache entry. */
@@ -58,15 +58,15 @@ const request = (messages: ReadonlyArray<Message>, systems = 2) =>
     messages: [...messages],
   })
 
-const blocks = (applied: LLMRequest) => applied.messages.flatMap((message) => message.content)
+const blocks = (applied: TextRequest) => applied.messages.flatMap((message) => message.content)
 
 const letters = (length: number) => Array.from({ length }, (_, index) => Message.user(`letter ${index}`))
 
 /** The block positions of the conversation's breakpoints. */
-const marked = (applied: LLMRequest) =>
+const marked = (applied: TextRequest) =>
   blocks(applied).flatMap((part, index) => ("cache" in part && part.cache !== undefined ? [index] : []))
 
-const count = (applied: LLMRequest) =>
+const count = (applied: TextRequest) =>
   applied.tools.filter((tool) => tool.type === "tool" && tool.cache !== undefined).length +
   applied.system.filter((part) => part.cache !== undefined).length +
   marked(applied).length

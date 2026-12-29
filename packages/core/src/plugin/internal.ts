@@ -55,6 +55,7 @@ import { KV } from "../kv.js"
 import { Location } from "../location.js"
 import { Machines } from "../machine/machines.js"
 import { ModelsDev } from "../models-dev.js"
+import { ModelResolver } from "../model-resolver.js"
 import { Mcp } from "../mcp/index.js"
 import { Npm } from "@opencode/util/npm"
 import { Permission } from "../permission.js"
@@ -91,6 +92,7 @@ import { McpEventTools } from "../tool/plugin/mcp-events.js"
 import { McpResourceTools } from "../tool/plugin/mcp-resource.js"
 import { OpenCodeTools } from "../tool/plugin/opencode.js"
 import { QuestionTool } from "../tool/plugin/question.js"
+import { HandoffTool } from "../tool/plugin/handoff.js"
 import { ReadTool } from "../tool/plugin/read.js"
 import { ArtifactTools } from "../tool/plugin/artifact.js"
 import { AutomationTools } from "../tool/plugin/automation.js"
@@ -156,6 +158,7 @@ const nodes = [
   CodeModeRepl.node,
   Provider.node,
   Model.node,
+  ModelResolver.node,
   Command.node,
   Config.node,
   Credential.node,
@@ -258,6 +261,7 @@ const pre = [
   McpEventTools.Plugin,
   McpResourceTools.Plugin,
   QuestionTool.Plugin,
+  HandoffTool.Plugin,
   ReadTool.Plugin,
   ArtifactTools.Plugin,
   AutomationTools.Plugin,

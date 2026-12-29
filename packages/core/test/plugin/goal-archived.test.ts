@@ -3,9 +3,9 @@
 // The plugin is told, pauses the goal once, and does not retry in a loop. The harness is goal.test.ts's.
 import { describe, expect } from "bun:test"
 import { Effect, Layer, Option, Schema } from "effect"
-import { type LLMRequest } from "@opencode/ai/effect"
+import { type TextRequest } from "@opencode/ai/effect"
 import { ChatCompletions } from "@opencode/ai/apis"
-import { TestLLM } from "@opencode/ai/testing"
+import { TestLLM } from "../../../ai/test/lib/testing"
 import { languageModel } from "../../../ai/test/lib/model"
 import { Agent } from "@opencode/core/agent"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
@@ -130,7 +130,7 @@ function reviewer(...replies: ReadonlyArray<string>) {
   const asked = { count: 0 }
   return {
     asked: () => asked.count,
-    respond: (request: LLMRequest) => {
+    respond: (request: TextRequest) => {
       if (!isReview(request)) return TestLLM.text("Working on it", "work")
       asked.count++
       return TestLLM.text(queue.shift() ?? '{"verdict":"done","reason":"Out of script."}', `review-${asked.count}`)
@@ -138,11 +138,11 @@ function reviewer(...replies: ReadonlyArray<string>) {
   }
 }
 
-function isReview(request: LLMRequest) {
+function isReview(request: TextRequest) {
   return JSON.stringify(request.messages.at(-1)).includes(REVIEW_MARKER)
 }
 
-function serve(respond: (request: LLMRequest) => TestLLM.Response) {
+function serve(respond: (request: TextRequest) => TestLLM.Response) {
   return TestLLM.Test.use((llm) => llm.serve(respond))
 }
 

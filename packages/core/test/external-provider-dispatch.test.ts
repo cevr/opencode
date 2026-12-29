@@ -3,7 +3,7 @@ import { AI } from "@opencode/ai/effect"
 import { ChatCompletions, Messages } from "@opencode/ai/apis"
 // The bare Responses API, without the stateless options the openai provider adds; @opencode/ai exposes it to no package.
 import { OpenAIResponses } from "../../ai/src/protocols/openai-responses.js"
-import { TestLLM } from "@opencode/ai/testing"
+import { TestLLM } from "../../ai/test/lib/testing"
 import { languageModel } from "../../ai/test/lib/model"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"

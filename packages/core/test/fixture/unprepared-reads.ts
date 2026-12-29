@@ -6,6 +6,7 @@ import { KVTable } from "@opencode/core/kv/sql"
 import { ProjectTable } from "@opencode/core/project/sql"
 import { SessionHistory } from "@opencode/core/session/history"
 import { fromRow } from "@opencode/core/session/info"
+import { SessionSide } from "@opencode/core/session/side"
 import { SessionMessageTable, SessionPartTable, SessionTable } from "@opencode/core/session/sql"
 import type { SessionStore } from "@opencode/core/session/store"
 import type { Session } from "@opencode/schema/session"
@@ -56,7 +57,9 @@ export const sessionList = Effect.fnUntraced(function* (db: DB, input: SessionSt
   const requestedOrder = input.order ?? "desc"
   const order = direction === "previous" ? (requestedOrder === "asc" ? "desc" : "asc") : requestedOrder
   const sortColumn = SessionTable.time_updated
-  const conditions: SQL[] = []
+  const conditions: SQL[] = [
+    sql`(${SessionTable.fork_session_id} IS NULL OR ${SessionTable.metadata} IS NULL OR json_type(${SessionTable.metadata}, ${SessionSide.METADATA_PATH}) IS NOT 'true')`,
+  ]
   if ("directory" in input) conditions.push(eq(SessionTable.directory, input.directory))
   if (input.workspaceID) conditions.push(eq(SessionTable.workspace_id, input.workspaceID))
   if ("project" in input) conditions.push(eq(SessionTable.project_id, input.project))
@@ -91,7 +94,7 @@ export const sessionList = Effect.fnUntraced(function* (db: DB, input: SessionSt
   const query = db
     .select()
     .from(SessionTable)
-    .where(conditions.length > 0 ? and(...conditions) : undefined)
+    .where(and(...conditions))
     .orderBy(
       order === "asc" ? asc(sortColumn) : desc(sortColumn),
       order === "asc" ? asc(SessionTable.id) : desc(SessionTable.id),

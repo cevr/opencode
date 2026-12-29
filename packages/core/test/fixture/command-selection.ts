@@ -6,7 +6,7 @@ import path from "node:path"
 import { Effect, Layer } from "effect"
 import { ChatCompletions } from "@opencode/ai/apis"
 
-import { TestLLM } from "@opencode/ai/testing"
+import { TestLLM } from "../../../ai/test/lib/testing"
 import { languageModel } from "../../../ai/test/lib/model"
 import { Agent } from "@opencode/core/agent"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"

@@ -70,7 +70,6 @@ const description = (shell?: string, codeMode = false) =>
     "Quote file paths containing spaces or special characters.",
     "Prefer dedicated tools over shell commands when possible.",
     "When output is large, the full result is saved to a file and a truncated preview is returned.",
-    "Rely on automatic truncation unless filtering the output is more useful.",
     "A command that ends in the foreground returns its handle already exited, with its output.",
     // Code Mode commands run until they exit, as upstream's: only the script's own timeout moves it, with the command, to the background.
     codeMode

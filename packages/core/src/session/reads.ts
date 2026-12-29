@@ -3,6 +3,7 @@ export * as SessionReads from "./reads.js"
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, or, sql, type SQL } from "drizzle-orm"
 import { PreparedRead } from "../database/prepared-read.js"
 import { ProjectTable } from "../project/sql.js"
+import { SessionSide } from "./side.js"
 import { SessionMessageTable, SessionPartTable, SessionTable } from "./sql.js"
 
 /** Fork (reads prepare once): the Session store's frequent reads, each built once per database and shape. */
@@ -37,7 +38,10 @@ export const list = PreparedRead.define((db, shape: ListShape) => {
   const path = sql.param(sql.placeholder("subpath"), SessionTable.path)
   const anchorTime = sql.placeholder("anchorTime")
   const anchorID = sql.placeholder("anchorID")
-  const conditions: SQL[] = []
+  // Only forks can be side threads, so short-circuit before inspecting metadata JSON.
+  const conditions: SQL[] = [
+    sql`(${SessionTable.fork_session_id} IS NULL OR ${SessionTable.metadata} IS NULL OR json_type(${SessionTable.metadata}, ${SessionSide.METADATA_PATH}) IS NOT 'true')`,
+  ]
   if (shape.directory) conditions.push(eq(SessionTable.directory, directory))
   if (shape.workspace) conditions.push(eq(SessionTable.workspace_id, sql.placeholder("workspaceID")))
   if (shape.project) conditions.push(eq(SessionTable.project_id, sql.placeholder("project")))
@@ -74,7 +78,7 @@ export const list = PreparedRead.define((db, shape: ListShape) => {
   const query = db
     .select()
     .from(SessionTable)
-    .where(conditions.length > 0 ? and(...conditions) : undefined)
+    .where(and(...conditions))
     .orderBy(
       shape.order === "asc" ? asc(sortColumn) : desc(sortColumn),
       shape.order === "asc" ? asc(SessionTable.id) : desc(SessionTable.id),

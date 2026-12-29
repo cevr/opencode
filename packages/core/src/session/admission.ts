@@ -68,6 +68,12 @@ export const Sources = {
     keeps: false,
     why: "an image or video generation's result",
   },
+  side: {
+    keeps: true,
+    why:
+      "a /btw side thread's input: the notice and first question of the thread just created, and the message its " +
+      "handoff tool sends the main session, whose refusal the tool reports to the thread",
+  },
   subagent: {
     keeps: false,
     why: "a subagent's report to its parent (live and at restart)",
