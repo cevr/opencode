@@ -20,6 +20,7 @@ EXTENDS Naturals
 
 CONSTANTS
   MaxRestarts,
+  HoldStarts,   \* no doorbell starts a session the sweep is still to recover (SessionExecution holdStarts)
   WakeKilled,   \* "open": a killed command rings its session only when awaited. "every": always. "never": never.
   WakeEnded,    \* the same, for a command the sweep finds ended by itself: "open" or "every"
   FoundUntil,   \* a watched command's end is one the restart found, so it rings only when awaited, up to: "ready" (the server
@@ -49,14 +50,16 @@ VARIABLES
   noticed,    \* this sweep dealt with the notice of a command it found over (memory)
   watched,    \* this server watches the command (memory: gone with the server)
   owed,       \* p waits for w's report
+  job,        \* the job row of w's report is still running: the next sweep takes w as one that owes it
+  adopted,    \* this server runs that job, so w's report settles it (memory)
   report,     \* "none", "row" (written, not delivered) or "sent"
   handback,   \* "none", "coming" (w's own child still works), "row" or "sent"
   alarm,
   prompted,   \* sessions the user has prompted
   untrue      \* a command was told as cancelled while it was alive
 
-vars == <<server, restarts, turn, bell, inbox, told, starts, idleTurn, cmd, row, awaited, noticed, watched, owed,
-          report, handback, alarm, prompted, untrue>>
+vars == <<server, restarts, turn, bell, inbox, told, starts, idleTurn, cmd, row, awaited, noticed, watched, owed, job,
+          adopted, report, handback, alarm, prompted, untrue>>
 Sessions == {"w", "p"}
 Serving == server \in {"swept", "up"}
 Early == {"endedSweep", "endedSwept"}
@@ -74,7 +77,7 @@ Init ==
   /\ awaited \in BOOLEAN /\ (awaited => cmd = "live")
   \* An idle child still owes its report only while something it waits on runs.
   /\ owed \in BOOLEAN /\ (owed => turn["w"] = "running" \/ awaited)
-  /\ report = "none"
+  /\ report = "none" /\ job = owed /\ adopted = owed
   /\ handback \in {"none", "coming"}
   /\ alarm \in BOOLEAN
   /\ prompted = {} /\ untrue = FALSE
@@ -90,7 +93,7 @@ Restart ==
   /\ server # "down" /\ restarts < MaxRestarts
   /\ server' = "down" /\ restarts' = restarts + 1
   /\ turn' = [s \in Sessions |-> IF turn[s] = "running" THEN "cut" ELSE turn[s]]
-  /\ watched' = FALSE /\ noticed' = FALSE
+  /\ watched' = FALSE /\ noticed' = FALSE /\ adopted' = FALSE
   \* A finished stop whose server died before it told is one more stopped command.
   /\ cmd' \in (CASE cmd = "live" -> {"live", "killed", "astray"}
                  [] cmd = "astray" -> {"astray", "killed"}
@@ -98,50 +101,51 @@ Restart ==
                  [] cmd \in Early /\ row -> {"ended"}
                  [] cmd = "finished" /\ row -> {"stopped"}
                  [] OTHER -> {cmd})
-  /\ UNCHANGED <<bell, inbox, told, starts, idleTurn, row, awaited, owed, report, handback, alarm, prompted, untrue>>
+  /\ UNCHANGED <<job, bell, inbox, told, starts, idleTurn, row, awaited, owed, report, handback, alarm, prompted,
+                 untrue>>
 
 \* A command no daemon knows dies unseen: no server will ever hold its end.
 AstrayEnds ==
   /\ cmd = "astray" /\ cmd' = "killed"
-  /\ UNCHANGED <<noticed, server, restarts, turn, bell, inbox, told, starts, idleTurn, row, awaited, watched, owed,
-                 report, handback, alarm, prompted, untrue>>
+  /\ UNCHANGED <<job, adopted, noticed, server, restarts, turn, bell, inbox, told, starts, idleTurn, row, awaited,
+                 watched, owed, report, handback, alarm, prompted, untrue>>
 
 CommandEnds ==
   /\ cmd = "live"
   /\ cmd' = (IF watched /\ server = "sweep" THEN "endedSweep"
              ELSE IF watched /\ server = "swept" THEN "endedSwept" ELSE "ended")
-  /\ UNCHANGED <<noticed, server, restarts, turn, bell, inbox, told, starts, idleTurn, row, awaited, watched, owed,
-                 report, handback, alarm, prompted, untrue>>
+  /\ UNCHANGED <<job, adopted, noticed, server, restarts, turn, bell, inbox, told, starts, idleTurn, row, awaited,
+                 watched, owed, report, handback, alarm, prompted, untrue>>
 
 \* The session's own turn stops a command; a stopped command is waited on by nobody.
 StopCommand ==
   /\ Serving /\ turn["w"] = "running" /\ cmd = "live" /\ ~awaited /\ cmd' \in {"stopped", "stopping"}
-  /\ UNCHANGED <<noticed, server, restarts, turn, bell, inbox, told, starts, idleTurn, row, awaited, watched, owed,
-                 report, handback, alarm, prompted, untrue>>
+  /\ UNCHANGED <<job, adopted, noticed, server, restarts, turn, bell, inbox, told, starts, idleTurn, row, awaited,
+                 watched, owed, report, handback, alarm, prompted, untrue>>
 
 \* A command that ignored the stop dies of its second signal, in the server that sent the stop or in a later one.
 StopEnds ==
   /\ \/ cmd = "stopping" /\ cmd' = "stopped"
      \/ cmd = "carried" /\ server # "down" /\ cmd' = "finished"
-  /\ UNCHANGED <<noticed, server, restarts, turn, bell, inbox, told, starts, idleTurn, row, awaited, watched, owed,
-                 report, handback, alarm, prompted, untrue>>
+  /\ UNCHANGED <<job, adopted, noticed, server, restarts, turn, bell, inbox, told, starts, idleTurn, row, awaited,
+                 watched, owed, report, handback, alarm, prompted, untrue>>
 
 HandbackWritten ==
   /\ handback = "coming" /\ handback' = "row"
-  /\ UNCHANGED <<noticed, server, restarts, turn, bell, inbox, told, starts, idleTurn, cmd, row, awaited, watched,
-                 owed, report, alarm, prompted, untrue>>
+  /\ UNCHANGED <<job, adopted, noticed, server, restarts, turn, bell, inbox, told, starts, idleTurn, cmd, row, awaited,
+                 watched, owed, report, alarm, prompted, untrue>>
 
 Prompt(s) ==
   /\ server = "up" /\ s \notin prompted
   /\ prompted' = prompted \cup {s} /\ Admit(s, "prompt") /\ Ring(s)
-  /\ UNCHANGED <<noticed, server, restarts, turn, told, starts, idleTurn, cmd, row, awaited, watched, owed, report,
-                 handback, alarm, untrue>>
+  /\ UNCHANGED <<job, adopted, noticed, server, restarts, turn, told, starts, idleTurn, cmd, row, awaited, watched,
+                 owed, report, handback, alarm, untrue>>
 
 \* ---- the boot --------------------------------------------------------------------------------------------------
 Boot ==
   /\ server = "down" /\ server' = "sweep"
-  /\ UNCHANGED <<noticed, restarts, turn, bell, inbox, told, starts, idleTurn, cmd, row, awaited, watched, owed,
-                 report, handback, alarm, prompted, untrue>>
+  /\ UNCHANGED <<job, adopted, noticed, restarts, turn, bell, inbox, told, starts, idleTurn, cmd, row, awaited, watched,
+                 owed, report, handback, alarm, prompted, untrue>>
 
 \* The killed command's notice goes to the inbox and rings only as WakeKilled says; its row settles in a later write.
 \* One still alive is told so by the same notice (one ID), with the same ring; as cancelled only when ~TellAlive.
@@ -153,8 +157,8 @@ TellKilled ==
          rings == WakeKilled = "every" \/ (WakeKilled = "open" /\ awaited)
      IN /\ IF (known /\ OneId) \/ (~KeepNotice /\ ~awaited) THEN UNCHANGED inbox ELSE Admit("w", "kill")
         /\ IF rings THEN Ring("w") ELSE UNCHANGED bell
-  /\ UNCHANGED <<server, restarts, turn, told, starts, idleTurn, cmd, row, awaited, watched, owed, report, handback,
-                 alarm, prompted>>
+  /\ UNCHANGED <<job, adopted, server, restarts, turn, told, starts, idleTurn, cmd, row, awaited, watched, owed, report,
+                 handback, alarm, prompted>>
 
 \* A command that ended by itself while no server watched it: its real end goes to the inbox, and rings only as
 \* WakeEnded says.
@@ -163,8 +167,8 @@ TellOver ==
   /\ ~noticed /\ noticed' = TRUE
   /\ IF inbox["w"]["over"] + told["w"]["over"] > 0 /\ OneId THEN UNCHANGED inbox ELSE Admit("w", "over")
   /\ IF WakeEnded = "every" \/ awaited THEN Ring("w") ELSE UNCHANGED bell
-  /\ UNCHANGED <<server, restarts, turn, told, starts, idleTurn, cmd, row, awaited, watched, owed, report, handback,
-                 alarm, prompted, untrue>>
+  /\ UNCHANGED <<job, adopted, server, restarts, turn, told, starts, idleTurn, cmd, row, awaited, watched, owed, report,
+                 handback, alarm, prompted, untrue>>
 
 \* A command its session stopped: its row is closed and nobody is told.
 DropStopped ==
@@ -173,40 +177,50 @@ DropStopped ==
   /\ IF TellStopped /\ inbox["w"]["stop"] + told["w"]["stop"] = 0
      THEN Admit("w", "stop") /\ (IF WakeEnded = "every" THEN Ring("w") ELSE UNCHANGED bell)
      ELSE UNCHANGED <<inbox, bell>>
-  /\ UNCHANGED <<server, restarts, turn, told, starts, idleTurn, cmd, row, awaited, watched, owed, report, handback,
-                 alarm, prompted, untrue>>
+  /\ UNCHANGED <<job, adopted, server, restarts, turn, told, starts, idleTurn, cmd, row, awaited, watched, owed, report,
+                 handback, alarm, prompted, untrue>>
 
 SettleRow ==
   /\ server = "sweep" /\ cmd \in {"killed", "astray", "ended", "stopped"} /\ row
   /\ noticed /\ row' = FALSE
-  /\ UNCHANGED <<noticed, server, restarts, turn, bell, inbox, told, starts, idleTurn, cmd, awaited, watched, owed,
-                 report, handback, alarm, prompted, untrue>>
+  /\ UNCHANGED <<job, adopted, noticed, server, restarts, turn, bell, inbox, told, starts, idleTurn, cmd, awaited,
+                 watched, owed, report, handback, alarm, prompted, untrue>>
 
 \* A command that lives is watched again; nothing is rung for it here.
 Watch ==
   /\ Rewatch /\ server = "sweep" /\ row /\ ~watched /\ cmd \in {"live", "carried"}
   /\ watched' = TRUE
-  /\ UNCHANGED <<noticed, server, restarts, turn, bell, inbox, told, starts, idleTurn, cmd, row, awaited, owed,
-                 report, handback, alarm, prompted, untrue>>
+  /\ UNCHANGED <<job, adopted, noticed, server, restarts, turn, bell, inbox, told, starts, idleTurn, cmd, row, awaited,
+                 owed, report, handback, alarm, prompted, untrue>>
 
 \* A cut turn goes on as the same turn, once its command is told or watched.
 Swept == row => (cmd \in {"live", "ended", "carried", "finished"} \cup Early /\ (watched \/ ~Rewatch))
 Resume(s) ==
   /\ server = "sweep" /\ Swept /\ turn[s] = "cut"
   /\ turn' = [turn EXCEPT ![s] = "running"]
-  /\ UNCHANGED <<noticed, server, restarts, bell, inbox, told, starts, idleTurn, cmd, row, awaited, watched, owed,
+  /\ adopted' = (adopted \/ (s = "w" /\ job))
+  /\ UNCHANGED <<job, noticed, server, restarts, bell, inbox, told, starts, idleTurn, cmd, row, awaited, watched, owed,
+                 report, handback, alarm, prompted, untrue>>
+
+\* An idle child whose job row still runs is taken up as one that owes its report. With the report given it would be a
+\* turn for nothing. One already in a turn is left to that turn.
+Adopt ==
+  /\ server = "sweep" /\ Swept /\ job /\ ~adopted /\ turn["w"] = "idle"
+  /\ adopted' = TRUE /\ idleTurn' = (idleTurn \/ ~owed)
+  /\ UNCHANGED <<job, noticed, server, restarts, turn, bell, inbox, told, starts, cmd, row, awaited, watched, owed,
                  report, handback, alarm, prompted, untrue>>
 
 Up ==
   /\ server = "sweep" /\ Swept /\ \A s \in Sessions : turn[s] # "cut"
+  /\ job => adopted \/ turn["w"] = "running"
   /\ server' = "swept"
-  /\ UNCHANGED <<noticed, restarts, turn, bell, inbox, told, starts, idleTurn, cmd, row, awaited, watched, owed,
-                 report, handback, alarm, prompted, untrue>>
+  /\ UNCHANGED <<job, adopted, noticed, restarts, turn, bell, inbox, told, starts, idleTurn, cmd, row, awaited, watched,
+                 owed, report, handback, alarm, prompted, untrue>>
 
 Ready ==
   /\ server = "swept" /\ server' = "up"
-  /\ UNCHANGED <<noticed, restarts, turn, bell, inbox, told, starts, idleTurn, cmd, row, awaited, watched, owed,
-                 report, handback, alarm, prompted, untrue>>
+  /\ UNCHANGED <<job, adopted, noticed, restarts, turn, bell, inbox, told, starts, idleTurn, cmd, row, awaited, watched,
+                 owed, report, handback, alarm, prompted, untrue>>
 
 \* A watched command that ended before the server was ready: its real end goes to the inbox, and rings only when awaited
 \* or when FoundUntil leaves it out.
@@ -214,47 +228,47 @@ TellEarly ==
   /\ server # "down" /\ watched /\ row /\ cmd \in Early
   /\ Admit("w", "early") /\ row' = FALSE
   /\ IF awaited \/ FoundUntil = "watch" \/ (FoundUntil = "sweep" /\ cmd = "endedSwept") THEN Ring("w") ELSE UNCHANGED bell
-  /\ UNCHANGED <<noticed, server, restarts, turn, told, starts, idleTurn, cmd, awaited, watched, owed, report,
-                 handback, alarm, prompted, untrue>>
+  /\ UNCHANGED <<job, adopted, noticed, server, restarts, turn, told, starts, idleTurn, cmd, awaited, watched, owed,
+                 report, handback, alarm, prompted, untrue>>
 
 \* A stop from before the restart, finished here at any time.
 TellFinished ==
   /\ server # "down" /\ row /\ cmd = "finished"
   /\ Admit("w", "finish") /\ row' = FALSE
   /\ IF awaited \/ WakeFinished = "every" THEN Ring("w") ELSE UNCHANGED bell
-  /\ UNCHANGED <<noticed, server, restarts, turn, told, starts, idleTurn, cmd, awaited, watched, owed, report,
-                 handback, alarm, prompted, untrue>>
+  /\ UNCHANGED <<job, adopted, noticed, server, restarts, turn, told, starts, idleTurn, cmd, awaited, watched, owed,
+                 report, handback, alarm, prompted, untrue>>
 
 \* ---- a running server ------------------------------------------------------------------------------------------
 TellEnd ==
   /\ Serving /\ watched /\ row /\ cmd = "ended"
   /\ Admit("w", "end") /\ Ring("w") /\ row' = FALSE
-  /\ UNCHANGED <<noticed, server, restarts, turn, told, starts, idleTurn, cmd, awaited, watched, owed, report,
-                 handback, alarm, prompted, untrue>>
+  /\ UNCHANGED <<job, adopted, noticed, server, restarts, turn, told, starts, idleTurn, cmd, awaited, watched, owed,
+                 report, handback, alarm, prompted, untrue>>
 
 \* The server that stopped the command closes its row with the stop's own answer.
 SettleStopped ==
   /\ Serving /\ row /\ cmd = "stopped" /\ row' = FALSE
-  /\ UNCHANGED <<noticed, server, restarts, turn, bell, inbox, told, starts, idleTurn, cmd, awaited, watched, owed,
-                 report, handback, alarm, prompted, untrue>>
+  /\ UNCHANGED <<job, adopted, noticed, server, restarts, turn, bell, inbox, told, starts, idleTurn, cmd, awaited,
+                 watched, owed, report, handback, alarm, prompted, untrue>>
 
 AlarmFires ==
   /\ Serving /\ alarm /\ alarm' = FALSE
   /\ Admit("w", "alarm") /\ Ring("w")
-  /\ UNCHANGED <<noticed, server, restarts, turn, told, starts, idleTurn, cmd, row, awaited, watched, owed, report,
-                 handback, prompted, untrue>>
+  /\ UNCHANGED <<job, adopted, noticed, server, restarts, turn, told, starts, idleTurn, cmd, row, awaited, watched,
+                 owed, report, handback, prompted, untrue>>
 
 DeliverHandback ==
   /\ server # "down" /\ handback = "row" /\ handback' = "sent"
   /\ Admit("w", "handback") /\ Ring("w")
-  /\ UNCHANGED <<noticed, server, restarts, turn, told, starts, idleTurn, cmd, row, awaited, watched, owed, report,
-                 alarm, prompted, untrue>>
+  /\ UNCHANGED <<job, adopted, noticed, server, restarts, turn, told, starts, idleTurn, cmd, row, awaited, watched,
+                 owed, report, alarm, prompted, untrue>>
 
 DeliverReport ==
   /\ server # "down" /\ report = "row" /\ report' = "sent"
   /\ Admit("p", "report") /\ Ring("p")
-  /\ UNCHANGED <<noticed, server, restarts, turn, told, starts, idleTurn, cmd, row, awaited, watched, owed, handback,
-                 alarm, prompted, untrue>>
+  /\ UNCHANGED <<job, adopted, noticed, server, restarts, turn, told, starts, idleTurn, cmd, row, awaited, watched,
+                 owed, handback, alarm, prompted, untrue>>
 
 \* A turn takes everything unread, a quiet notice too: the next turn tells it, whoever started that turn.
 Read(s) ==
@@ -263,20 +277,21 @@ Read(s) ==
   /\ bell' = [bell EXCEPT ![s] = FALSE]
 
 StartTurn(s) ==
-  /\ Serving /\ turn[s] = "idle" /\ bell[s]
+  /\ (Serving \/ (~HoldStarts /\ server = "sweep"))
+  /\ turn[s] = "idle" /\ bell[s]
   /\ turn' = [turn EXCEPT ![s] = "running"]
   /\ LET why == {c \in Causes : inbox[s][c] > 0 /\ Opens(c)}
      IN /\ idleTurn' = (idleTurn \/ why = {})
         /\ starts' = [starts EXCEPT ![s] = [c \in Causes |-> IF c \in why THEN @[c] + 1 ELSE @[c]]]
   /\ Read(s)
-  /\ UNCHANGED <<noticed, server, restarts, cmd, row, awaited, watched, owed, report, handback, alarm, prompted,
-                 untrue>>
+  /\ UNCHANGED <<job, adopted, noticed, server, restarts, cmd, row, awaited, watched, owed, report, handback, alarm,
+                 prompted, untrue>>
 
 Steer(s) ==
   /\ Serving /\ turn[s] = "running" /\ \E c \in Causes : inbox[s][c] > 0
   /\ Read(s)
-  /\ UNCHANGED <<noticed, server, restarts, turn, starts, idleTurn, cmd, row, awaited, watched, owed, report,
-                 handback, alarm, prompted, untrue>>
+  /\ UNCHANGED <<job, adopted, noticed, server, restarts, turn, starts, idleTurn, cmd, row, awaited, watched, owed,
+                 report, handback, alarm, prompted, untrue>>
 
 \* A child's report waits for the command it waits on: its end, or its death, must have been told first.
 Waiting == awaited /\ told["w"]["end"] + told["w"]["early"] + told["w"]["over"] + told["w"]["kill"] = 0
@@ -284,18 +299,20 @@ EndTurn(s) ==
   /\ Serving /\ turn[s] = "running" /\ \A c \in Causes : inbox[s][c] = 0
   /\ turn' = [turn EXCEPT ![s] = "idle"]
   /\ IF s = "w" /\ owed /\ ~Waiting
-     THEN report' = "row" /\ owed' = FALSE
-     ELSE UNCHANGED <<report, owed>>
-  /\ UNCHANGED <<noticed, server, restarts, bell, inbox, told, starts, idleTurn, cmd, row, awaited, watched, handback,
-                 alarm, prompted, untrue>>
+     \* The report settles the job this server runs. One it does not know stays as it was.
+     THEN report' = "row" /\ owed' = FALSE /\ job' = (job /\ ~adopted)
+     ELSE UNCHANGED <<report, owed>> /\ job' = job
+  /\ UNCHANGED <<adopted, noticed, server, restarts, bell, inbox, told, starts, idleTurn, cmd, row, awaited, watched,
+                 handback, alarm, prompted, untrue>>
 
 Host ==
   \/ TellOver \/ TellEarly \/ TellFinished \/ DropStopped \/ SettleStopped \/ Ready
-  \/ Boot \/ TellKilled \/ SettleRow \/ Watch \/ Up \/ TellEnd \/ AlarmFires \/ DeliverHandback \/ DeliverReport
+  \/ Boot \/ TellKilled \/ SettleRow \/ Watch \/ Adopt \/ Up \/ TellEnd \/ AlarmFires \/ DeliverHandback \/ DeliverReport
   \/ \E s \in Sessions : Resume(s) \/ StartTurn(s) \/ Steer(s) \/ EndTurn(s)
 Next == Host \/ Restart \/ CommandEnds \/ AstrayEnds \/ StopCommand \/ StopEnds \/ HandbackWritten \/ \E s \in Sessions : Prompt(s)
 Fair ==
-  /\ WF_vars(Boot) /\ WF_vars(TellKilled) /\ WF_vars(SettleRow) /\ WF_vars(Watch) /\ WF_vars(Up) /\ WF_vars(TellEnd)
+  /\ WF_vars(Boot) /\ WF_vars(TellKilled) /\ WF_vars(SettleRow) /\ WF_vars(Watch) /\ WF_vars(Adopt)
+  /\ WF_vars(Up) /\ WF_vars(TellEnd)
   /\ WF_vars(AlarmFires) /\ WF_vars(DeliverHandback) /\ WF_vars(DeliverReport)
   /\ WF_vars(TellOver) /\ WF_vars(DropStopped) /\ WF_vars(SettleStopped)
   /\ WF_vars(Ready) /\ WF_vars(TellEarly) /\ WF_vars(TellFinished) /\ WF_vars(StopEnds)
