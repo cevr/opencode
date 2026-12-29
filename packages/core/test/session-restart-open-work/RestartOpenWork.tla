@@ -10,6 +10,8 @@
 \*   (i) idle, a command that ended by itself, untold, before the sweep found it: awaited or not (not: its parent
 \*       has w's report, or w is a root asked for something else since)
 \*   (j) idle, a command its session stopped, its row not settled before the restart
+\*   (k) idle, a command the sweep watches that ends by itself before the server is ready
+\*   (l) idle, a command its session's stop had not ended yet: the next server ends it, before or after it is ready
 \* A restart may cut a boot's sweep anywhere. "awaited" is the fact that some work waits on the command's end; which
 \* stored rows decide it is the host's rule, and this law holds for any rule that decides it before the sweep.
 \* The constants are the host's choices; each other value is a mutant with a configuration of its own.
@@ -19,13 +21,16 @@ CONSTANTS
   MaxRestarts,
   WakeKilled,   \* "open": a killed command rings its session only when awaited. "every": always. "never": never.
   WakeEnded,    \* the same, for a command the sweep finds ended by itself: "open" or "every"
+  FoundUntil,   \* a watched command's end is one the restart found, so it rings only when awaited, up to: "ready" (the server
+                \* answers requests), "sweep" (the sweep's end) or "watch" (never: any watched end rings)
+  WakeFinished, \* the same as WakeEnded, for a command whose stop the next server finished: "open" or "every"
   TellStopped,  \* the sweep tells a command its session stopped as it tells one that ended
   KeepNotice,   \* a killed command nothing waits on still leaves its notice in the inbox
   Rewatch,      \* the sweep watches a command that outlived the restart
   OneId         \* a notice has one ID, so admitting it again after a cut sweep admits nothing
 
 VARIABLES
-  server,     \* "up", "down" or "sweep" (booting: no doorbell starts a turn yet)
+  server,     \* "up", "down", "sweep" (booting: no doorbell starts a turn yet) or "swept" (not yet ready: no prompt)
   restarts,
   turn,       \* session -> "idle", "running" or "cut" (the claim a dead server left)
   bell,       \* session -> it is owed a turn
@@ -33,7 +38,9 @@ VARIABLES
   told,       \* session -> cause -> notices a turn took
   starts,     \* session -> cause -> turns started with this cause to start them
   idleTurn,   \* a turn started in a session with nothing open
-  cmd,        \* "none", "live", "ended" (by itself), "killed" (by a restart) or "stopped" (by its session)
+  cmd,        \* "none", "live", "ended" (by itself), "endedSweep" or "endedSwept" (the same, watched, while the server is
+              \* there), "killed" (by a restart), "stopping" (its session's stop is sent), "stopped" (by that stop),
+              \* "carried" (still alive with that stop when a restart cut it) or "finished" (dead of it in a later server)
   row,        \* the command's job row is still to settle
   awaited,
   noticed,    \* this sweep dealt with the notice of a command it found over (memory)
@@ -47,8 +54,11 @@ VARIABLES
 vars == <<server, restarts, turn, bell, inbox, told, starts, idleTurn, cmd, row, awaited, noticed, watched, owed,
           report, handback, alarm, prompted>>
 Sessions == {"w", "p"}
-\* "end" is told by the server that watched the command, "over" by a sweep that found it ended.
-Causes == {"end", "over", "stop", "kill", "alarm", "handback", "report", "prompt"}
+Serving == server \in {"swept", "up"}
+Early == {"endedSweep", "endedSwept"}
+\* "end" is told by the server that watched the command, "over" by a sweep that found it ended, "early" by the server
+\* that watched it end before it was ready, "finish" by the one that finished its stop.
+Causes == {"early", "finish", "end", "over", "stop", "kill", "alarm", "handback", "report", "prompt"}
 Zero == [s \in Sessions |-> [c \in Causes |-> 0]]
 
 Init ==
@@ -65,29 +75,43 @@ Init ==
   /\ alarm \in BOOLEAN
   /\ prompted = {}
 
-\* What starts a turn: every cause but a command nothing waits on that a sweep found over.
-Opens(c) == c \in {"kill", "over", "stop"} => awaited
+\* What starts a turn: every cause but a command nothing waits on whose end the restart accounts for.
+Opens(c) == c \in {"early", "finish", "kill", "over", "stop"} => awaited
 Admit(s, c) == inbox' = [inbox EXCEPT ![s][c] = @ + 1]
 Ring(s) == bell' = [bell EXCEPT ![s] = TRUE]
 
 \* ---- the world -------------------------------------------------------------------------------------------------
 \* A stop, a crash or an install, a boot's sweep included. The command dies with the server or is handed over.
 Restart ==
-  /\ server \in {"up", "sweep"} /\ restarts < MaxRestarts
+  /\ server # "down" /\ restarts < MaxRestarts
   /\ server' = "down" /\ restarts' = restarts + 1
   /\ turn' = [s \in Sessions |-> IF turn[s] = "running" THEN "cut" ELSE turn[s]]
   /\ watched' = FALSE /\ noticed' = FALSE
-  /\ cmd' \in (IF cmd = "live" THEN {"live", "killed"} ELSE {cmd})
+  \* A finished stop whose server died before it told is one more stopped command.
+  /\ cmd' \in (CASE cmd = "live" -> {"live", "killed"}
+                 [] cmd \in {"stopping", "carried"} -> {"stopped", "carried"}
+                 [] cmd \in Early /\ row -> {"ended"}
+                 [] cmd = "finished" /\ row -> {"stopped"}
+                 [] OTHER -> {cmd})
   /\ UNCHANGED <<bell, inbox, told, starts, idleTurn, row, awaited, owed, report, handback, alarm, prompted>>
 
 CommandEnds ==
-  /\ cmd = "live" /\ cmd' = "ended"
+  /\ cmd = "live"
+  /\ cmd' = (IF watched /\ server = "sweep" THEN "endedSweep"
+             ELSE IF watched /\ server = "swept" THEN "endedSwept" ELSE "ended")
   /\ UNCHANGED <<noticed, server, restarts, turn, bell, inbox, told, starts, idleTurn, row, awaited, watched, owed,
                  report, handback, alarm, prompted>>
 
 \* The session's own turn stops a command; a stopped command is waited on by nobody.
 StopCommand ==
-  /\ server = "up" /\ turn["w"] = "running" /\ cmd = "live" /\ ~awaited /\ cmd' = "stopped"
+  /\ Serving /\ turn["w"] = "running" /\ cmd = "live" /\ ~awaited /\ cmd' \in {"stopped", "stopping"}
+  /\ UNCHANGED <<noticed, server, restarts, turn, bell, inbox, told, starts, idleTurn, row, awaited, watched, owed,
+                 report, handback, alarm, prompted>>
+
+\* A command that ignored the stop dies of its second signal, in the server that sent the stop or in a later one.
+StopEnds ==
+  /\ \/ cmd = "stopping" /\ cmd' = "stopped"
+     \/ cmd = "carried" /\ server # "down" /\ cmd' = "finished"
   /\ UNCHANGED <<noticed, server, restarts, turn, bell, inbox, told, starts, idleTurn, row, awaited, watched, owed,
                  report, handback, alarm, prompted>>
 
@@ -147,13 +171,13 @@ SettleRow ==
 
 \* A command that lives is watched again; nothing is rung for it here.
 Watch ==
-  /\ Rewatch /\ server = "sweep" /\ row /\ ~watched /\ cmd = "live"
+  /\ Rewatch /\ server = "sweep" /\ row /\ ~watched /\ cmd \in {"live", "carried"}
   /\ watched' = TRUE
   /\ UNCHANGED <<noticed, server, restarts, turn, bell, inbox, told, starts, idleTurn, cmd, row, awaited, owed,
                  report, handback, alarm, prompted>>
 
 \* A cut turn goes on as the same turn, once its command is told or watched.
-Swept == row => (cmd \in {"live", "ended"} /\ (watched \/ ~Rewatch))
+Swept == row => (cmd \in {"live", "ended", "carried", "finished"} \cup Early /\ (watched \/ ~Rewatch))
 Resume(s) ==
   /\ server = "sweep" /\ Swept /\ turn[s] = "cut"
   /\ turn' = [turn EXCEPT ![s] = "running"]
@@ -162,37 +186,59 @@ Resume(s) ==
 
 Up ==
   /\ server = "sweep" /\ Swept /\ \A s \in Sessions : turn[s] # "cut"
-  /\ server' = "up"
+  /\ server' = "swept"
   /\ UNCHANGED <<noticed, restarts, turn, bell, inbox, told, starts, idleTurn, cmd, row, awaited, watched, owed,
                  report, handback, alarm, prompted>>
 
+Ready ==
+  /\ server = "swept" /\ server' = "up"
+  /\ UNCHANGED <<noticed, restarts, turn, bell, inbox, told, starts, idleTurn, cmd, row, awaited, watched, owed,
+                 report, handback, alarm, prompted>>
+
+\* A watched command that ended before the server was ready: its real end goes to the inbox, and rings only when awaited
+\* or when FoundUntil leaves it out.
+TellEarly ==
+  /\ server # "down" /\ watched /\ row /\ cmd \in Early
+  /\ Admit("w", "early") /\ row' = FALSE
+  /\ IF awaited \/ FoundUntil = "watch" \/ (FoundUntil = "sweep" /\ cmd = "endedSwept") THEN Ring("w") ELSE UNCHANGED bell
+  /\ UNCHANGED <<noticed, server, restarts, turn, told, starts, idleTurn, cmd, awaited, watched, owed, report,
+                 handback, alarm, prompted>>
+
+\* A stop from before the restart, finished here at any time.
+TellFinished ==
+  /\ server # "down" /\ row /\ cmd = "finished"
+  /\ Admit("w", "finish") /\ row' = FALSE
+  /\ IF awaited \/ WakeFinished = "every" THEN Ring("w") ELSE UNCHANGED bell
+  /\ UNCHANGED <<noticed, server, restarts, turn, told, starts, idleTurn, cmd, awaited, watched, owed, report,
+                 handback, alarm, prompted>>
+
 \* ---- a running server ------------------------------------------------------------------------------------------
 TellEnd ==
-  /\ server = "up" /\ watched /\ row /\ cmd = "ended"
+  /\ Serving /\ watched /\ row /\ cmd = "ended"
   /\ Admit("w", "end") /\ Ring("w") /\ row' = FALSE
   /\ UNCHANGED <<noticed, server, restarts, turn, told, starts, idleTurn, cmd, awaited, watched, owed, report,
                  handback, alarm, prompted>>
 
 \* The server that stopped the command closes its row with the stop's own answer.
 SettleStopped ==
-  /\ server = "up" /\ row /\ cmd = "stopped" /\ row' = FALSE
+  /\ Serving /\ row /\ cmd = "stopped" /\ row' = FALSE
   /\ UNCHANGED <<noticed, server, restarts, turn, bell, inbox, told, starts, idleTurn, cmd, awaited, watched, owed,
                  report, handback, alarm, prompted>>
 
 AlarmFires ==
-  /\ server = "up" /\ alarm /\ alarm' = FALSE
+  /\ Serving /\ alarm /\ alarm' = FALSE
   /\ Admit("w", "alarm") /\ Ring("w")
   /\ UNCHANGED <<noticed, server, restarts, turn, told, starts, idleTurn, cmd, row, awaited, watched, owed, report,
                  handback, prompted>>
 
 DeliverHandback ==
-  /\ server \in {"up", "sweep"} /\ handback = "row" /\ handback' = "sent"
+  /\ server # "down" /\ handback = "row" /\ handback' = "sent"
   /\ Admit("w", "handback") /\ Ring("w")
   /\ UNCHANGED <<noticed, server, restarts, turn, told, starts, idleTurn, cmd, row, awaited, watched, owed, report,
                  alarm, prompted>>
 
 DeliverReport ==
-  /\ server \in {"up", "sweep"} /\ report = "row" /\ report' = "sent"
+  /\ server # "down" /\ report = "row" /\ report' = "sent"
   /\ Admit("p", "report") /\ Ring("p")
   /\ UNCHANGED <<noticed, server, restarts, turn, told, starts, idleTurn, cmd, row, awaited, watched, owed, handback,
                  alarm, prompted>>
@@ -204,7 +250,7 @@ Read(s) ==
   /\ bell' = [bell EXCEPT ![s] = FALSE]
 
 StartTurn(s) ==
-  /\ server = "up" /\ turn[s] = "idle" /\ bell[s]
+  /\ Serving /\ turn[s] = "idle" /\ bell[s]
   /\ turn' = [turn EXCEPT ![s] = "running"]
   /\ LET why == {c \in Causes : inbox[s][c] > 0 /\ Opens(c)}
      IN /\ idleTurn' = (idleTurn \/ why = {})
@@ -213,15 +259,15 @@ StartTurn(s) ==
   /\ UNCHANGED <<noticed, server, restarts, cmd, row, awaited, watched, owed, report, handback, alarm, prompted>>
 
 Steer(s) ==
-  /\ server = "up" /\ turn[s] = "running" /\ \E c \in Causes : inbox[s][c] > 0
+  /\ Serving /\ turn[s] = "running" /\ \E c \in Causes : inbox[s][c] > 0
   /\ Read(s)
   /\ UNCHANGED <<noticed, server, restarts, turn, starts, idleTurn, cmd, row, awaited, watched, owed, report,
                  handback, alarm, prompted>>
 
 \* A child's report waits for the command it waits on: its end, or its death, must have been told first.
-Waiting == awaited /\ told["w"]["end"] + told["w"]["over"] + told["w"]["kill"] = 0
+Waiting == awaited /\ told["w"]["end"] + told["w"]["early"] + told["w"]["over"] + told["w"]["kill"] = 0
 EndTurn(s) ==
-  /\ server = "up" /\ turn[s] = "running" /\ \A c \in Causes : inbox[s][c] = 0
+  /\ Serving /\ turn[s] = "running" /\ \A c \in Causes : inbox[s][c] = 0
   /\ turn' = [turn EXCEPT ![s] = "idle"]
   /\ IF s = "w" /\ owed /\ ~Waiting
      THEN report' = "row" /\ owed' = FALSE
@@ -230,14 +276,15 @@ EndTurn(s) ==
                  alarm, prompted>>
 
 Host ==
-  \/ TellOver \/ DropStopped \/ SettleStopped
+  \/ TellOver \/ TellEarly \/ TellFinished \/ DropStopped \/ SettleStopped \/ Ready
   \/ Boot \/ TellKilled \/ SettleRow \/ Watch \/ Up \/ TellEnd \/ AlarmFires \/ DeliverHandback \/ DeliverReport
   \/ \E s \in Sessions : Resume(s) \/ StartTurn(s) \/ Steer(s) \/ EndTurn(s)
-Next == Host \/ Restart \/ CommandEnds \/ StopCommand \/ HandbackWritten \/ \E s \in Sessions : Prompt(s)
+Next == Host \/ Restart \/ CommandEnds \/ StopCommand \/ StopEnds \/ HandbackWritten \/ \E s \in Sessions : Prompt(s)
 Fair ==
   /\ WF_vars(Boot) /\ WF_vars(TellKilled) /\ WF_vars(SettleRow) /\ WF_vars(Watch) /\ WF_vars(Up) /\ WF_vars(TellEnd)
   /\ WF_vars(AlarmFires) /\ WF_vars(DeliverHandback) /\ WF_vars(DeliverReport)
   /\ WF_vars(TellOver) /\ WF_vars(DropStopped) /\ WF_vars(SettleStopped)
+  /\ WF_vars(Ready) /\ WF_vars(TellEarly) /\ WF_vars(TellFinished) /\ WF_vars(StopEnds)
   /\ WF_vars(CommandEnds) /\ WF_vars(HandbackWritten)
   /\ \A s \in Sessions : WF_vars(Resume(s)) /\ WF_vars(StartTurn(s)) /\ WF_vars(Steer(s)) /\ WF_vars(EndTurn(s))
 Spec == Init /\ [][Next]_vars /\ Fair
@@ -248,16 +295,19 @@ NoIdleTurn == ~idleTurn
 \* 3. A killed command whose row is settled is told, or waits unread for its session's next turn.
 KilledIsKept == cmd = "killed" /\ ~row => inbox["w"]["kill"] + told["w"]["kill"] > 0
 \* 3. So is one that ended by itself.
-EndIsKept == cmd = "ended" /\ ~row => \E c \in {"end", "over"} : inbox["w"][c] + told["w"][c] > 0
-\* A command its session stopped is told to nobody.
+EndIsKept ==
+  cmd \in {"ended"} \cup Early /\ ~row => \E c \in {"end", "over", "early"} : inbox["w"][c] + told["w"][c] > 0
+\* 3. And one whose stop a later server finished: the call that sent the stop never answered.
+FinishIsKept == cmd = "finished" /\ ~row => inbox["w"]["finish"] + told["w"]["finish"] > 0
+\* A command its session stopped is told to nobody, unless a later server had to finish the stop (FinishIsKept).
 StoppedIsUntold == inbox["w"]["stop"] + told["w"]["stop"] = 0
 \* 2, 3, 4, 5. Nothing is told twice, and no cause starts two turns.
 Once == \A s \in Sessions, c \in Causes : inbox[s][c] + told[s][c] <= 1 /\ starts[s][c] <= 1
 \* 2. A command that lives past the restart is told by its own end; one a sweep found ended is told, or waits unread for
 \* the session's next turn if nothing waits on it.
 EndIsTold ==
-  (cmd = "ended") ~> \/ told["w"]["end"] + told["w"]["over"] = 1
-                     \/ ~awaited /\ inbox["w"]["over"] = 1
+  (cmd \in {"ended"} \cup Early) ~> \/ told["w"]["end"] + told["w"]["over"] + told["w"]["early"] = 1
+                                    \/ ~awaited /\ inbox["w"]["over"] + inbox["w"]["early"] = 1
 \* 3. A command something waits on is told when the restart killed it, with nobody else starting a turn.
 AwaitedKillIsTold == (cmd = "killed" /\ awaited) ~> (told["w"]["kill"] = 1)
 \* 4. The parent gets the report it waits for, a hand-back and an alarm reach their session, a cut turn goes on.
