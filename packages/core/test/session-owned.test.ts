@@ -146,7 +146,12 @@ const setup = Effect.fnUntraced(function* (options?: {
   const services = Layer.mergeAll(
     Layer.succeed(PluginHooks.Service, hooks),
     Layer.mock(Image.Service, {}),
-    options?.shell ?? Layer.mock(Shell.Service, { handoffPrepared: () => false, stopTakenOver: () => false }),
+    options?.shell ??
+      Layer.mock(Shell.Service, {
+        handoffPrepared: () => false,
+        stopTakenOver: () => false,
+        localProcess: () => undefined,
+      }),
   )
   const servicesFor = (ref: Location.Ref) => {
     locations.push(ref)
@@ -536,6 +541,7 @@ describe("Session-owned handles", () => {
         shell: Layer.mock(Shell.Service, {
           handoffPrepared: () => false,
           stopTakenOver: () => false,
+          localProcess: () => undefined,
           create: (input) =>
             Effect.sync(() => {
               expect(input).toEqual({

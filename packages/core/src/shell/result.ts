@@ -97,7 +97,8 @@ export function notification(input: {
   shellID: string
   jobID?: string
   command: string
-  state: "completed" | "cancelled" | "error"
+  // `running` and `unknown`: a restart lost sight of the command, which is no end of it (RestartWake).
+  state: "completed" | "cancelled" | "error" | "running" | "unknown"
   text: string
   output?: Output
   // The final handle of a shell the shell tool started: its state, exit, runtime and read offset.

@@ -146,6 +146,8 @@ export const fakeDaemon = Effect.fn(function* () {
   const holdCreate: { until?: Promise<void> } = {}
   // While set, `list` answers only once it resolves, like a busy daemon.
   const holdList: { until?: Promise<void> } = {}
+  // What the next pipe process says of itself, for a test that runs a real one in its place.
+  const born: Partial<Pick<Process, "pid" | "started_at">> = {}
   const ops: string[] = []
   const requests: Record<string, unknown>[] = []
   let nextID = 1
@@ -204,7 +206,7 @@ export const fakeDaemon = Effect.fn(function* () {
         return { type: "error", message: "cwd must be absolute" }
       if (failCreate.message !== undefined) return { type: "error", message: failCreate.message }
       const create = () => {
-        const created = pipe(nextID++, request)
+        const created = { ...pipe(nextID++, request), ...born }
         writeFileSync(String(request.output_path), "")
         processes.push(created)
         return { type: "created", process: created }
@@ -277,6 +279,7 @@ export const fakeDaemon = Effect.fn(function* () {
     failCreate,
     holdCreate,
     holdList,
+    born,
     handoffTTL,
     trap,
     slow,

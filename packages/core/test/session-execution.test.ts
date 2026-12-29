@@ -3686,7 +3686,14 @@ function seedBackground(
         yield* jobs.start({
           id: job.id,
           type: "shell",
-          recovery: { kind: "shell", sessionID, shellID: job.shellID, command: job.command },
+          // Gone with the server: past any process ID a system gives out.
+          recovery: {
+            kind: "shell",
+            sessionID,
+            shellID: job.shellID,
+            command: job.command,
+            process: { pid: 2_147_483_646, startedAt: Date.now() },
+          },
           run: Effect.never,
         })
         yield* jobs.background(job.id)

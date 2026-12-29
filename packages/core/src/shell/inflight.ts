@@ -12,6 +12,7 @@ export * as ShellInflight from "./inflight.js"
 import { Effect, Schema } from "effect"
 import type { Job } from "../job.js"
 import { KV } from "../kv.js"
+import { ProcessGroup } from "./process-group.js"
 
 const PREFIX = "shell.inflight:"
 
@@ -26,6 +27,8 @@ export const Mark = Schema.Struct({
   startedAt: Schema.Number,
   /** A cancel removes this mark. Absent on an older server's, which a cancelled call left behind too. */
   cancelClears: Schema.optionalKey(Schema.Boolean),
+  /** The command's local process, by which the next server knows whether it is over. */
+  process: Schema.optionalKey(ProcessGroup.Leader),
 })
 export type Mark = typeof Mark.Type
 

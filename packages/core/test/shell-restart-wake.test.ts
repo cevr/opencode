@@ -3,6 +3,7 @@
 // cancelled, and wakes it, once, as the command's own end notice would have. A command that survived by handoff wakes
 // its session at its real end; one the agent killed before the restart wakes nobody.
 import { describe, expect } from "bun:test"
+import { spawn } from "node:child_process"
 import path from "path"
 import { Clock, Context, Effect, Exit, Fiber, identity, Latch, Layer, Schedule, Schema, Scope, Stream } from "effect"
 import type { ChildProcess } from "effect/process"
@@ -1640,6 +1641,125 @@ describe("the notice of a cut command names the job tool", () => {
         const said = !cut ? "(no new output)" : each.offered ? JOB : LEGACY
         const lines = notices[0]!.split("\n").filter((line) => !line.startsWith("Its output up to"))
         expect(lines.at(-2)).toEndWith(said)
+      }),
+    )
+})
+
+// Law: a command no daemon knows after a restart is told as cancelled only when its process group is gone. While it is
+// alive its session is told that it still runs, by the one notice and the one turn the cancellation would have had, and
+// nothing of running it again: a server or a daemon killed outright leaves its commands running.
+describe("cancelled is told only when the command is gone", () => {
+  const COMMAND = "sleep 600 # job-0"
+  const JOB = "start it with the job tool"
+  type Case = {
+    readonly name: string
+    /** What runs in the command's process group; without it the daemon gives no pid. */
+    readonly command?: string
+    readonly foreground?: boolean
+    readonly another?: boolean
+    readonly state: "running" | "cancelled" | "unknown"
+  }
+  const cases: ReadonlyArray<Case> = [
+    { name: "alive", command: "exec sleep 60", state: "running" },
+    { name: "alive in what its ended shell left in its group", command: "sleep 60 & exit 0", state: "running" },
+    { name: "alive, of a foreground call", command: "exec sleep 60", foreground: true, state: "running" },
+    { name: "gone", command: "exit 0", state: "cancelled" },
+    { name: "gone, its ID another command's by now", command: "exec sleep 60", another: true, state: "cancelled" },
+    { name: "with no recorded process", state: "unknown" },
+  ]
+  // A command in a process group of its own, as the daemon starts one, ended with the test.
+  const started = (script: string) =>
+    Effect.acquireRelease(
+      Effect.sync(() => {
+        const child = spawn("sh", ["-c", script], { detached: true, stdio: "ignore" })
+        const ended = new Promise<void>((resolve) => child.once("exit", () => resolve()))
+        return { pid: child.pid!, ended }
+      }),
+      ({ pid }) =>
+        Effect.sync(() => {
+          try {
+            process.kill(-pid, "SIGKILL")
+          } catch {}
+        }),
+    )
+  for (const each of cases)
+    it.live(`a command ${each.name}: ${each.state}`, () =>
+      Effect.gen(function* () {
+        const { daemon, llm, server, open } = yield* world
+        const foreground = each.foreground === true
+        const command = each.command ? yield* started(each.command) : undefined
+        if (command && !each.command?.startsWith("exec")) yield* Effect.promise(() => command.ended)
+        daemon.born.pid = command?.pid ?? null
+        if (each.another) daemon.born.started_at = Date.now() - 3_600_000
+        const notices: string[] = []
+        yield* llm.serve((request) => {
+          const text = last(request)
+          if (text.includes("run job-0"))
+            return TestLLM.toolCall("call-shell", "shell", { command: COMMAND, background: !foreground })
+          if (JSON.stringify(request.messages).includes("background-result")) notices.push(text)
+          return TestLLM.text("ok", "ok")
+        })
+        const first = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(first, Exit.void))
+        const one = yield* server(first)
+        const session = yield* open(one)
+        yield* Context.get(one, Session.Service).prompt({ sessionID: session.id, text: "run job-0" })
+        yield* until(() => daemon.processes.length === 1 && daemon.waiters(daemon.processes[0]!.id) > 0)
+        if (!foreground) yield* Context.get(one, Session.Service).wait(session.id)
+
+        // The daemon goes with every record of the command; the command's own process does not.
+        yield* Scope.close(first, Exit.void)
+        daemon.processes.splice(0)
+        const boot = Effect.gen(function* () {
+          const scope = yield* Scope.make()
+          yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+          const next = yield* server(scope)
+          yield* Tool.Service.use((tools) =>
+            tools.transform((editor) =>
+              editor.add({
+                name: "job",
+                description: "Runs a command that outlives the server.",
+                input: Schema.Struct({ command: Schema.String }),
+                execute: () => Effect.succeed({ content: "ok" }),
+              }),
+            ),
+          ).pipe(
+            Effect.provide(Context.get(next, LocationServiceMap.Service).get(session.location)),
+            Scope.provide(scope),
+          )
+          yield* Context.get(next, SessionRestart.Service).resumeSuspendedSessions
+          return { scope, sessions: Context.get(next, Session.Service) }
+        })
+        const told = (sessions: Session.Interface) =>
+          sessions.context(session.id).pipe(
+            Effect.map((messages) =>
+              messages.flatMap((message) =>
+                message.type === "synthetic" && message.metadata?.source === "shell" ? [message] : [],
+              ),
+            ),
+          )
+        const two = yield* boot
+        yield* until(() => notices.length > 0)
+        yield* two.sessions.wait(session.id)
+        const [notice, ...rest] = yield* told(two.sessions)
+        expect(rest).toEqual([])
+        expect(notice!.metadata).toMatchObject({ state: each.state })
+        const text = notice!.text
+        expect(text).toContain(` state="${each.state}" `)
+        const gone = each.state === "cancelled"
+        expect(text.includes("Command cancelled")).toBe(gone)
+        expect(text.includes("run it again")).toBe(gone)
+        expect(text.includes(JOB)).toBe(gone)
+        expect(text.includes("No record of its end will come")).toBe(each.state === "running")
+        if (each.state === "running") expect(text).toContain(`still running under pid ${command!.pid} `)
+        if (each.state === "unknown") expect(text).toContain("Whether it is still running is not known")
+
+        // One turn told it, and the next restart tells it to nobody again.
+        yield* Scope.close(two.scope, Exit.void)
+        const three = yield* boot
+        yield* Effect.sleep(300)
+        expect(yield* told(three.sessions)).toHaveLength(1)
+        expect(notices).toHaveLength(1)
       }),
     )
 })

@@ -247,6 +247,42 @@ serviceTest(
   120_000,
 )
 
+serviceTest(
+  "a background shell command whose server and process daemon were killed is told as still running, and is not run again",
+  async () => {
+    await using home = await serviceHome()
+    await using model = scriptedModel(jobs(home))
+    await home.configure(model.port)
+    const before = await boot(home)
+    const session = await open(before, home)
+    await prompt(before, home, session, "run-shell A")
+    const pid = await started(home, model, "A")
+    const daemon = Number(await new Response(Bun.spawn(["ps", "-o", "ppid=", "-p", String(pid)]).stdout).text())
+    expect(daemon).toBeGreaterThan(1)
+
+    // Both at once: a daemon that outlives its killed server ends the command, and a server that outlives its daemon
+    // tells the loss itself. So the server is held still while the daemon goes.
+    signal(before.pid, "SIGSTOP")
+    signal(daemon, "SIGKILL")
+    signal(before.pid, "SIGKILL")
+    await until(async () => (alive(before.pid) || alive(daemon) ? undefined : true))
+    expect(alive(pid)).toBe(true)
+    await cli(home, "service", "start")
+    await ready(home)
+
+    const woken = await until(async () => model.asked.find((asked) => asked.last.includes(NOTICE)), 60_000)
+    expect(woken.last).toContain(' state="running" ')
+    expect(woken.last).toContain(`still running under pid ${pid} `)
+    expect(woken.last).not.toContain("cancelled")
+    expect(woken.last).not.toContain("run it again")
+    // And it was: it finishes its work once released.
+    expect(alive(pid)).toBe(true)
+    await release(home, "A")
+    await until(() => fs.readFile(home.done("A"), "utf8").catch(() => undefined))
+  },
+  120_000,
+)
+
 type Home = Awaited<ReturnType<typeof serviceHome>>
 type Registration = {
   readonly url: string

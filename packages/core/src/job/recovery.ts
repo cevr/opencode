@@ -6,6 +6,7 @@ import { Schema } from "effect"
 import { Environment } from "../environment/index.js"
 import { SessionMessage } from "../session/message.js"
 import { SessionSchema } from "../session/schema.js"
+import { ProcessGroup } from "../shell/process-group.js"
 
 const Shell = Schema.Struct({
   kind: Schema.Literal("shell"),
@@ -14,6 +15,8 @@ const Shell = Schema.Struct({
   command: Schema.String,
   /** Started with `detached: true`: it neither holds back its session's report nor ends with it. */
   detached: Schema.optionalKey(Schema.Boolean),
+  /** Fork (cancelled only when gone): its local process, by which a later server knows whether it is over. */
+  process: Schema.optionalKey(ProcessGroup.Leader),
   ...ShellPersistent.fields,
 })
 const Image = Schema.Struct({

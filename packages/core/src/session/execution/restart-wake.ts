@@ -11,6 +11,10 @@ export * as RestartWake from "./restart-wake.js"
 // restart or compaction empties, until the session's next turn takes it, once (its ID). The same is asked at the end of
 // a command it found running, if the restart still accounts for that end: it came before the server was ready, or it
 // finishes a stop from before the restart.
+//
+// A command no daemon knows is cancelled only once its process group is gone (ProcessGroup): a server or a daemon
+// killed outright leaves it running. No server will see the end of one still running, so its session is told that, once,
+// by the notice and the wake the cancellation would have had, and nothing of running it again.
 
 import { eq } from "drizzle-orm"
 import { Clock, Effect, type Scope } from "effect"
@@ -19,6 +23,7 @@ import type { Database } from "../../database/database.js"
 import type { Job } from "../../job.js"
 import { JobTable } from "../../job/sql.js"
 import type { KV } from "../../kv.js"
+import { ProcessGroup } from "../../shell/process-group.js"
 import { ShellResult } from "../../shell/result.js"
 import type { SessionExecution } from "../execution.js"
 import { SessionAdmission } from "../admission.js"
@@ -111,8 +116,8 @@ export const ofJob = Effect.fnUntraced(function* (
 
 /**
  * For a shell job the restart recovers with no command left to watch: marks its notice as owed a wake (a cancel or a
- * stop is owed none, nor is a command the restart killed that nothing waits on), and gives the notice of a command the
- * restart stopped, or undefined for upstream's own notice of one that ended before it.
+ * stop is owed none, nor is a command the restart cut that nothing waits on), and gives the notice of a command the
+ * restart cut, or undefined for upstream's own notice of one that ended before it.
  */
 export const recover = Effect.fnUntraced(function* (
   kv: KV.Interface,
@@ -135,13 +140,12 @@ export const recover = Effect.fnUntraced(function* (
       jobID: background.id,
       shellID: recovery.shellID,
       command: recovery.command,
-      state: "cancelled",
-      text: cancelled({
+      ...(yield* cut({
         shellID: recovery.shellID,
         startedAt: command.startedAt,
-        now: yield* Clock.currentTimeMillis,
+        process: recovery.process,
         jobTool,
-      }),
+      })),
     }),
   }
 })
@@ -161,11 +165,11 @@ export const lost = Effect.fnUntraced(function* (
     readonly file: string
     readonly startedAt: number
     readonly cancelClears?: boolean
+    readonly process?: ProcessGroup.Leader
     readonly jobTool: boolean
   },
 ) {
   const id = SessionMessage.ID.create()
-  const now = yield* Clock.currentTimeMillis
   const command = {
     background: false,
     detached: false,
@@ -173,6 +177,7 @@ export const lost = Effect.fnUntraced(function* (
     startedAt: input.startedAt,
   }
   if (yield* awaits(kv, db, store, input.sessionID, command)) yield* kv.set(MARK + id, input.sessionID)
+  const told = yield* cut(input)
   return {
     id,
     description: input.command,
@@ -180,34 +185,41 @@ export const lost = Effect.fnUntraced(function* (
       jobID: input.shellID,
       shellID: input.shellID,
       command: input.command,
-      state: "cancelled",
-      text: [
-        cancelled({ shellID: input.shellID, startedAt: input.startedAt, now, jobTool: input.jobTool }),
-        `Its output up to the restart is in ${input.file}.`,
-      ].join("\n"),
+      state: told.state,
+      text: [told.text, `Its output up to the restart is in ${input.file}.`].join("\n"),
     }),
   }
 })
 
-/** The body of the notice of a background command the restart stopped. `jobTool`: its session has one (JobTool). */
-const cancelled = (input: {
+const STATES = { gone: "cancelled", running: "running", unknown: "unknown" } as const
+
+/**
+ * The state and body of the notice of a command the restart left to nobody: cancelled only if its process is gone.
+ * `jobTool`: its session has one (JobTool), named only where a second run would not be a double.
+ */
+const cut = Effect.fnUntraced(function* (input: {
   readonly shellID: string
-  readonly startedAt?: number
-  readonly now: number
+  readonly startedAt: number
+  readonly process?: ProcessGroup.Leader
   readonly jobTool: boolean
-}) =>
-  [
-    [
-      input.shellID,
-      "cancelled",
-      ...(input.startedAt === undefined
-        ? []
-        : [`started ${duration(Math.max(0, input.now - input.startedAt))} before this notice`]),
-    ].join(" · "),
+}) {
+  const found = yield* ProcessGroup.state(input.process)
+  const state = STATES[found]
+  const since = duration(Math.max(0, (yield* Clock.currentTimeMillis) - input.startedAt))
+  const said = {
     // Upstream's words first, so what reads them still matches.
-    "Command cancelled because the server restarted (a reboot, a crash or a service stop), partway through; how long it ran before that is not known. Nothing was rerun: check what it left behind, and run it again if it is still needed." +
+    gone:
+      "Command cancelled because the server restarted (a reboot, a crash or a service stop), partway through; how long it ran before that is not known. Nothing was rerun: check what it left behind, and run it again if it is still needed." +
       (input.jobTool ? ` ${JobTool.RUN_AGAIN}` : ""),
-  ].join("\n")
+    running: `The server restarted and lost track of this command, which is still running under pid ${input.process?.pid} (its process group). No record of its end will come: follow that process and what the command leaves behind.`,
+    unknown:
+      "The server restarted and lost track of this command. Whether it is still running is not known, and no record of its end will come: look for its process and what it left behind.",
+  }[found]
+  return {
+    state,
+    text: [[input.shellID, state, `started ${since} before this notice`].join(" · "), said].join("\n"),
+  }
+})
 
 type Owed = {
   readonly kv: KV.Interface

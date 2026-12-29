@@ -39,6 +39,7 @@ import { PluginHooks } from "./plugin/hooks.js"
 import { SessionEnvironment } from "./session/environment.js"
 import { SessionSchema } from "./session/schema.js"
 import { ShellCapture } from "./shell/capture.js"
+import { ProcessGroup } from "./shell/process-group.js"
 import { ShellResult } from "./shell/result.js"
 import { ShellSelect } from "./shell/select.js"
 import { ToolOutput } from "./tool-output.js"
@@ -133,6 +134,8 @@ const decodeStored = Schema.decodeUnknownOption(Stored)
 
 type CommandProcess = {
   readonly pid?: number
+  /** The pid is a process of this machine. */
+  readonly local?: boolean
   readonly startedAt: number
   readonly output: ShellCapture.OutputStore
   readonly hasExited?: () => boolean
@@ -224,6 +227,8 @@ export interface Interface {
   readonly handoffPrepared: (id: Shell.ID) => boolean
   /** Whether this server only finishes the command's stop: a previous one sent it, or was gone when it fell due. */
   readonly stopTakenOver: (id: Shell.ID) => boolean
+  /** Fork (cancelled only when gone): the command's process; undefined for one of another machine. */
+  readonly localProcess: (id: Shell.ID) => ProcessGroup.Leader | undefined
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Shell") {}
@@ -685,6 +690,7 @@ export const daemonNode = makeGlobalNode({
         let err: string | undefined = info.lifecycle.status === "running" ? undefined : info.outputError
         return {
           pid: info.pid,
+          local: true,
           startedAt: info.startedAt,
           output: ShellCapture.createFileStore({
             files: Environment.localFiles,
@@ -1143,6 +1149,12 @@ const layer = () =>
         watch: daemon.watch,
         handoffPrepared: (id) => daemonRuns?.get(id) !== undefined && daemon.handoffPrepared(),
         stopTakenOver: (id) => daemonRuns?.get(id)?.stopTakenOver === true,
+        localProcess: (id) => {
+          const process = (daemonRuns?.get(id) ?? spawned.runs.get(id))?.process
+          return process?.local && process.pid !== undefined
+            ? { pid: process.pid, startedAt: process.startedAt }
+            : undefined
+        },
       })
     }),
   )
@@ -1176,6 +1188,7 @@ const manageCommandProcess = (
             const proc = yield* start(hasExited)
             yield* Deferred.succeed(ready, {
               pid: proc.pid,
+              local: proc.local,
               startedAt,
               output: proc.output,
               hasExited,

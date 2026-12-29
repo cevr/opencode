@@ -363,6 +363,7 @@ const startJob = Effect.fnUntraced(function* (
   },
 ) {
   const info = input.info
+  const process = shell.localProcess(info.id)
   const settled = yield* Deferred.make<Settled>()
   const metadata = { sessionID: input.sessionID, shellID: info.id }
   const job = yield* jobs.start({
@@ -378,6 +379,7 @@ const startJob = Effect.fnUntraced(function* (
       command: info.command,
       // Kept on the command's own metadata, so a server that takes the command over keeps it.
       ...(info.metadata.detached === true ? { detached: true } : {}),
+      ...(process ? { process } : {}),
     },
     ...(input.notificationID ? { notificationID: input.notificationID } : {}),
     background: input.background,
@@ -968,6 +970,7 @@ export const Plugin = {
             // moves to the background. A Code Mode script's commands are its own job's to recover.
             if (!background && !context.codemode && Option.isSome(kv)) {
               inflight = info.id
+              const process = shell.localProcess(info.id)
               yield* ShellInflight.mark(kv.value, info.id, {
                 sessionID: context.sessionID,
                 messageID: context.messageID,
@@ -975,6 +978,7 @@ export const Plugin = {
                 file: info.file,
                 startedAt: info.time.started,
                 cancelClears: true,
+                ...(process ? { process } : {}),
               })
             }
             // Stopped while the command was starting: stop it now.

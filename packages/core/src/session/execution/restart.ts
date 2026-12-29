@@ -943,9 +943,9 @@ export const layer = (options?: Options) =>
           ? shell.result(info).pipe(Effect.map((result) => result.capture?.killed === undefined))
           : Effect.succeed(false)
 
-      // Fork (RestartWake): the end notice of a shell job whose command is gone, or the restart's cancellation of it,
-      // wakes the idle owner once if work waits on it.
-      const cancelledShellJob = Effect.fnUntraced(function* (
+      // Fork (RestartWake): the end notice of a shell job whose command ended before, or what the restart left of a
+      // command no daemon knows, wakes the idle owner once if work waits on it.
+      const cutShellJob = Effect.fnUntraced(function* (
         background: Job.Background,
         recovery: Extract<Job.Recovery, { kind: "shell" }>,
         notices: Notices,
@@ -996,8 +996,9 @@ export const layer = (options?: Options) =>
       })
 
       // A shell job the previous server left running is watched again if its command is still known (running or
-      // finished during the restart); otherwise it is reported as lost. One the previous server had settled, its end not
-      // told, is told by its row, but one its session stopped, and nothing waits on, is told to nobody.
+      // finished during the restart); otherwise it is told as cancelled if its process is gone, and as still running if
+      // not. One the previous server had settled, its end not told, is told by its row, but one its session stopped, and
+      // nothing waits on, is told to nobody.
       const recoverShellJob = Effect.fnUntraced(function* (
         background: Job.Background,
         recovery: Extract<Job.Recovery, { kind: "shell" }>,
@@ -1009,7 +1010,7 @@ export const layer = (options?: Options) =>
           shell && Schema.is(ID)(recovery.shellID)
             ? yield* shell.get(recovery.shellID).pipe(Effect.option)
             : Option.none()
-        if (!shell || Option.isNone(info)) return yield* cancelledShellJob(background, recovery, notices)
+        if (!shell || Option.isNone(info)) return yield* cutShellJob(background, recovery, notices)
         const command = yield* RestartWake.ofJob(db, background, recovery)
         if (background.status !== "running") {
           if (
@@ -1017,7 +1018,7 @@ export const layer = (options?: Options) =>
             !(yield* RestartWake.awaits(kv, db, store, recovery.sessionID, command))
           )
             return yield* jobs.completeBackground(background.notificationID)
-          return yield* cancelledShellJob(background, recovery, notices)
+          return yield* cutShellJob(background, recovery, notices)
         }
         yield* takeOverShell(
           shell,
@@ -1813,8 +1814,9 @@ export const layer = (options?: Options) =>
                   : Option.none()
               // One already over is told as any other child's is (recoverShellJob).
               if (!shell || Option.isNone(info) || info.value.status !== "running") return false
-              yield* shell.stop(info.value.id, "killed").pipe(Effect.ignore)
-              yield* cancelledShellJob(background, recovery, quiet)
+              // Told once it is gone; one that outlives its SIGKILL does not hold the sweep, and is told as running.
+              yield* shell.kill(info.value.id).pipe(Effect.timeout("5 seconds"), Effect.ignore)
+              yield* cutShellJob(background, recovery, quiet)
               return true
             })
             // Shell, video and directly durable jobs resume after the Code Mode sweep. Recovered children start later

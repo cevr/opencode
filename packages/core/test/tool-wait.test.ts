@@ -387,6 +387,7 @@ describe("WaitTool", () => {
           Layer.mock(Shell.Service, {
             handoffPrepared: () => false,
             stopTakenOver: () => false,
+            localProcess: () => undefined,
             get: () => Effect.succeed(info),
             result: () =>
               Deferred.succeed(started, undefined).pipe(
