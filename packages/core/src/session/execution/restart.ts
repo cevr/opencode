@@ -1326,11 +1326,25 @@ export const layer = (options?: Options) =>
         readonly resume: Resume
       }
 
+      // Fork (settled child stays settled): starts what a sweep held back (SessionExecution `holdStarts`).
+      let startHeld: Effect.Effect<void> = Effect.void
+
       const sweep = {
         resumeSuspendedSessions: Effect.gen(function* () {
           yield* transferWakeOnRestart()
           const active = yield* execution.active
           const allPending = yield* jobs.pendingBackground
+          // Fork (settled child stays settled): the sweep loads its sessions' plugins well before it continues their
+          // turns, and a plugin may write to one as it loads. Until each is continued, nothing else starts it.
+          const toRecover = [
+            ...(yield* store.listSuspended()),
+            ...allPending.flatMap((background) =>
+              background.status === "running" && background.recovery.kind === "subagent"
+                ? [background.recovery.childSessionID]
+                : [],
+            ),
+          ].filter((sessionID) => !active.has(sessionID))
+          if (execution.holdStarts) startHeld = yield* execution.holdStarts(toRecover)
           // Cancelled unsettled subagent children stop for good: their claim and doorbell are abandoned
           // below, so their unsettled calls must not be recovered or settled as live work first. A stale
           // cancelled row is superseded when a newer running row names the same child.
@@ -2016,6 +2030,7 @@ export const layer = (options?: Options) =>
           // Phase 4: only after Phases 1-3 complete normally, every doorbell left ringing without
           // a claim gets its drain after clearing stale bells whose work is already gone.
           state.defer = false
+          yield* startHeld
           yield* SessionDoorbell.listRinging(db).pipe(
             Effect.flatMap((ringing) =>
               Effect.forEach(
@@ -2035,7 +2050,8 @@ export const layer = (options?: Options) =>
           // inputs no longer in an inbox go. Later notices wake their owners as any other.
           yield* Effect.ignoreCause(RestartWake.wakeOwed({ kv, db, store, execution, skip: claimed, scope }))
           yield* Effect.ignoreCause(SessionAdmission.sweep(db))
-        }),
+          // A sweep cut short leaves nothing held.
+        }).pipe(Effect.ensuring(Effect.suspend(() => startHeld))),
       }
 
       const resumeWhileStarting = (ready: Effect.Effect<void>) =>

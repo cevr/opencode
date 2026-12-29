@@ -59,6 +59,14 @@ export interface Interface {
   /** Starts a drain if the Session's doorbell rings and nothing is draining it. Never rings. */
   readonly poke: (sessionID: SessionSchema.ID) => Effect.Effect<void>
   /**
+   * Fork (settled child stays settled): from now until the returned effect runs, no `wake` or `poke` starts one of
+   * these Sessions. The doorbell still rings, durably, and the returned effect starts those that were asked for
+   * meanwhile. The restart sweep holds the Sessions it is still to recover, so whatever a plugin or a client writes to
+   * one is taken by the turn the sweep continues, not by a turn of its own that knows neither the claim nor the job
+   * left running. `recover` and `resume` are not held.
+   */
+  readonly holdStarts?: (sessionIDs: Iterable<SessionSchema.ID>) => Effect.Effect<Effect.Effect<void>>
+  /**
    * Interrupt active work owned by this process, silencing its doorbell even when idle. Nothing
    * revives afterwards unless `resume` finds control work to continue and rings the doorbell; once
    * rung, queued prompts drain in normal order after that work finishes. Resolves once the interruption
@@ -242,15 +250,43 @@ export const layer = Layer.effect(
           }),
         )
         .pipe(Effect.orDie)
+    // Fork (settled child stays settled): the Sessions held by `holdStarts`, and whether a start was asked for.
+    const heldStarts = new Map<SessionSchema.ID, boolean>()
     // The report coordinator is built first so the run coordinator's hooks can use it, while its
     // poke and draining dependencies bind late to the coordinator the hooks belong to.
     const holder: {
       coordinator?: SessionRunCoordinator.Coordinator<SessionSchema.ID, SessionRunner.RunError, InterruptReason>
     } = {}
-    const poke = (sessionID: SessionSchema.ID) =>
-      Effect.suspend(() => (holder.coordinator ? holder.coordinator.poke(sessionID) : Effect.void))
+    const poke = (sessionID: SessionSchema.ID): Effect.Effect<void> =>
+      Effect.gen(function* () {
+        if (!holder.coordinator) return
+        // An active execution takes the poke itself.
+        if (heldStarts.has(sessionID) && !(yield* holder.coordinator.isActive(sessionID))) {
+          heldStarts.set(sessionID, true)
+          return
+        }
+        yield* holder.coordinator.poke(sessionID)
+      })
     const wake = (sessionID: SessionSchema.ID) =>
-      Effect.suspend(() => (holder.coordinator ? holder.coordinator.wake(sessionID) : Effect.void))
+      SessionDoorbell.ring(db, sessionID).pipe(Effect.andThen(poke(sessionID)))
+    const holdStarts = (sessionIDs: Iterable<SessionSchema.ID>) =>
+      Effect.sync(() => {
+        for (const sessionID of sessionIDs) if (!heldStarts.has(sessionID)) heldStarts.set(sessionID, false)
+        return Effect.suspend(() => {
+          const asked = [...heldStarts].flatMap(([sessionID, rung]) => (rung ? [sessionID] : []))
+          heldStarts.clear()
+          // The turn the sweep continued may have taken what was written: a bell with nothing behind it starts nothing.
+          return Effect.forEach(
+            asked,
+            (sessionID) =>
+              silenceIdle(sessionID).pipe(
+                Effect.flatMap((silenced) => (silenced ? Effect.void : poke(sessionID))),
+                Effect.ignoreCause({ log: "Warn", message: "Failed to start a held Session" }),
+              ),
+            { discard: true },
+          )
+        })
+      })
     // A stopped Session keeps a notice for its next task instead of running on it (stop).
     const wakeUnlessStopped = (sessionID: SessionSchema.ID) =>
       stopped(sessionID).pipe(Effect.flatMap((held) => (held ? Effect.void : wake(sessionID))))
@@ -599,8 +635,9 @@ export const layer = Layer.effect(
               : Effect.failCause(cause),
           ),
         ),
-      wake: coordinator.wake,
-      poke: coordinator.poke,
+      wake,
+      poke,
+      holdStarts,
       awaitIdle: coordinator.awaitIdle,
       stop: (sessionID) =>
         Effect.gen(function* () {
