@@ -42,6 +42,7 @@ import { Flag } from "@opencode/core/flag"
 import { Location } from "@opencode/core/location"
 import { Machines } from "@opencode/core/machine/machines"
 import { Permission } from "@opencode/core/permission"
+import { Plugin } from "@opencode/core/plugin/service"
 import { Tool } from "@opencode/core/tool"
 import { VideoGeneration } from "@opencode/core/video-generation"
 import { VideoID } from "@opencode/schema/generate"
@@ -3244,7 +3245,11 @@ describe("RestartWake: recovered shell notices wake their owner", () => {
   })
   // A server after the restart: its own job registry over the same database, its drains recorded (and promoting the
   // Session's steer items, as a turn does), its sweep run.
-  const boot = (drained: Session.ID[], drain?: (sessionID: Session.ID) => Effect.Effect<void>) =>
+  const boot = (
+    drained: Session.ID[],
+    drain?: (sessionID: Session.ID) => Effect.Effect<void>,
+    extra?: Layer.Layer<never>,
+  ) =>
     Effect.gen(function* () {
       const database = yield* Database.Service
       const bus = yield* Bus.Service
@@ -3260,6 +3265,8 @@ describe("RestartWake: recovered shell notices wake their owner", () => {
           ),
         undefined,
         restarted,
+        undefined,
+        extra,
       )
       const execution = Context.get(context, SessionExecution.Service)
       yield* Context.get(context, SessionRestart.Service).resumeSuspendedSessions
@@ -3570,6 +3577,95 @@ describe("RestartWake: recovered shell notices wake their owner", () => {
           /^<background-result kind="shell" id="sh_text" state="cancelled" command="make build">\nsh_text · cancelled · started \S+ before this notice\nCommand cancelled because the server restarted \(a reboot, a crash or a service stop\), partway through; how long it ran before that is not known\. Nothing was rerun: check what it left behind, and run it again if it is still needed\.\n<\/background-result>$/,
         ),
       ])
+      yield* Scope.close(restarted.scope, Exit.void)
+    }),
+  )
+
+  // Law: a session that has a job tool is told, once, that it is how a second run survives a restart. One without it, or
+  // denied it, reads the notice above.
+  const LEGACY = "Nothing was rerun: check what it left behind, and run it again if it is still needed."
+  const JOB = "To run it again so that it survives a restart, start it with the job tool."
+  // What a Location gives of its tools, in place of its plugins: `tools` once `ready`.
+  const tooled = (tools: ReadonlyArray<string>, ready: Effect.Effect<void> = Effect.void, denied = false) => {
+    const deny = [{ action: "job", resource: "*", effect: "deny" }]
+    const id = Agent.ID.make("build")
+    // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion
+    return Layer.mergeAll(
+      Layer.succeed(Plugin.Service, { awaitActivation: ready } as unknown as Plugin.Interface),
+      Layer.succeed(Tool.Service, {
+        list: () => Effect.succeed(tools.map((name) => ({ id: name, name }))),
+      } as unknown as Tool.Interface),
+      Layer.succeed(Agent.Service, {
+        select: () => Effect.succeed({ id, info: { id, permissions: denied ? deny : [] } }),
+      } as unknown as Agent.Interface),
+    ) as unknown as Layer.Layer<never>
+  }
+  const texts = (store: SessionStore.Interface, sessionID: Session.ID) =>
+    shellNotices(store, sessionID).pipe(
+      Effect.map((messages) => messages.map((message) => (message.type === "synthetic" ? message.text : ""))),
+    )
+  for (const each of [
+    { name: "with a job tool is told to use it", tools: ["shell", "job"], says: true },
+    { name: "without a job tool is not told of one", tools: ["shell"], says: false },
+    { name: "whose agent is denied the job tool is not told of it", tools: ["job"], denied: "agent", says: false },
+    { name: "itself denied the job tool is not told of it", tools: ["job"], denied: "session", says: false },
+  ] as const)
+    it.effect(`a session ${each.name}`, () =>
+      Effect.gen(function* () {
+        const database = yield* Database.Service
+        const jobs = yield* Job.Service
+        const store = yield* SessionStore.Service
+        const sessionID = Session.ID.make("ses_restart_wake_job_tool")
+        const denied = "denied" in each ? each.denied : undefined
+        yield* seedSessions(database, [sessionID])
+        if (denied === "session")
+          yield* database.db
+            .update(SessionTable)
+            .set({ permission: [{ action: "job", resource: "*", effect: "deny" }] })
+            .where(eq(SessionTable.id, sessionID))
+            .run()
+            .pipe(Effect.orDie)
+        yield* seedBackground(jobs, sessionID, [{ id: "sh_text", shellID: "sh_text", command: "make build" }])
+        const restarted = yield* boot([], undefined, tooled(each.tools, Effect.void, denied === "agent"))
+        yield* restarted.execution.awaitIdle(sessionID)
+        const told = yield* texts(store, sessionID)
+        expect(told).toHaveLength(1)
+        expect(told[0]).toEndWith(`${LEGACY}${each.says ? ` ${JOB}` : ""}\n</background-result>`)
+        expect(told[0]!.split(JOB)).toHaveLength(each.says ? 2 : 1)
+        yield* Scope.close(restarted.scope, Exit.void)
+      }),
+    )
+
+  // Law: the question never holds the sweep past its bound, however many commands were cut and even where the wait
+  // cannot be interrupted. Late plugins cost the sentence, never the notice.
+  it.effect("tells every session within one bound when their plugins are late", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const jobs = yield* Job.Service
+      const store = yield* SessionStore.Service
+      const owners = ["one", "two", "three"].map((name) => Session.ID.make(`ses_restart_wake_late_${name}`))
+      yield* seedSessions(database, owners)
+      for (const id of owners)
+        yield* seedBackground(jobs, id, [{ id: `sh_${id}`, shellID: `sh_${id}`, command: "make" }])
+      const asked = yield* Deferred.make<void>()
+      const active = yield* Deferred.make<void>()
+      const late = Deferred.succeed(asked, undefined).pipe(
+        Effect.andThen(Deferred.await(active)),
+        Effect.uninterruptible,
+      )
+      const booting = yield* boot([], undefined, tooled(["job"], late)).pipe(Effect.forkChild)
+      yield* Deferred.await(asked)
+      yield* TestClock.adjust("4900 millis")
+      expect(booting.pollUnsafe()).toBeUndefined()
+      yield* TestClock.adjust("100 millis")
+      const restarted = yield* Fiber.join(booting).pipe(Effect.timeout("5 seconds"), TestClock.withLive)
+      for (const id of owners) {
+        yield* restarted.execution.awaitIdle(id)
+        const told = yield* texts(store, id)
+        expect(told).toHaveLength(1)
+        expect(told[0]).toEndWith(`${LEGACY}\n</background-result>`)
+      }
+      yield* Deferred.succeed(active, undefined)
       yield* Scope.close(restarted.scope, Exit.void)
     }),
   )

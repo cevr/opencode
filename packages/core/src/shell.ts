@@ -338,6 +338,9 @@ export interface DaemonInterface {
   readonly handoffPrepared: () => boolean
 }
 
+/** Why a command ended whose process daemon went away under it. */
+export const DAEMON_LOST = "Command was killed: the process daemon stopped"
+
 /** The process daemon's shell commands, owned by the server and grouped by Location. */
 export class Daemon extends Context.Service<Daemon, DaemonInterface>()("@opencode/Shell/Daemon") {}
 
@@ -720,7 +723,7 @@ export const daemonNode = makeGlobalNode({
           bus,
           fork,
           persistent: true,
-          lost: "Command was killed: the process daemon stopped",
+          lost: DAEMON_LOST,
           start: (input) =>
             pty
               .createPipe({

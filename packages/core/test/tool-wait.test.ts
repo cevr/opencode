@@ -400,7 +400,7 @@ describe("WaitTool", () => {
         ),
       )
       const notifying = yield* Effect.forkChild(
-        ShellTool.reattach({ shell, jobs, sessions, sessionID: session.id, info }),
+        ShellTool.reattach({ shell, jobs, sessions, sessionID: session.id, info, jobTool: Effect.succeed(false) }),
       )
       yield* Deferred.await(started)
       const result = yield* wait!

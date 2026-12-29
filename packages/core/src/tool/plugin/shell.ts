@@ -22,6 +22,7 @@ import { Permission } from "../../permission.js"
 import { RipgrepBinary } from "../../ripgrep/binary.js"
 import { NonNegativeInt } from "../../schema.js"
 import { Session } from "../../session.js"
+import { JobTool } from "../../session/job-tool.js"
 import { SessionMessage } from "../../session/message.js"
 import { SessionSchema } from "../../session/schema.js"
 import { Shell } from "../../shell.js"
@@ -312,6 +313,8 @@ type Settled = {
   size: number
   // Why it was killed when no exit code or signal of its own tells, e.g. the process daemon stopped.
   killed?: string
+  // Fork (shell-restart-wake): what its notice adds for a session with a job tool (JobTool), if the daemon was lost.
+  runAgain?: string
 }
 
 // The handle of a settled command as its job saw it end.
@@ -349,6 +352,13 @@ const structured = (shell: Shell.Interface, ended: Settled, codeMode: boolean): 
     ? Effect.succeed(ended)
     : finished(shell, ended.info, { maxBytes: CODEMODE_MAX_BYTES, maxLines: null }).pipe(Effect.orElseSucceed(() => ended))
 
+// Fork (shell-restart-wake): the end of a command lost with its process daemon, with how to run it again so that the
+// next loss does not end it, if its session has the tool for it.
+const withRunAgain = (ended: Settled, jobTool: Effect.Effect<boolean>): Effect.Effect<Settled> =>
+  ended.killed === Shell.DAEMON_LOST
+    ? jobTool.pipe(Effect.map((offered) => (offered ? { ...ended, runAgain: JobTool.RUN_AGAIN } : ended)))
+    : Effect.succeed(ended)
+
 // The job that waits on a command for its call (or its session, once backgrounded).
 const startJob = Effect.fnUntraced(function* (
   jobs: Job.Interface,
@@ -360,6 +370,7 @@ const startJob = Effect.fnUntraced(function* (
     readonly notificationID?: SessionMessage.ID
     /** Another server started the command: its job is as old as the command. */
     readonly takenOver?: boolean
+    readonly jobTool: Effect.Effect<boolean>
   },
 ) {
   const info = input.info
@@ -383,10 +394,15 @@ const startJob = Effect.fnUntraced(function* (
     background: input.background,
     ...(input.takenOver ? { started_at: info.time.started } : {}),
     run: finished(shell, info).pipe(
+      Effect.flatMap((ended) => withRunAgain(ended, input.jobTool)),
       Effect.tap((ended) => Deferred.succeed(settled, ended)),
       // The job's own record of the end, which a restart recovers: the header, then the output.
       Effect.map((ended) =>
-        [header(shellState(ended.info), ended.killed ? [ended.killed] : []), ended.output || "(no output)"].join("\n"),
+        [
+          header(shellState(ended.info), ended.killed ? [ended.killed] : []),
+          ended.output || "(no output)",
+          ...(ended.runAgain ? [ended.runAgain] : []),
+        ].join("\n"),
       ),
       // Interrupting the job (its registry closing) stops the command too, unless the server is handing its daemon
       // over: then the command keeps running for the next server.
@@ -448,6 +464,7 @@ const notify = Effect.fnUntraced(function* (
         ...(final.handle.timedOut && input.timeout > 0
           ? [`It ran past its timeout of ${input.timeout} ms and was killed.`]
           : []),
+        ...(ended?.runAgain ? [ended.runAgain] : []),
       ].join("\n")
     : info.status === "error"
       ? (info.error ?? "Command failed")
@@ -521,6 +538,8 @@ export const reattach = Effect.fnUntraced(function* (input: {
   readonly notificationID?: SessionMessage.ID
   /** Whether the command's end starts a turn in its idle session (`notify`). */
   readonly rings?: (ended: ShellSchema.Info | undefined) => Effect.Effect<boolean>
+  /** Whether its session has a job tool (JobTool), asked only if the command is lost with its daemon. */
+  readonly jobTool: Effect.Effect<boolean>
 }) {
   const ids = reattached.get(input.jobs) ?? new Set<ShellSchema.ID>()
   if (!reattached.has(input.jobs)) reattached.set(input.jobs, ids)
@@ -579,6 +598,13 @@ export const Plugin = {
       if (context.codemode) return 0
       return Config.latest(yield* config.entries(), "experimental")?.shell_background_after ?? DEFAULT_TIMEOUT_MS
     })
+
+    // Nothing to wait for: the plugins of a Location that started this command are active.
+    const jobTool = (sessionID: SessionSchema.ID) =>
+      Effect.gen(function* () {
+        const session = yield* sessions.get(sessionID)
+        return JobTool.allowed(yield* ctx.tool.list(), yield* agents.select(session.agent), session)
+      }).pipe(Effect.catchCause(() => Effect.succeed(false)))
 
     const outputLimits = Effect.fnUntraced(function* () {
       const limits = Config.latest(yield* config.entries(), "tool_output")
@@ -761,7 +787,7 @@ export const Plugin = {
     // have told it. Without this the end would be told to no one, and a child whose turn ended waiting on it would
     // never be woken out of the report subagent-report.ts withholds for it.
     const tellEnd = Effect.fnUntraced(function* (sessionID: SessionSchema.ID, info: ShellSchema.Info) {
-      const ended = yield* finished(shell, info)
+      const ended = yield* withRunAgain(yield* finished(shell, info), jobTool(sessionID))
       const seen = yield* look(info.id, { cap: yield* outputLimits() }).pipe(
         Effect.catchTag("Shell.NotFoundError", () => Effect.succeed({ handle: settledHandle(ended), notes: [], info })),
       )
@@ -769,6 +795,7 @@ export const Plugin = {
       const body = [
         header(handle, ended.killed ? [ended.killed, ...seen.notes] : seen.notes),
         handle.output || "(no new output)",
+        ...(ended.runAgain ? [ended.runAgain] : []),
       ].join("\n")
       yield* sessions
         .synthetic({
@@ -963,7 +990,11 @@ export const Plugin = {
               }
             }
 
-            const { job, settled } = yield* startJob(jobs, shell, { sessionID: context.sessionID, info })
+            const { job, settled } = yield* startJob(jobs, shell, {
+              sessionID: context.sessionID,
+              info,
+              jobTool: jobTool(context.sessionID),
+            })
             // Fork (shell-lost-at-restart): a foreground call's command has no record but its call until it settles or
             // moves to the background. A Code Mode script's commands are its own job's to recover.
             if (!background && !context.codemode && Option.isSome(kv)) {

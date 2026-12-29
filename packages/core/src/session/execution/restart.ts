@@ -37,6 +37,7 @@ import { SessionEvent } from "../event.js"
 import { SessionExecution } from "../execution.js"
 import { SessionHistory } from "../history.js"
 import { SessionInbox } from "../inbox.js"
+import { JobTool } from "../job-tool.js"
 import { SessionMessage } from "../message.js"
 import { SessionSchema } from "../schema.js"
 import { StepFailedError } from "../error.js"
@@ -166,6 +167,9 @@ export const layer = (options?: Options) =>
 
       // Fork (RestartWake): when this server had both swept and become ready, in the clock a command's end is stamped with.
       const startup: { over?: number } = {}
+
+      // Fork (RestartWake): asked for the notice of a command this restart cut, on one bound for the whole sweep.
+      const hasJobTool = JobTool.make({ store, instances, scope })
 
       const { stopTree } = SessionStopTree.make(sessions, jobs)
 
@@ -946,7 +950,14 @@ export const layer = (options?: Options) =>
         recovery: Extract<Job.Recovery, { kind: "shell" }>,
         notices: Notices,
       ) {
-        const message = yield* RestartWake.recover(kv, db, store, background, recovery)
+        const message = yield* RestartWake.recover(
+          kv,
+          db,
+          store,
+          background,
+          recovery,
+          background.status === "running" && (yield* hasJobTool(recovery.sessionID)),
+        )
         yield* recoverToolJob(background, recovery, notices, undefined, undefined, message)
       })
 
@@ -980,6 +991,8 @@ export const layer = (options?: Options) =>
           sessions: notices,
           info,
           rings,
+          // Its own bound: this end may come long after the sweep.
+          jobTool: Effect.suspend(() => JobTool.make({ store, instances, scope })(owner.sessionID)),
           ...owner,
         })
       })
@@ -1155,7 +1168,12 @@ export const layer = (options?: Options) =>
             return yield* takeOverShell(shell, info.value, { sessionID }, command, input.notices, input.reattached)
           }
         }
-        const message = yield* RestartWake.lost(kv, db, store, { ...mark, sessionID, shellID })
+        const message = yield* RestartWake.lost(kv, db, store, {
+          ...mark,
+          sessionID,
+          shellID,
+          jobTool: yield* hasJobTool(sessionID),
+        })
         yield* input.notices.synthetic({ ...message, sessionID, resume: false, source: "restart" }).pipe(
           // A session deleted since owes nobody the notice; a conflict means its ID was already admitted.
           Effect.catchTag("Session.NotFoundError", () => Effect.void),

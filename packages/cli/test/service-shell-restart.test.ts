@@ -175,7 +175,7 @@ serviceTest(
     // with the cancelled notice, as the command's own end would have; nothing reran the command.
     const woken = await until(async () => model.asked.find((asked) => asked.last.includes(NOTICE)), 60_000)
     expect(woken.last).toMatch(
-      /^<background-result kind="shell" id="(sh_\w+)" state="cancelled" command="[^\n]*echo bg-finished-A">\n\1 · cancelled · started [^\n]+ before this notice\nCommand cancelled because the server restarted [^\n]*Nothing was rerun[^\n]*\n<\/background-result>$/,
+      /^<background-result kind="shell" id="(sh_\w+)" state="cancelled" command="[^\n]*echo bg-finished-A">\n\1 · cancelled · started [^\n]+ before this notice\nCommand cancelled because the server restarted [^\n]*Nothing was rerun: check what it left behind, and run it again if it is still needed\.\n<\/background-result>$/,
     )
     const listed = (await api(after, home, "GET", `/api/session/${session}/message?type=synthetic&limit=20`)) as {
       data: ReadonlyArray<{ text: string; metadata: object }>
@@ -197,6 +197,52 @@ serviceTest(
     await ready(home)
     await Bun.sleep(2_000)
     expect(model.asked.slice(asked).filter((request) => request.last.includes(NOTICE))).toEqual([])
+  },
+  120_000,
+)
+
+serviceTest(
+  "a background shell command stopped by a signal-begun restart names the job tool to a session that has one",
+  async () => {
+    await using home = await serviceHome()
+    await using model = scriptedModel(jobs(home))
+    // The config directory's plugins load on their own.
+    const plugins = path.join(home.root, "config", "plugins")
+    await fs.mkdir(plugins)
+    await fs.writeFile(
+      path.join(plugins, "job.js"),
+      `export default {
+  id: "test-job-tool",
+  async setup(context) {
+    await context.tool.transform((editor) =>
+      editor.add({
+        name: "job",
+        description: "Runs a command that outlives the server",
+        input: { type: "object", properties: {}, additionalProperties: false },
+        execute: async () => ({ content: "ok" }),
+      }),
+    )
+  },
+}
+`,
+    )
+    await home.configure(model.port)
+    const before = await boot(home)
+    const session = await open(before, home)
+    await prompt(before, home, session, "run-shell A")
+    const pid = await started(home, model, "A")
+
+    signal(before.pid, "SIGTERM")
+    await until(async () => (alive(before.pid) ? undefined : true), 60_000)
+    await until(async () => (alive(pid) ? undefined : true), 30_000)
+    await cli(home, "service", "start")
+    await ready(home)
+
+    const woken = await until(async () => model.asked.find((asked) => asked.last.includes(NOTICE)), 60_000)
+    expect(woken.last).toMatch(
+      /^<background-result kind="shell" id="(sh_\w+)" state="cancelled" command="[^\n]*echo bg-finished-A">\n\1 · cancelled · started [^\n]+ before this notice\nCommand cancelled because the server restarted [^\n]*Nothing was rerun[^\n]* To run it again so that it survives a restart, start it with the job tool\.\n<\/background-result>$/,
+    )
+    expect(woken.last.split("start it with the job tool")).toHaveLength(2)
   },
   120_000,
 )

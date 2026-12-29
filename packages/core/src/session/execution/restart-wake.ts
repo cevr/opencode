@@ -23,6 +23,7 @@ import { ShellResult } from "../../shell/result.js"
 import type { SessionExecution } from "../execution.js"
 import { SessionAdmission } from "../admission.js"
 import { SessionInbox } from "../inbox.js"
+import { JobTool } from "../job-tool.js"
 import { SessionMessage } from "../message.js"
 import type { SessionSchema } from "../schema.js"
 import type { SessionStore } from "../store.js"
@@ -119,6 +120,7 @@ export const recover = Effect.fnUntraced(function* (
   store: SessionStore.Interface,
   background: Job.Background,
   recovery: Extract<Job.Recovery, { kind: "shell" }>,
+  jobTool: boolean,
 ) {
   if (background.status === "cancelled") return undefined
   // Read before the row is completed: when the command started.
@@ -134,7 +136,12 @@ export const recover = Effect.fnUntraced(function* (
       shellID: recovery.shellID,
       command: recovery.command,
       state: "cancelled",
-      text: cancelled({ shellID: recovery.shellID, startedAt: command.startedAt, now: yield* Clock.currentTimeMillis }),
+      text: cancelled({
+        shellID: recovery.shellID,
+        startedAt: command.startedAt,
+        now: yield* Clock.currentTimeMillis,
+        jobTool,
+      }),
     }),
   }
 })
@@ -154,6 +161,7 @@ export const lost = Effect.fnUntraced(function* (
     readonly file: string
     readonly startedAt: number
     readonly cancelClears?: boolean
+    readonly jobTool: boolean
   },
 ) {
   const id = SessionMessage.ID.create()
@@ -174,15 +182,20 @@ export const lost = Effect.fnUntraced(function* (
       command: input.command,
       state: "cancelled",
       text: [
-        cancelled({ shellID: input.shellID, startedAt: input.startedAt, now }),
+        cancelled({ shellID: input.shellID, startedAt: input.startedAt, now, jobTool: input.jobTool }),
         `Its output up to the restart is in ${input.file}.`,
       ].join("\n"),
     }),
   }
 })
 
-/** The body of the notice of a background command the restart stopped. */
-const cancelled = (input: { readonly shellID: string; readonly startedAt?: number; readonly now: number }) =>
+/** The body of the notice of a background command the restart stopped. `jobTool`: its session has one (JobTool). */
+const cancelled = (input: {
+  readonly shellID: string
+  readonly startedAt?: number
+  readonly now: number
+  readonly jobTool: boolean
+}) =>
   [
     [
       input.shellID,
@@ -192,7 +205,8 @@ const cancelled = (input: { readonly shellID: string; readonly startedAt?: numbe
         : [`started ${duration(Math.max(0, input.now - input.startedAt))} before this notice`]),
     ].join(" · "),
     // Upstream's words first, so what reads them still matches.
-    "Command cancelled because the server restarted (a reboot, a crash or a service stop), partway through; how long it ran before that is not known. Nothing was rerun: check what it left behind, and run it again if it is still needed.",
+    "Command cancelled because the server restarted (a reboot, a crash or a service stop), partway through; how long it ran before that is not known. Nothing was rerun: check what it left behind, and run it again if it is still needed." +
+      (input.jobTool ? ` ${JobTool.RUN_AGAIN}` : ""),
   ].join("\n")
 
 type Owed = {
