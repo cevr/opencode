@@ -25,6 +25,7 @@ import { Session } from "../../session.js"
 import { SessionBackground } from "../../session/background.js"
 import { SessionContext } from "../../session/context.js"
 import { SessionEvent } from "../../session/event.js"
+import { SessionInbox } from "../../session/inbox.js"
 import type { SessionMessage } from "../../session/message.js"
 import { SessionSchema } from "../../session/schema.js"
 import { SessionMessageTable } from "../../session/sql.js"
@@ -354,7 +355,12 @@ export const Plugin = {
               continue
             }
             const pendingItems = yield* sessions.inbox(sessionID).pipe(Effect.orElseSucceed(() => []))
-            if (!pendingItems.some((item) => item.type === "user" || item.type === "synthetic")) continue
+            if (
+              !pendingItems.some(
+                (item) => (item.type === "user" || item.type === "synthetic") && !SessionInbox.isHeldItem(item),
+              )
+            )
+              continue
             const next = yield* Effect.result(resumeSession(sessionID))
             if (Result.isFailure(next)) return yield* Effect.fail(next.failure)
           }

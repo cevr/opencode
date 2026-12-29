@@ -6,6 +6,7 @@ import { Flag } from "../../flag.js"
 import { Job } from "../../job.js"
 import type { JobList } from "../../job/list.js"
 import { Session } from "../../session.js"
+import { SessionInbox } from "../../session/inbox.js"
 import { SessionStopTree } from "../../session/stop-tree.js"
 import { SessionBackground } from "../../session/background.js"
 import { CodeModeAgents } from "../../codemode/agents.js"
@@ -43,7 +44,17 @@ export const Plugin = {
     const hasPendingReport = (callerID: Session.ID, key: "jobID" | "childID", id: string) =>
       sessions.inbox(callerID).pipe(
         Effect.orElseSucceed(() => []),
-        Effect.map((inbox) => inbox.some((item) => item.type === "synthetic" && item.payload.metadata?.[key] === id)),
+        Effect.map((inbox) =>
+          inbox.some(
+            (item) =>
+              item.type === "synthetic" &&
+              item.payload.metadata?.[key] === id &&
+              // Fork (plugin holds): a plugin's own held input is no report of the work, whatever it names.
+              SessionInbox.holding(item.payload.metadata) !== "plugin" &&
+              // Fork (waiting report): nor is a child's word that it still waits: the stop then cancelled it, unfinished.
+              !SessionInbox.saysWaiting(item.payload.metadata),
+          ),
+        ),
       )
 
     // Only the caller's own running work; another session's jobs read as missing.

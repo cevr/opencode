@@ -9,7 +9,7 @@ import { waitOffered } from "../wait-guidance.js"
 import { Job } from "../../job.js"
 import type { JobList } from "../../job/list.js"
 import { Session } from "../../session.js"
-import type { SessionInbox } from "../../session/inbox.js"
+import { SessionInbox } from "../../session/inbox.js"
 import { ToolOutput } from "../../tool-output.js"
 
 export const name = "wait"
@@ -197,6 +197,8 @@ export const Plugin = {
                 for (const item of inboxItems) {
                   if (item.type !== "synthetic") continue
                   const meta = item.payload.metadata
+                  // Fork (plugin holds): a plugin's own held input is no result, whatever job or child it names.
+                  if (SessionInbox.holding(meta) === "plugin") continue
                   // A background result names the job or child session it reports, whatever wrote it. Other synthetic
                   // messages, such as a user's shell command failing to start, name neither and are left in the inbox.
                   const jobID =

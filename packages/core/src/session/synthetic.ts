@@ -39,7 +39,8 @@ export const make = Effect.fnUntraced(function* (wake: (id: SessionSchema.ID) =>
     if (session.time.archived && rule === "refuse")
       return yield* Effect.die(new SessionAdmission.Refused(sessionID, "archived"))
     const id = input.id ?? SessionMessage.ID.create()
-    const resume = input.resume !== false
+    // Fork (plugin holds): held input starts no turn, whatever its sender asked.
+    const resume = input.resume !== false && SessionInbox.holding(input.metadata) === undefined
     const user = rule === "user" && !input.decided
     const decide = SessionAdmission.commit({ db, store, sessionID, inputID: id, rule })
     const admitted = yield* SessionAdmission.refused(

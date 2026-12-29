@@ -23,8 +23,8 @@ export type Owner = "root" | "owing" | "reported"
 
 /**
  * Whether the end of a subagent's work would give its parent a report, by the stored rows SubagentReport itself goes by:
- * its subagent job is still running, no report of it was ever given (no `SessionExecution.TOLD` mark), or it was given
- * a task after the last one.
+ * its subagent job is still running, no report of it was ever given (no `SessionExecution.TOLD` mark), what it was last
+ * given was progress of a task still open (`SessionExecution.isOpen`), or it was given a task after the last one.
  */
 const owesReport = Effect.fnUntraced(function* (kv: KV.Interface, db: DB, sessionID: SessionSchema.ID) {
   const job = yield* db
@@ -35,6 +35,8 @@ const owesReport = Effect.fnUntraced(function* (kv: KV.Interface, db: DB, sessio
     .get()
     .pipe(Effect.orDie)
   if (job !== undefined) return true
+  // Fork (waiting report): its parent was given progress, not the result.
+  if (yield* SessionExecution.isOpen(kv, sessionID)) return true
   const mark = yield* kv.get(SessionExecution.TOLD + sessionID)
   return typeof mark !== "number" || (yield* SessionExecution.isTasked(db, sessionID, mark))
 })
@@ -57,7 +59,9 @@ export const standing = Effect.fnUntraced(function* (
     .get()
     .pipe(Effect.orDie)
   const owner: Owner = !subagent ? "root" : (yield* owesReport(kv, db, sessionID)) ? "owing" : "reported"
-  return { owner, askedAt: asked?.at }
+  // Fork (waiting report): its last turn ended on lasting work, whose end its task waits for.
+  const open = owner === "owing" && (yield* SessionExecution.isOpen(kv, sessionID))
+  return { owner, open, askedAt: asked?.at }
 })
 
 const STATES = ["completed", "error", "cancelled", "running", "unknown"] as const

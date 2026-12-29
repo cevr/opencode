@@ -35,6 +35,11 @@ const table: ReadonlyArray<readonly [string, RestartWake.Killed, boolean]> = [
     true,
   ],
   ["a waited-on subagent's detached command", { ...root, owner: "owing", detached: true }, false],
+  [
+    "a detached command a subagent's open task waits on",
+    { ...root, owner: "owing", open: true, detached: true },
+    true,
+  ],
   // One whose parent has its report.
   ["a reported subagent's command", { ...root, owner: "reported" }, false],
   ["a reported subagent's from before its newest prompt", { ...root, owner: "reported", startedAt: ASKED - 1 }, false],

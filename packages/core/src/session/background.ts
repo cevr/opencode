@@ -115,6 +115,7 @@ type PendingInboxSource = {
       readonly type: string
       readonly delivery: string
       readonly time: { readonly created: DateTime.DateTime }
+      readonly payload?: unknown
     }>
   >
   readonly children: (sessionID: SessionSchema.ID) => Effect.Effect<ReadonlyArray<SessionSchema.ID>>
@@ -136,6 +137,8 @@ const pendingInTree = Effect.fnUntraced(function* (
     for (const row of pending) {
       if (row.type !== "user" && row.type !== "synthetic") continue
       if (row.delivery !== "steer" && row.delivery !== "queue") continue
+      // Fork (plugin holds): held input keeps no Session working, so nothing waits for it.
+      if (SessionInbox.isHeldItem(row)) continue
       rows.push({
         item: {
           sessionID: current,
@@ -194,6 +197,7 @@ export const pendingInboxTree = Effect.fn("SessionBackground.pendingInboxTree")(
         readonly type: string
         readonly delivery: string
         readonly time: { readonly created: DateTime.DateTime }
+        readonly payload?: unknown
       }>
     >
     readonly children: (sessionID: SessionSchema.ID) => Effect.Effect<ReadonlyArray<SessionSchema.ID>>

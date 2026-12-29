@@ -1804,7 +1804,7 @@ export const layer = (options?: Options) =>
               if (!session?.parentID || Automation.isRunSession(sessionID)) return false
               if (CodeModeAgents.sessionMarker(sessionID, session.metadata) !== undefined) return false
               const mark = yield* kv.get(SessionExecution.TOLD + sessionID)
-              if (typeof mark !== "number") return false
+              if (typeof mark !== "number" || (yield* SessionExecution.isOpen(kv, sessionID))) return false
               // Its last turn's end: one its parent was given, and not a cut (a cut child's shell runs on to drive its
               // next report: report after cancel).
               const last = yield* db
@@ -2052,6 +2052,8 @@ export const layer = (options?: Options) =>
           // inputs no longer in an inbox go. Later notices wake their owners as any other.
           yield* Effect.ignoreCause(RestartWake.wakeOwed({ kv, db, store, execution, skip: claimed, scope }))
           yield* Effect.ignoreCause(SessionAdmission.sweep(db))
+          // Fork (waiting report): what the sweep recovered is delivered or running, so an answer nobody has now is lost.
+          if (execution.redeliverSubagentReports) yield* execution.redeliverSubagentReports()
         }).pipe(Effect.scoped),
       }
 

@@ -328,8 +328,13 @@ describe("RestartWake through the whole app", () => {
           yield* sessions.prompt({ sessionID: child.id, text: "run job-0" })
           yield* until(() => daemon.processes.length === 1)
           yield* sessions.wait(child.id)
-          // Its parent was given its last turn (a report a server before this change sent while the shell ran).
+          // Its parent was given its last turn as its result (a report a server before this change sent while the shell
+          // ran), so its task is not open.
           yield* Context.get(one, KV.Service).set(SessionExecution.TOLD + child.id, Number.MAX_SAFE_INTEGER)
+          yield* Context.get(one, KV.Service).set(SessionExecution.GIVEN + child.id, {
+            seq: Number.MAX_SAFE_INTEGER,
+            held: true,
+          })
           yield* Scope.close(first, Exit.void)
           daemon.processes.splice(0)
 
@@ -1006,9 +1011,15 @@ describe("restart-cancelled shell routes over generated histories", () => {
               yield* sessions.interrupt(childID)
               yield* sessions.wait(childID)
             }
-            if (each.older)
+            if (each.older) {
               yield* Context.get(one, KV.Service).set(SessionExecution.TOLD + childID, Number.MAX_SAFE_INTEGER)
-            else expect(yield* heard).toHaveLength(1)
+              // The report that server gave at the child's end, listing the command as running.
+              yield* sessions.synthetic({
+                sessionID: parent.id,
+                text: `<background-result kind="subagent" sessionID="${childID}" state="running" description="restart child">\nok\n</background-result>`,
+                metadata: { source: "subagent", childID, state: "completed" },
+              })
+            } else expect(yield* heard).toHaveLength(1)
             yield* sessions.wait(parent.id)
             yield* Effect.sleep(300)
             const command = daemon.processes[0]!
@@ -1034,6 +1045,10 @@ describe("restart-cancelled shell routes over generated histories", () => {
             if (each.older) yield* db.delete(JobTable).where(eq(JobTable.child_session_id, childID)).run()
             if (aged) {
               yield* db.run(sql`update session_message set time_created = time_created - ${HOURS}`)
+              // An answer's end is dated in its message.
+              yield* db.run(
+                sql`update session_message set data = json_set(data, '$.time.completed', json_extract(data, '$.time.completed') - ${HOURS}) where type = 'assistant' and json_extract(data, '$.time.completed') is not null`,
+              )
               yield* db.run(sql`update job set time_created = time_created - ${HOURS}`)
               yield* db.run(
                 sql`update kv set value = json_set(value, '$.startedAt', json_extract(value, '$.startedAt') - ${HOURS}) where key like 'shell.inflight:%'`,

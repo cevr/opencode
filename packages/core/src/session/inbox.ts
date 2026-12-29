@@ -510,7 +510,7 @@ export const list = Effect.fn("SessionInbox.list")(function* (db: DatabaseServic
   return (yield* SessionBlob.hydrateInbox(db, yield* listRows(db, sessionID))).map(fromRow)
 })
 
-/** Promotable inbox rows across Sessions, oldest first by admission order. */
+/** Promotable inbox rows across Sessions, oldest first by admission order; held input ({@link holding}) is none. */
 export const listPromotable = Effect.fn("SessionInbox.listPromotable")(function* (
   db: DatabaseService,
   sessionIDs: ReadonlyArray<SessionSchema.ID>,
@@ -521,6 +521,8 @@ export const listPromotable = Effect.fn("SessionInbox.listPromotable")(function*
       sessionID: SessionInboxTable.session_id,
       type: SessionInboxTable.type,
       delivery: SessionInboxTable.delivery,
+      id: SessionInboxTable.id,
+      payload: SessionInboxTable.payload,
     })
     .from(SessionInboxTable)
     .where(
@@ -532,6 +534,7 @@ export const listPromotable = Effect.fn("SessionInbox.listPromotable")(function*
   return rows.flatMap((row) => {
     if (row.type !== "user" && row.type !== "synthetic") return []
     if (row.delivery !== "steer" && row.delivery !== "queue") return []
+    if (isHeld(promotion(row))) return []
     return [{ sessionID: row.sessionID, type: row.type, delivery: row.delivery }]
   })
 })
@@ -571,9 +574,15 @@ export type Prompt = {
   readonly id: SessionMessage.ID
   readonly type: "user" | "synthetic"
   readonly delivery: Delivery
-  /** Fork (held notices): the child a held waiting notice is of ({@link HELD_SOURCE}); such a prompt wakes nothing. */
+  /**
+   * Fork (held notices): set on held input ({@link holding}), which wakes nothing: the child a waiting notice is of (only
+   * a child's latest is delivered), else the input's own ID, as each held report or plugin's input is delivered.
+   */
   readonly held?: string
-  /** Fork (held notices): the child whose news this input is (its metadata's `childID`), which drops that child's held notice. */
+  /**
+   * Fork (held notices): the child whose news this input is (its metadata's `childID`), which drops that child's held
+   * notice. Never set on a plugin's held input.
+   */
   readonly child?: string
 }
 
@@ -586,6 +595,42 @@ export type Prompt = {
  * subagents/child-wake.ts: `delivery` (waiting holds, every other kind wakes), `fold` and `release`.
  */
 export const HELD_SOURCE = "subagent-waiting"
+
+/**
+ * Fork (waiting report): the source of a child's progress notice: what it said while work it started still runs
+ * (execution/subagent-report.ts `tellProgress`). It wakes the parent as a report does, and a plugin may hold it as one,
+ * but it settles nothing: the child's task is still open.
+ */
+export const PROGRESS_SOURCE = "subagent-progress"
+
+/** Fork (waiting report): whether a synthetic message says that its child still waits on work, so is no result of it. */
+export const saysWaiting = (metadata: { readonly [key: string]: unknown } | undefined) =>
+  metadata?.source === HELD_SOURCE || metadata?.source === PROGRESS_SOURCE
+
+/**
+ * Fork (plugin holds): whether a synthetic message is held input, and what it is: `waiting`, a child's waiting notice
+ * ({@link HELD_SOURCE}); `report`, a child's report or progress a plugin answered "held" for (`experimental.subagent.report`); or
+ * `plugin`, any other message a sender marked `metadata.held: true` under a `metadata.source` of its own. All three
+ * start no turn and steer none, wait in the inbox (a restart included) and are delivered once with the next turn's
+ * start. Only the first two are about a child: a reader that looks for a child's news skips `plugin`.
+ */
+export const holding = (
+  metadata: { readonly [key: string]: unknown } | undefined,
+): "waiting" | "report" | "plugin" | undefined => {
+  const source = metadata?.source
+  if (source === HELD_SOURCE) return typeof metadata?.childID === "string" ? "waiting" : undefined
+  if (metadata?.held !== true || typeof source !== "string" || source === "") return undefined
+  return (source === "subagent" || source === PROGRESS_SOURCE) && typeof metadata.childID === "string"
+    ? "report"
+    : "plugin"
+}
+
+/** Fork (plugin holds): {@link holding} of a pending item: input that keeps no session working and that nobody waits for. */
+export const isHeldItem = (item: { readonly type: string; readonly payload?: unknown }) => {
+  if (item.type !== "synthetic" || typeof item.payload !== "object" || item.payload === null) return false
+  const metadata = "metadata" in item.payload ? item.payload.metadata : undefined
+  return typeof metadata === "object" && metadata !== null && holding({ ...metadata }) !== undefined
+}
 
 /** A pending control the runner handles itself; only a compaction's (its recorded reason) or a move's payload is read. */
 export type Control =
@@ -665,16 +710,20 @@ const isHeld = (item: Promotion): item is Prompt & { readonly held: string } =>
 
 /**
  * Fork (held notices): what a promotion of `promoted` (real input) does with the held notices among `pending`: those
- * superseded (an older one of the same child, or one of a child the promoted input is news of) are dropped, and the
- * rest ride along when the promotion starts a turn, oldest first.
+ * superseded (an older one of the same child, or one of a child the promoted input or a later held report is news of)
+ * are dropped, and the rest ride along when the promotion starts a turn, oldest first. A held report and a plugin's
+ * held input are never superseded.
  */
 export function held(pending: ReadonlyArray<Promotion>, promoted: ReadonlyArray<Prompt>, starts: boolean) {
   const notices = pending.filter(isHeld)
   const news = new Set(promoted.flatMap((item) => (item.child === undefined ? [] : [item.child])))
   const latest = new Map(notices.map((item) => [item.held, item.id]))
-  const live = (item: (typeof notices)[number]) => !news.has(item.held) && latest.get(item.held) === item.id
+  // A held report is pending news of its child: it supersedes the notices before it, as the report it is would.
+  const reported = new Map(notices.flatMap((item, index) => (item.child === undefined ? [] : [[item.child, index]])))
+  const live = (item: (typeof notices)[number], index: number) =>
+    !news.has(item.held) && latest.get(item.held) === item.id && (reported.get(item.held) ?? -1) < index
   return {
-    drop: notices.filter((item) => !live(item)),
+    drop: notices.filter((item, index) => !live(item, index)),
     ride: starts ? notices.filter(live) : [],
   }
 }
@@ -747,7 +796,11 @@ const promoteUnlocked = (
     const rows = yield* pending(db, sessionID)
     const next = plan(rows, scope)
     if (next._tag === "Control") return undefined
-    if (next._tag !== "Promote") return 0
+    if (next._tag !== "Promote") {
+      // Fork (plugin holds): a turn started without input (an explicit resume) reads what a plugin held.
+      const kept = starts ? held(rows, [], true).ride.filter((item) => item.held === item.id) : []
+      return kept.length === 0 ? 0 : yield* publish(db, bus, sessionID, kept)
+    }
     // Fork (held notices): the held notices this promotion supersedes go; the rest ride with a turn's start, first.
     const notices = held(rows, next.items, starts)
     yield* Effect.forEach(notices.drop, (item) => dropHeld(bus, sessionID, item.id), { discard: true })
@@ -812,10 +865,11 @@ const promotion = (
   // Fork (held notices): a child's held waiting notice, and the child other input is news of.
   const metadata = decodeSynthetic(row.payload).metadata
   const child = typeof metadata?.childID === "string" ? metadata.childID : undefined
-  if (child === undefined) return { id: row.id, type: row.type, delivery: row.delivery }
-  return metadata?.source === HELD_SOURCE
-    ? { id: row.id, type: row.type, delivery: row.delivery, held: child }
-    : { id: row.id, type: row.type, delivery: row.delivery, child }
+  const base = { id: row.id, type: row.type, delivery: row.delivery }
+  const hold = holding(metadata)
+  if (hold === "waiting") return { ...base, held: child }
+  if (hold === "plugin") return { ...base, held: row.id }
+  return { ...base, ...(hold === "report" ? { held: row.id } : {}), ...(child === undefined ? {} : { child }) }
 }
 
 /**

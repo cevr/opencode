@@ -57,6 +57,8 @@ export type Killed = {
    * wait on.
    */
   readonly owner: SessionAwaited.Owner
+  /** Fork (waiting report): a subagent whose task is open on lasting work: its detached command is what it waits on. */
+  readonly open?: boolean
   /** It ended by itself, with a real result for whoever still works on it. */
   readonly ended?: boolean
   /** It has a job row: it ran in the background. Without one it was a foreground call that outlived its turn. */
@@ -75,7 +77,7 @@ export type Killed = {
  * subagent runs once its parent has its report, nor on what a root ran for an earlier task (started before the newest
  * user message, which a turn another notice started does not move). Of the rest, a command that ended by itself is
  * waited on, and a killed one is when it is a plain command of a subagent that owes its parent a report, or a root's
- * plain background command. A session not woken is told at its next turn. One cut mid-turn goes on by its claim,
+ * plain background command. So is a detached one of a subagent whose task is open on it. A session not woken is told at its next turn. One cut mid-turn goes on by its claim,
  * whatever this says.
  */
 export const isAwaited = (killed: Killed) => {
@@ -83,7 +85,7 @@ export const isAwaited = (killed: Killed) => {
   if (killed.owner === "root" && killed.askedAt !== undefined && killed.startedAt < killed.askedAt) return false
   return (
     killed.ended === true ||
-    (!killed.detached && killed.cancelClears && (killed.owner === "owing" || killed.background))
+    ((!killed.detached || killed.open === true) && killed.cancelClears && (killed.owner === "owing" || killed.background))
   )
 }
 
