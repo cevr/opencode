@@ -25,8 +25,8 @@ import { SessionTable } from "./sql.js"
  * here lives in memory. Every write pins `time_updated`: operational bookkeeping never reorders
  * the session list.
  *
- * These are flat statements: callers that read and write (`take`, `claimAndTake`) run them
- * inside a transaction they own.
+ * These are flat statements: callers that read and write run them inside a transaction they own.
+ * The claim's owner, and the move from a ringing doorbell into a claim, are SessionOwnership's.
  */
 
 type DatabaseService = Database.Interface["db"]
@@ -72,26 +72,6 @@ export const take = Effect.fnUntraced(function* (db: DatabaseService, sessionID:
   return taken !== undefined
 })
 
-/**
- * Moves the doorbell into a claim: sets `time_suspended` when unclaimed and takes the doorbell,
- * atomically with `Execution.Started`. An unforced start that takes nothing claims nothing: it
- * was silenced and rolls back.
- */
-export const claimAndTake = Effect.fnUntraced(function* (
-  db: DatabaseService,
-  sessionID: SessionSchema.ID,
-  time: number,
-) {
-  const taken = yield* db
-    .update(SessionTable)
-    .set({ time_suspended: sql`coalesce(${SessionTable.time_suspended}, ${time})`, doorbell: false, ...pinned })
-    .where(ringing(sessionID))
-    .returning({ id: SessionTable.id })
-    .get()
-    .pipe(Effect.orDie)
-  return taken !== undefined
-})
-
 /** Silences the doorbell. */
 export const silence = (db: DatabaseService, sessionID: SessionSchema.ID) =>
   db
@@ -105,7 +85,7 @@ export const silence = (db: DatabaseService, sessionID: SessionSchema.ID) =>
 export const abandon = (db: DatabaseService, sessionID: SessionSchema.ID) =>
   db
     .update(SessionTable)
-    .set({ time_suspended: null, resume_attempts: 0, doorbell: false, ...pinned })
+    .set({ time_suspended: null, owner: null, resume_attempts: 0, doorbell: false, ...pinned })
     .where(eq(SessionTable.id, sessionID))
     .run()
     .pipe(Effect.orDie, Effect.asVoid)

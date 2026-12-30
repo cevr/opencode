@@ -13,10 +13,11 @@ import { KVTable } from "../kv/sql.js"
 import { SessionBackground } from "./background.js"
 import { SessionCompaction } from "./compaction.js"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
-import type { StepFailedError } from "./error.js"
+import { OwnedError, type StepFailedError } from "./error.js"
 import { SessionDoorbell } from "./doorbell.js"
 import { SessionEvent } from "./event.js"
 import { SessionInbox } from "./inbox.js"
+import { SessionOwnership } from "./ownership.js"
 import { SubagentReport } from "./execution/subagent-report.js"
 import { SessionProjector } from "./projector.js"
 import { SessionRunCoordinator } from "./run-coordinator.js"
@@ -236,7 +237,8 @@ export const layer = Layer.effect(
     const jobs = yield* Job.Service
     const inbox = yield* SessionInbox.Service
     const scope = yield* Effect.scope
-    const db = (yield* Database.Service).db
+    const database = yield* Database.Service
+    const db = database.db
     const kv = yield* KV.Service
     const stopped = (sessionID: SessionSchema.ID) =>
       kv.get(STOPPED + sessionID).pipe(Effect.map((mark) => mark !== undefined))
@@ -261,6 +263,8 @@ export const layer = Layer.effect(
     // stop: it rolls back and publishes nothing.
     // A start that a stop overtook (`live` is false) takes nothing: the doorbell belongs to the
     // stop, and settlement reads it for any successor.
+    // A Session another live server drains is not taken either (SessionOwnership): that start fails
+    // here, before its drain settles a call or writes a word.
     const claimOnCommit = (sessionID: SessionSchema.ID, force: boolean, live: () => boolean, continued: boolean) => ({
       commit: () =>
         Effect.gen(function* () {
@@ -275,7 +279,7 @@ export const layer = Layer.effect(
             yield* store.claim(sessionID)
             return
           }
-          const taken = yield* SessionDoorbell.claimAndTake(db, sessionID, Date.now())
+          const taken = yield* SessionOwnership.take(database, sessionID, { bell: true })
           if (!force && !taken) return yield* Effect.fail(new Silenced())
           if (!taken) yield* store.claim(sessionID)
         }),
@@ -729,7 +733,11 @@ export const layer = Layer.effect(
     const coordinator = yield* SessionRunCoordinator.make<SessionSchema.ID, SessionRunner.RunError, InterruptReason>({
       doorbell: {
         ring: (sessionID) => SessionDoorbell.ring(db, sessionID),
-        peek: (sessionID) => SessionDoorbell.peek(db, sessionID),
+        // A bell that rings for another live server's Session is that server's to hear, as its turn ends.
+        peek: Effect.fnUntraced(function* (sessionID) {
+          if (!(yield* SessionDoorbell.peek(db, sessionID))) return false
+          return (yield* SessionOwnership.heldBy(database, sessionID)) === undefined
+        }),
         // Serialized with `interrupt`'s transaction, so a stop either precedes the take (and the
         // doorbell is the stop's) or follows it (and the taken work belongs to the stopped intent).
         take: (sessionID, live) =>
@@ -746,15 +754,22 @@ export const layer = Layer.effect(
           const before = yield* jobs.currentGeneration(sessionID)
           const event = yield* bus
             .publish(SessionEvent.Execution.Started, { sessionID }, claimOnCommit(sessionID, force, live, continued))
-            .pipe(Effect.catchTag("Silenced", () => Effect.succeed(undefined)))
-          if (event === undefined) return "silenced" as const
+            .pipe(
+              Effect.catchTag("Silenced", () => Effect.succeed("silenced" as const)),
+              // No failure of the lifecycle: handed to the coordinator, whose callers hear it.
+              Effect.catchTag("Session.OwnedError", (error) => Effect.succeed(error)),
+            )
+          if (event === "silenced" || event instanceof OwnedError) return event
           const bound = before?.running ? before : yield* jobs.currentGeneration(sessionID)
           subagentReport.started(sessionID, {
             startedSeq: event.durable.seq,
             boundGeneration: bound?.running ? bound.generation : undefined,
           })
           return true
-        }).pipe((effect) => logLifecycle(sessionID, effect)),
+        }).pipe(
+          (effect) => logLifecycle(sessionID, effect),
+          Effect.flatMap((started) => (started instanceof OwnedError ? Effect.fail(started) : Effect.succeed(started))),
+        ),
       // A drain starts on the next turn of the event loop, not inside the wake: loading the history
       // and building the request is one long synchronous stretch (tens to hundreds of ms on a large
       // session), and the events and replies of what woke it (an answer's message, its form closing)
@@ -852,7 +867,9 @@ export const layer = Layer.effect(
                 // boolean doorbell drains queued prompts in order after the control work finishes.
                 const next = options?.resume ? yield* SessionInbox.boundary(db, sessionID, "control") : undefined
                 const resumable = next?._tag === "Control" || next?._tag === "Promote"
-                yield* SessionDoorbell.silence(db, sessionID)
+                // Another live server's Session keeps its bell: its turn is not this server's to stop.
+                if ((yield* SessionOwnership.heldBy(database, sessionID)) === undefined)
+                  yield* SessionDoorbell.silence(db, sessionID)
                 if (resumable) yield* SessionDoorbell.ring(db, sessionID)
                 return { interrupted: yield* coordinator.interrupt(sessionID, "user"), resumable }
               }),

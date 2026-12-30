@@ -3,6 +3,7 @@ import { SqliteClient } from "@effect/sql-sqlite-bun"
 import { EffectDrizzleSqlite } from "@opencode/core/database/drizzle"
 import { Database } from "@opencode/core/database/database"
 import { DatabaseMigration } from "@opencode/core/database/migration"
+import { DatabaseOwner } from "@opencode/core/database/owner"
 import { migrations } from "@opencode/core/database/migration.gen"
 import { V1Migration } from "@opencode/core/database/v1-migration"
 import { SessionMessage } from "@opencode/core/session/message"
@@ -75,6 +76,7 @@ const session = (
   time_compacting: 3,
   time_archived: null,
   time_suspended: null,
+  owner: null,
   resume_attempts: 0,
   doorbell: false,
   ...overrides,
@@ -898,7 +900,7 @@ describe("V1Migration database workflow", () => {
         return yield* effect.pipe(
           Effect.provide(
             AppNodeBuilder.build(LayerNode.group([Project.node, Database.node, FSUtil.node]), [
-              Database.node.replace(Layer.succeed(Database.Service, { db })),
+              Database.node.replace(Layer.succeed(Database.Service, { db, owner: DatabaseOwner.alone() })),
             ]),
           ),
         )
@@ -962,7 +964,7 @@ describe("V1Migration database workflow", () => {
           const migrate = V1Migration.run().pipe(
             Effect.provide(
               AppNodeBuilder.build(LayerNode.group([Project.node, Database.node, FSUtil.node]), [
-                Database.node.replace(Layer.succeed(Database.Service, { db })),
+                Database.node.replace(Layer.succeed(Database.Service, { db, owner: DatabaseOwner.alone() })),
               ]),
             ),
           )

@@ -1,0 +1,171 @@
+everystate -config OneOwner.today.cfg OneOwner.tla (exit 12)
+
+Error: Invariant Paired is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ proc = [runA |-> "off", service |-> "up", next |-> "off"]
+/\ stalls = 0
+/\ wants = [runA |-> FALSE, service |-> FALSE, next |-> FALSE]
+/\ open = FALSE
+/\ prompts = 0
+/\ hist = <<>>
+/\ left = [runA |-> 0, service |-> 0, next |-> 0]
+/\ drain = [runA |-> 0, service |-> 0, next |-> 0]
+/\ saw = [runA |-> FALSE, service |-> FALSE, next |-> FALSE]
+/\ turn = 0
+/\ call = [runA |-> 0, service |-> 0, next |-> 0]
+/\ inbox = 0
+/\ owner = "none"
+
+State 2: <Stall("service") line 79, col 3 to line 81, col 65 of module OneOwner>
+/\ proc = [runA |-> "off", service |-> "stalled", next |-> "off"]
+/\ stalls = 1
+/\ wants = [runA |-> FALSE, service |-> FALSE, next |-> FALSE]
+/\ open = FALSE
+/\ prompts = 0
+/\ hist = <<>>
+/\ left = [runA |-> 0, service |-> 0, next |-> 0]
+/\ drain = [runA |-> 0, service |-> 0, next |-> 0]
+/\ saw = [runA |-> FALSE, service |-> FALSE, next |-> FALSE]
+/\ turn = 0
+/\ call = [runA |-> 0, service |-> 0, next |-> 0]
+/\ inbox = 0
+/\ owner = "none"
+
+State 3: <Start("runA") line 73, col 3 to line 77, col 66 of module OneOwner>
+/\ proc = [runA |-> "up", service |-> "stalled", next |-> "off"]
+/\ stalls = 1
+/\ wants = [runA |-> FALSE, service |-> FALSE, next |-> FALSE]
+/\ open = FALSE
+/\ prompts = 0
+/\ hist = <<>>
+/\ left = [runA |-> 0, service |-> 0, next |-> 0]
+/\ drain = [runA |-> 0, service |-> 0, next |-> 0]
+/\ saw = [runA |-> FALSE, service |-> FALSE, next |-> FALSE]
+/\ turn = 0
+/\ call = [runA |-> 0, service |-> 0, next |-> 0]
+/\ inbox = 0
+/\ owner = "none"
+
+State 4: <Prompt("runA") line 107, col 3 to line 109, col 80 of module OneOwner>
+/\ proc = [runA |-> "up", service |-> "stalled", next |-> "off"]
+/\ stalls = 1
+/\ wants = [runA |-> TRUE, service |-> FALSE, next |-> FALSE]
+/\ open = FALSE
+/\ prompts = 1
+/\ hist = <<>>
+/\ left = [runA |-> 0, service |-> 0, next |-> 0]
+/\ drain = [runA |-> 0, service |-> 0, next |-> 0]
+/\ saw = [runA |-> FALSE, service |-> FALSE, next |-> FALSE]
+/\ turn = 0
+/\ call = [runA |-> 0, service |-> 0, next |-> 0]
+/\ inbox = 1
+/\ owner = "none"
+
+State 5: <Try("runA") line 129, col 3 to line 139, col 40 of module OneOwner>
+/\ proc = [runA |-> "up", service |-> "stalled", next |-> "off"]
+/\ stalls = 1
+/\ wants = [runA |-> FALSE, service |-> FALSE, next |-> FALSE]
+/\ open = TRUE
+/\ prompts = 1
+/\ hist = <<>>
+/\ left = [runA |-> 1, service |-> 0, next |-> 0]
+/\ drain = [runA |-> 1, service |-> 0, next |-> 0]
+/\ saw = [runA |-> FALSE, service |-> FALSE, next |-> FALSE]
+/\ turn = 1
+/\ call = [runA |-> 0, service |-> 0, next |-> 0]
+/\ inbox = 0
+/\ owner = "runA"
+
+State 6: <GoOn("service") line 83, col 3 to line 84, col 73 of module OneOwner>
+/\ proc = [runA |-> "up", service |-> "up", next |-> "off"]
+/\ stalls = 1
+/\ wants = [runA |-> FALSE, service |-> FALSE, next |-> FALSE]
+/\ open = TRUE
+/\ prompts = 1
+/\ hist = <<>>
+/\ left = [runA |-> 1, service |-> 0, next |-> 0]
+/\ drain = [runA |-> 1, service |-> 0, next |-> 0]
+/\ saw = [runA |-> FALSE, service |-> FALSE, next |-> FALSE]
+/\ turn = 1
+/\ call = [runA |-> 0, service |-> 0, next |-> 0]
+/\ inbox = 0
+/\ owner = "runA"
+
+State 7: <Prompt("service") line 107, col 3 to line 109, col 80 of module OneOwner>
+/\ proc = [runA |-> "up", service |-> "up", next |-> "off"]
+/\ stalls = 1
+/\ wants = [runA |-> FALSE, service |-> TRUE, next |-> FALSE]
+/\ open = TRUE
+/\ prompts = 2
+/\ hist = <<>>
+/\ left = [runA |-> 1, service |-> 0, next |-> 0]
+/\ drain = [runA |-> 1, service |-> 0, next |-> 0]
+/\ saw = [runA |-> FALSE, service |-> FALSE, next |-> FALSE]
+/\ turn = 1
+/\ call = [runA |-> 0, service |-> 0, next |-> 0]
+/\ inbox = 1
+/\ owner = "runA"
+
+State 8: <Try("service") line 129, col 3 to line 139, col 40 of module OneOwner>
+/\ proc = [runA |-> "up", service |-> "up", next |-> "off"]
+/\ stalls = 1
+/\ wants = [runA |-> FALSE, service |-> FALSE, next |-> FALSE]
+/\ open = TRUE
+/\ prompts = 2
+/\ hist = <<>>
+/\ left = [runA |-> 1, service |-> 1, next |-> 0]
+/\ drain = [runA |-> 1, service |-> 2, next |-> 0]
+/\ saw = [runA |-> FALSE, service |-> FALSE, next |-> FALSE]
+/\ turn = 2
+/\ call = [runA |-> 0, service |-> 0, next |-> 0]
+/\ inbox = 0
+/\ owner = "service"
+
+State 9: <Call("runA") line 143, col 3 to line 146, col 85 of module OneOwner>
+/\ proc = [runA |-> "up", service |-> "up", next |-> "off"]
+/\ stalls = 1
+/\ wants = [runA |-> FALSE, service |-> FALSE, next |-> FALSE]
+/\ open = TRUE
+/\ prompts = 2
+/\ hist = <<[turn |-> 1, kind |-> "call", id |-> 1]>>
+/\ left = [runA |-> 0, service |-> 1, next |-> 0]
+/\ drain = [runA |-> 1, service |-> 2, next |-> 0]
+/\ saw = [runA |-> FALSE, service |-> FALSE, next |-> FALSE]
+/\ turn = 2
+/\ call = [runA |-> 1, service |-> 0, next |-> 0]
+/\ inbox = 0
+/\ owner = "service"
+
+State 10: <Call("service") line 143, col 3 to line 146, col 85 of module OneOwner>
+/\ proc = [runA |-> "up", service |-> "up", next |-> "off"]
+/\ stalls = 1
+/\ wants = [runA |-> FALSE, service |-> FALSE, next |-> FALSE]
+/\ open = TRUE
+/\ prompts = 2
+/\ hist = << [turn |-> 1, kind |-> "call", id |-> 1],
+   [turn |-> 2, kind |-> "call", id |-> 2] >>
+/\ left = [runA |-> 0, service |-> 0, next |-> 0]
+/\ drain = [runA |-> 1, service |-> 2, next |-> 0]
+/\ saw = [runA |-> FALSE, service |-> FALSE, next |-> FALSE]
+/\ turn = 2
+/\ call = [runA |-> 1, service |-> 2, next |-> 0]
+/\ inbox = 0
+/\ owner = "service"
+
+State 11: <Result("runA") line 149, col 3 to line 153, col 91 of module OneOwner>
+/\ proc = [runA |-> "up", service |-> "up", next |-> "off"]
+/\ stalls = 1
+/\ wants = [runA |-> FALSE, service |-> FALSE, next |-> FALSE]
+/\ open = TRUE
+/\ prompts = 2
+/\ hist = << [turn |-> 1, kind |-> "call", id |-> 1],
+   [turn |-> 2, kind |-> "call", id |-> 2],
+   [turn |-> 1, kind |-> "result", id |-> 1] >>
+/\ left = [runA |-> 0, service |-> 0, next |-> 0]
+/\ drain = [runA |-> 1, service |-> 2, next |-> 0]
+/\ saw = [runA |-> FALSE, service |-> FALSE, next |-> FALSE]
+/\ turn = 2
+/\ call = [runA |-> 0, service |-> 2, next |-> 0]
+/\ inbox = 0
+/\ owner = "service"

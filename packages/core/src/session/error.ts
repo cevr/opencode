@@ -112,6 +112,17 @@ export class SkillNotFoundError extends Schema.TaggedError<SkillNotFoundError>()
   skill: Skill.ID,
 }) {}
 
+/** Another live server is draining the Session, so this one neither drains it nor writes into its history. */
+export class OwnedError extends Schema.TaggedError<OwnedError>()("Session.OwnedError", {
+  sessionID: SessionSchema.ID,
+  /** The process of the server that has it. */
+  pid: Schema.Number,
+}) {
+  override get message() {
+    return `Session ${this.sessionID} is in use by another OpenCode server (pid ${this.pid}). Wait for its turn to end, or stop that server.`
+  }
+}
+
 export class ClosedError extends Schema.TaggedError<ClosedError>()("Session.ClosedError", {
   sessionID: SessionSchema.ID,
 }) {

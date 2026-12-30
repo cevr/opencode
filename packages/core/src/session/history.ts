@@ -549,6 +549,37 @@ export const incompleteAssistants = Effect.fn("SessionHistory.incompleteAssistan
 })
 
 /**
+ * `incompleteAssistants`, and the ended ones that still hold a call that is streaming or running: a second server that
+ * ended another's message left its call so. The parts' text is searched before any is parsed.
+ */
+export const unsettledAssistants = Effect.fn("SessionHistory.unsettledAssistants")(function* (
+  db: DatabaseService,
+  sessionID: SessionSchema.ID,
+) {
+  const compaction = yield* latestCompaction(db, sessionID, "latest")
+  const rows = yield* db
+    .select()
+    .from(SessionMessageTable)
+    .where(
+      and(
+        eq(SessionMessageTable.session_id, sessionID),
+        eq(SessionMessageTable.type, "assistant"),
+        compaction ? gte(SessionMessageTable.seq, compaction.seq) : undefined,
+        sql`(json_extract(${SessionMessageTable.data}, '$.time.completed') is null or exists (
+          select 1 from ${SessionPartTable} as part
+          where part.message_id = ${SessionMessageTable.id} and part.type = 'tool'
+            and case when instr(part.data, '"status":"running"') > 0 or instr(part.data, '"status":"streaming"') > 0
+              then json_extract(part.data, '$.state.status') in ('running', 'streaming') else 0 end
+        ))`,
+      ),
+    )
+    .orderBy(asc(SessionMessageTable.seq))
+    .all()
+    .pipe(Effect.orDie)
+  return yield* decodeMessageRows(db, rows)
+})
+
+/**
  * The session's compaction rows still marked running, newest first: each drain settles those a process death left.
  * Read through session_message_session_running_compaction_idx, whose terms these are: the literals stay literals (a
  * bound parameter could not prove the index's condition), and no completed compaction's body is parsed. A row whose

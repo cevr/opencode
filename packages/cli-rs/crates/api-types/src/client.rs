@@ -207,7 +207,7 @@ pub fn session_fork(input: &SessionForkInput) -> Call<SessionForkOutput> {
 
 /// `POST /api/session/:sessionID/agent` (`switchAgent`)
 pub fn session_switch_agent(input: &SessionSwitchAgentInput) -> Call<()> {
-    let mut call = Call::new("POST", String::new(), Reply::Empty, 204, &[400, 401, 404]);
+    let mut call = Call::new("POST", String::new(), Reply::Empty, 204, &[400, 401, 404, 409]);
     call.path = format!("/api/session/{}/agent", call.param(&input.session_id));
     call.object();
     call.field("agent", &input.agent);
@@ -216,7 +216,7 @@ pub fn session_switch_agent(input: &SessionSwitchAgentInput) -> Call<()> {
 
 /// `POST /api/session/:sessionID/model` (`switchModel`)
 pub fn session_switch_model(input: &SessionSwitchModelInput) -> Call<()> {
-    let mut call = Call::new("POST", String::new(), Reply::Empty, 204, &[400, 401, 404]);
+    let mut call = Call::new("POST", String::new(), Reply::Empty, 204, &[400, 401, 404, 409]);
     call.path = format!("/api/session/{}/model", call.param(&input.session_id));
     call.object();
     call.field("model", &input.model);

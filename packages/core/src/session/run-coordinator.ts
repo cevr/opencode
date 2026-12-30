@@ -104,9 +104,10 @@ export const make = <Key, E, Reason = never>(options: {
   /**
    * Runs once when a process-local busy period begins, before its first drain. An unforced start
    * must take the doorbell: return `true`, or `"silenced"` when it no longer rings. Once `live`
-   * is false an interrupt overtook the start, and the doorbell belongs to it: take nothing.
+   * is false an interrupt overtook the start, and the doorbell belongs to it: take nothing. A start
+   * that fails drains nothing and has no `settled`: its waiters get the failure.
    */
-  readonly started?: (key: Key, force: boolean, live: () => boolean, continued: boolean) => Effect.Effect<Started>
+  readonly started?: (key: Key, force: boolean, live: () => boolean, continued: boolean) => Effect.Effect<Started, E>
   /**
    * Runs in the execution fiber for every exit of an execution that drained, including
    * interruption, after the final drain and before the execution settles (waiters resolve after
@@ -188,7 +189,7 @@ export const make = <Key, E, Reason = never>(options: {
       execution: Execution<E, Reason>,
       force: boolean,
       continued: boolean,
-    ): Effect.Effect<boolean> =>
+    ): Effect.Effect<boolean, E> =>
       execution.probing
         ? ask(key, execution).pipe(
             Effect.flatMap((ready) => {
@@ -204,7 +205,7 @@ export const make = <Key, E, Reason = never>(options: {
         : (
             options.started?.(key, force, () => !execution.stopping, continued) ?? Effect.succeed<Started>(undefined)
           ).pipe(
-            Effect.flatMap((started): Effect.Effect<boolean> => {
+            Effect.flatMap((started): Effect.Effect<boolean, E> => {
               if (started === "silenced" || started === false) return Effect.succeed(false)
               if (started === true) return Effect.succeed(true)
               if (force) return Effect.succeed(true)

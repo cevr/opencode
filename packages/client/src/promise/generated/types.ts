@@ -3791,6 +3791,15 @@ export type MessageNotFoundError = {
 export const isMessageNotFoundError = (value: unknown): value is MessageNotFoundError =>
   typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "MessageNotFoundError"
 
+export type SessionOwnedError = {
+  readonly _tag: "SessionOwnedError"
+  readonly sessionID: string
+  readonly pid: number
+  readonly message: string
+}
+export const isSessionOwnedError = (value: unknown): value is SessionOwnedError =>
+  typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "SessionOwnedError"
+
 export type ConflictError = {
   readonly _tag: "ConflictError"
   readonly message: string
