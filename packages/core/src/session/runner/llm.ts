@@ -1201,7 +1201,7 @@ const layer = Layer.effect(
     const settleStaleToolCalls = Effect.fn("SessionRunner.settleStaleToolCalls")(function* (
       sessionID: SessionSchema.ID,
     ) {
-      for (const message of yield* SessionHistory.incompleteAssistants(db, sessionID)) {
+      for (const message of yield* SessionHistory.unsettledAssistants(db, sessionID)) {
         if (message.type !== "assistant") continue
         for (const tool of message.content) {
           if (tool.type !== "tool" || (tool.state.status !== "streaming" && tool.state.status !== "running")) continue
@@ -1220,7 +1220,8 @@ const layer = Layer.effect(
             executed: tool.executed === true,
           })
         }
-        yield* settleAssistant(sessionID, message.id)
+        // One that ended keeps the end it has: only its call was left.
+        if (message.time.completed === undefined) yield* settleAssistant(sessionID, message.id)
       }
     })
 

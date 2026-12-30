@@ -60,6 +60,7 @@ import { SessionSystemPrompt } from "./system-prompt.js"
 import { ToolState } from "./tool-state.js"
 import { type AttachmentPaths, toLLMMessages } from "./runner/to-llm-message.js"
 import type { SessionMessage } from "./message.js"
+import { SessionPairResults } from "./pair-results.js"
 
 const IMAGE_BYTES_TRIGGER = 25 * 1024 * 1024 // 25 MiB
 const IMAGE_BYTES_TARGET = 15 * 1024 * 1024 // 15 MiB
@@ -574,11 +575,14 @@ export const layer = Layer.effect(
       const offered = Array.from(hooked, ([name, t]) => ({ ...t, name }))
       const preparedMessages = boundMedia(
         unsupportedParts(
-          // Strip the stored metadata hooks could read, so it never reaches the provider.
-          (converted ? shaped.messages.map(SessionHookMessage.fromHook) : input.messages).map((message) => {
-            const { metadata, ...rest } = message
-            return metadata === undefined ? message : Message.make(rest)
-          }),
+          // After the hooks: a message one of them put between a call and its result moves behind them.
+          SessionPairResults.pairResults(
+            // Strip the stored metadata hooks could read, so it never reaches the provider.
+            (converted ? shaped.messages.map(SessionHookMessage.fromHook) : input.messages).map((message) => {
+              const { metadata, ...rest } = message
+              return metadata === undefined ? message : Message.make(rest)
+            }),
+          ),
           model.capabilities,
           model.model.provider,
           model.model.api.name,
