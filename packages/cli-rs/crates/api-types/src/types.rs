@@ -15470,6 +15470,21 @@ impl crate::TaggedError for ConflictError {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SessionOwnedError {
+    #[serde(rename = "_tag")]
+    pub tag: String,
+    #[serde(rename = "sessionID")]
+    pub session_id: String,
+    #[serde(serialize_with = "crate::ser::number")]
+    pub pid: f64,
+    pub message: String,
+}
+
+impl crate::TaggedError for SessionOwnedError {
+    const TAG: &'static str = "SessionOwnedError";
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct SkillLoadError {
     #[serde(rename = "_tag")]
     pub tag: String,

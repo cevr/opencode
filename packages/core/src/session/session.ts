@@ -27,6 +27,7 @@ import { SessionEvent } from "./event.js"
 import { SessionExecution } from "./execution.js"
 import { SessionInbox } from "./inbox.js"
 import { SessionMessage } from "./message.js"
+import { SessionOwnership } from "./ownership.js"
 import { SessionPrompt } from "./prompt.js"
 import { CodeModeRepl } from "../codemode/repl.js"
 import { SessionRevert } from "./revert.js"
@@ -115,11 +116,14 @@ export const make = Effect.fn("Session.make")(function* () {
     yield* get(sessionID)
     yield* bus.publish(SessionEvent.Permissions, { sessionID, permissions: input.permissions })
   })
+  /** What takes the Session's turn, writes into its history or changes what it runs as waits while another live server drains it. */
+  const requireFree = (sessionID: SessionSchema.ID) => SessionOwnership.check(database, sessionID)
   const switchAgent = Effect.fn("Session.switchAgent")(function* (
     sessionID: SessionSchema.ID,
     input: { agent: Agent.ID },
   ) {
     const session = yield* get(sessionID)
+    yield* requireFree(sessionID)
     // Without a stored agent the Session runs as its Location's default, which its last step records.
     const current =
       session.agent ??
@@ -152,6 +156,7 @@ export const make = Effect.fn("Session.make")(function* () {
     input: { model: Model.Ref; origin?: Model.SelectionOrigin },
   ) {
     const session = yield* get(sessionID)
+    yield* requireFree(sessionID)
     yield* publishModelSelection(session, input.model, input.origin)
   })
   // Fork (synthetic-archived): one write transaction for a command's selection and what it is admitted with, holding
@@ -256,6 +261,7 @@ export const make = Effect.fn("Session.make")(function* () {
         Effect.gen(function* () {
           const session = yield* get(sessionID)
           yield* requireOpen(session)
+          yield* requireFree(sessionID)
           const messageID = input.id ?? SessionMessage.ID.create()
           // Fork (synthetic-archived): a plugin's prompt is admitted under SessionAdmission's rule, decided in the
           // admitting transaction, which also commits a staged revert, so a refusal changes nothing; it is rung after
@@ -339,6 +345,7 @@ export const make = Effect.fn("Session.make")(function* () {
   ) {
     const session = yield* get(sessionID)
     yield* requireOpen(session)
+    yield* requireFree(sessionID)
     // The server owns completion recording even if the submitting client disconnects.
     const running = yield* Effect.gen(function* () {
       const started = yield* SessionShell.start({ session, command: input.command }).pipe(
@@ -393,6 +400,7 @@ export const make = Effect.fn("Session.make")(function* () {
   ) {
     const session = yield* get(sessionID)
     yield* requireOpen(session)
+    yield* requireFree(sessionID)
     const skill = yield* SessionSkill.get({ session, skill: input.skill }).pipe(
       Effect.provideService(Instance.Service, instances),
     )
@@ -417,6 +425,7 @@ export const make = Effect.fn("Session.make")(function* () {
   ) {
     const session = yield* get(sessionID)
     yield* requireOpen(session)
+    yield* requireFree(sessionID)
     if (session.revert) yield* SessionRevert.commit(bus, session)
     const inputID = input.id ?? SessionMessage.ID.create()
     const admitted = yield* admission
@@ -451,12 +460,16 @@ export const make = Effect.fn("Session.make")(function* () {
     (sessionID: SessionSchema.ID, options?: { readonly resume?: boolean }) =>
       Effect.uninterruptible(execution.interrupt(sessionID, options)),
   )
+  const busy = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
+    if (yield* execution.isActive(sessionID)) return true
+    return (yield* SessionOwnership.heldBy(database, sessionID)) !== undefined
+  })
   const stage = Effect.fn("Session.revert.stage")(function* (
     sessionID: SessionSchema.ID,
     input: { messageID: SessionMessage.ID; files?: boolean; beforeRestore?: Effect.Effect<void> },
   ) {
     const session = yield* get(sessionID)
-    if (yield* execution.isActive(sessionID)) return yield* new BusyError({ sessionID })
+    if (yield* busy(sessionID)) return yield* new BusyError({ sessionID })
     return yield* SessionRevert.stage({
       session,
       messageID: input.messageID,
@@ -472,7 +485,7 @@ export const make = Effect.fn("Session.make")(function* () {
   })
   const clear = Effect.fn("Session.revert.clear")(function* (sessionID: SessionSchema.ID) {
     const session = yield* get(sessionID)
-    if (yield* execution.isActive(sessionID)) return yield* new BusyError({ sessionID })
+    if (yield* busy(sessionID)) return yield* new BusyError({ sessionID })
     yield* SessionRevert.clear(session).pipe(
       Effect.provideService(Instance.Service, instances),
       Effect.provideService(Bus.Service, bus),
@@ -482,7 +495,7 @@ export const make = Effect.fn("Session.make")(function* () {
   })
   const commit = Effect.fn("Session.revert.commit")(function* (sessionID: SessionSchema.ID) {
     const session = yield* get(sessionID)
-    if (yield* execution.isActive(sessionID)) return yield* new BusyError({ sessionID })
+    if (yield* busy(sessionID)) return yield* new BusyError({ sessionID })
     return yield* SessionRevert.commit(bus, session)
   })
   const revert = { stage, clear, commit }

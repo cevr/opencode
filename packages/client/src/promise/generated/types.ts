@@ -3803,6 +3803,15 @@ export type ConflictError = {
 export const isConflictError = (value: unknown): value is ConflictError =>
   typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "ConflictError"
 
+export type SessionOwnedError = {
+  readonly _tag: "SessionOwnedError"
+  readonly sessionID: string
+  readonly pid: number
+  readonly message: string
+}
+export const isSessionOwnedError = (value: unknown): value is SessionOwnedError =>
+  typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "SessionOwnedError"
+
 export type SkillLoadError = { readonly _tag: "SkillLoadError"; readonly skill: string; readonly message: string }
 export const isSkillLoadError = (value: unknown): value is SkillLoadError =>
   typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "SkillLoadError"

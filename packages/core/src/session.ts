@@ -43,6 +43,7 @@ import {
   MessageDecodeError,
   MessageNotFoundError,
   NotFoundError,
+  OwnedError,
   PromptConflictError,
   ShellStartError,
   SkillNotFoundError,
@@ -131,6 +132,7 @@ export {
   MessageDecodeError,
   MessageNotFoundError,
   NotFoundError,
+  OwnedError,
   PromptConflictError,
   ShellStartError,
   SkillNotFoundError,
@@ -231,13 +233,16 @@ export interface Interface {
     after?: number
     follow?: boolean
   }) => Stream.Stream<SessionEvent.DurableEvent | EventLog.Synced, NotFoundError>
-  readonly switchAgent: (input: { sessionID: SessionSchema.ID; agent: Agent.ID }) => Effect.Effect<void, NotFoundError>
+  readonly switchAgent: (input: {
+    sessionID: SessionSchema.ID
+    agent: Agent.ID
+  }) => Effect.Effect<void, NotFoundError | OwnedError>
   readonly switchModel: (input: {
     sessionID: SessionSchema.ID
     model: Model.Ref
     /** How `model` was chosen; absent means explicit. */
     origin?: Model.SelectionOrigin
-  }) => Effect.Effect<void, NotFoundError>
+  }) => Effect.Effect<void, NotFoundError | OwnedError>
   readonly rename: (input: { sessionID: SessionSchema.ID; title: string }) => Effect.Effect<void, NotFoundError>
   readonly archive: (sessionID: SessionSchema.ID) => Effect.Effect<void, NotFoundError>
   readonly unarchive: (sessionID: SessionSchema.ID) => Effect.Effect<void, NotFoundError>
@@ -286,7 +291,7 @@ export interface Interface {
   ) => ReturnType<Session.Handle["skill"]>
   readonly compact: (
     input: CompactInput,
-  ) => Effect.Effect<SessionInbox.Compaction, NotFoundError | ClosedError | CompactionConflictError>
+  ) => Effect.Effect<SessionInbox.Compaction, NotFoundError | ClosedError | OwnedError | CompactionConflictError>
   readonly wait: (id: SessionSchema.ID) => Effect.Effect<void, NotFoundError>
   readonly active: Effect.Effect<ReadonlySet<SessionSchema.ID>>
   readonly background: (sessionID: SessionSchema.ID) => Effect.Effect<void, NotFoundError>

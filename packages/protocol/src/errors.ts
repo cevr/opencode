@@ -62,6 +62,17 @@ export class SessionBusyError extends Schema.TaggedError<SessionBusyError>()(
   { httpApiStatus: 409 },
 ) {}
 
+/** Another live server on the same database is draining the session. `pid` is that server's process. */
+export class SessionOwnedError extends Schema.TaggedError<SessionOwnedError>()(
+  "SessionOwnedError",
+  {
+    sessionID: Schema.String,
+    pid: Schema.Number,
+    message: Schema.String,
+  },
+  { httpApiStatus: 409 },
+) {}
+
 export class ServiceUnavailableError extends Schema.TaggedError<ServiceUnavailableError>()(
   "ServiceUnavailableError",
   {
