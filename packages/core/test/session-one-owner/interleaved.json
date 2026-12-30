@@ -1,0 +1,478 @@
+{
+  "messages": [
+    {
+      "id": "msg_2c6d7391f001yywyziS3Lz1wcC",
+      "session_id": "ses_d3928c8a9ffeTpy13DA3X7JwNF",
+      "type": "user",
+      "seq": 4,
+      "time_created": 1798632323375,
+      "time_updated": 1798632323375,
+      "data": {
+        "time": {
+          "created": 1798632323375
+        },
+        "text": "the first prompt"
+      }
+    },
+    {
+      "id": "msg_2c6d73927001u3hhe2xrlz2Dql",
+      "session_id": "ses_d3928c8a9ffeTpy13DA3X7JwNF",
+      "type": "assistant",
+      "seq": 5,
+      "time_created": 1798632323392,
+      "time_updated": 1798632323543,
+      "data": {
+        "time": {
+          "created": 1798632323392,
+          "firstToken": 1798632323396,
+          "streamed": 1798632323400,
+          "completed": 1798632323543
+        },
+        "agent": "build",
+        "model": {
+          "id": "owner",
+          "providerID": "test"
+        },
+        "content": [],
+        "finish": "tool-calls",
+        "cost": 0,
+        "tokens": {
+          "input": 0,
+          "output": 0,
+          "reasoning": 0,
+          "cache": {
+            "read": 0,
+            "write": 0
+          }
+        },
+        "error": {
+          "type": "aborted",
+          "message": "Step interrupted"
+        }
+      }
+    },
+    {
+      "id": "msg_2c6d7394f001VDHGhmXF3XSW2d",
+      "session_id": "ses_d3928c8a9ffeTpy13DA3X7JwNF",
+      "type": "user",
+      "seq": 15,
+      "time_created": 1798632323521,
+      "time_updated": 1798632323521,
+      "data": {
+        "time": {
+          "created": 1798632323521
+        },
+        "text": "the second prompt"
+      }
+    },
+    {
+      "id": "msg_2c6d739bf0013MuidpYPea6h4u",
+      "session_id": "ses_d3928c8a9ffeTpy13DA3X7JwNF",
+      "type": "assistant",
+      "seq": 16,
+      "time_created": 1798632323525,
+      "time_updated": 1798632323566,
+      "data": {
+        "time": {
+          "created": 1798632323525,
+          "firstToken": 1798632323532,
+          "streamed": 1798632323534,
+          "completed": 1798632323566
+        },
+        "agent": "build",
+        "model": {
+          "id": "owner",
+          "providerID": "test"
+        },
+        "content": [],
+        "finish": "tool-calls",
+        "cost": 0,
+        "tokens": {
+          "input": 0,
+          "output": 0,
+          "reasoning": 0,
+          "cache": {
+            "read": 0,
+            "write": 0
+          }
+        }
+      }
+    },
+    {
+      "id": "msg_2c6d739d8002upgpE1QFCRX7oe",
+      "session_id": "ses_d3928c8a9ffeTpy13DA3X7JwNF",
+      "type": "assistant",
+      "seq": 24,
+      "time_created": 1798632323548,
+      "time_updated": 1798632323580,
+      "data": {
+        "time": {
+          "created": 1798632323548,
+          "firstToken": 1798632323549,
+          "streamed": 1798632323552,
+          "completed": 1798632323580
+        },
+        "agent": "build",
+        "model": {
+          "id": "owner",
+          "providerID": "test"
+        },
+        "content": [],
+        "finish": "tool-calls",
+        "cost": 0,
+        "tokens": {
+          "input": 0,
+          "output": 0,
+          "reasoning": 0,
+          "cache": {
+            "read": 0,
+            "write": 0
+          }
+        }
+      }
+    },
+    {
+      "id": "msg_2c6d739ef002FSdSRFsFKq749F",
+      "session_id": "ses_d3928c8a9ffeTpy13DA3X7JwNF",
+      "type": "assistant",
+      "seq": 36,
+      "time_created": 1798632323571,
+      "time_updated": 1798632323574,
+      "data": {
+        "time": {
+          "created": 1798632323571,
+          "firstToken": 1798632323572,
+          "streamed": 1798632323574,
+          "completed": 1798632323574
+        },
+        "agent": "build",
+        "model": {
+          "id": "owner",
+          "providerID": "test"
+        },
+        "content": [],
+        "finish": "stop",
+        "cost": 0,
+        "tokens": {
+          "input": 0,
+          "output": 0,
+          "reasoning": 0,
+          "cache": {
+            "read": 0,
+            "write": 0
+          }
+        }
+      }
+    },
+    {
+      "id": "msg_2c6d739f9001ZELzLM5pcNvPXB",
+      "session_id": "ses_d3928c8a9ffeTpy13DA3X7JwNF",
+      "type": "idle",
+      "seq": 42,
+      "time_created": 1798632323577,
+      "time_updated": 1798632323578,
+      "data": {
+        "time": {
+          "created": 1798632323577
+        },
+        "outcome": "succeeded"
+      }
+    },
+    {
+      "id": "msg_2c6d739fc003Ey6wvzD1VPF6uF",
+      "session_id": "ses_d3928c8a9ffeTpy13DA3X7JwNF",
+      "type": "assistant",
+      "seq": 45,
+      "time_created": 1798632323583,
+      "time_updated": 1798632323586,
+      "data": {
+        "time": {
+          "created": 1798632323583,
+          "firstToken": 1798632323584,
+          "streamed": 1798632323585,
+          "completed": 1798632323585
+        },
+        "agent": "build",
+        "model": {
+          "id": "owner",
+          "providerID": "test"
+        },
+        "content": [],
+        "finish": "stop",
+        "cost": 0,
+        "tokens": {
+          "input": 0,
+          "output": 0,
+          "reasoning": 0,
+          "cache": {
+            "read": 0,
+            "write": 0
+          }
+        }
+      }
+    },
+    {
+      "id": "msg_2c6d73a03001MCLITLBLni4eyt",
+      "session_id": "ses_d3928c8a9ffeTpy13DA3X7JwNF",
+      "type": "idle",
+      "seq": 51,
+      "time_created": 1798632323587,
+      "time_updated": 1798632323587,
+      "data": {
+        "time": {
+          "created": 1798632323587
+        },
+        "outcome": "succeeded"
+      }
+    },
+    {
+      "id": "msg_2c6d73a04001lsZizgg2KyDSTD",
+      "session_id": "ses_d3928c8a9ffeTpy13DA3X7JwNF",
+      "type": "user",
+      "seq": 54,
+      "time_created": 1798632323592,
+      "time_updated": 1798632323592,
+      "data": {
+        "time": {
+          "created": 1798632323592
+        },
+        "text": "again"
+      }
+    },
+    {
+      "id": "msg_2c6d73a07001oQHfraLpUXclML",
+      "session_id": "ses_d3928c8a9ffeTpy13DA3X7JwNF",
+      "type": "assistant",
+      "seq": 55,
+      "time_created": 1798632323595,
+      "time_updated": 1798632323597,
+      "data": {
+        "time": {
+          "created": 1798632323595,
+          "firstToken": 1798632323596,
+          "streamed": 1798632323597,
+          "completed": 1798632323597
+        },
+        "agent": "build",
+        "model": {
+          "id": "owner",
+          "providerID": "test"
+        },
+        "content": [],
+        "finish": "stop",
+        "cost": 0,
+        "tokens": {
+          "input": 0,
+          "output": 0,
+          "reasoning": 0,
+          "cache": {
+            "read": 0,
+            "write": 0
+          }
+        }
+      }
+    },
+    {
+      "id": "msg_2c6d73a0e001fhrB2qK721ZXjT",
+      "session_id": "ses_d3928c8a9ffeTpy13DA3X7JwNF",
+      "type": "idle",
+      "seq": 61,
+      "time_created": 1798632323598,
+      "time_updated": 1798632323598,
+      "data": {
+        "time": {
+          "created": 1798632323598
+        },
+        "outcome": "succeeded"
+      }
+    }
+  ],
+  "parts": [
+    {
+      "message_id": "msg_2c6d73927001u3hhe2xrlz2Dql",
+      "session_id": "ses_d3928c8a9ffeTpy13DA3X7JwNF",
+      "ordinal": 0,
+      "type": "tool",
+      "call_id": "call-a0",
+      "time_created": 1798632323398,
+      "time_updated": 1798632323517,
+      "data": {
+        "type": "tool",
+        "id": "call-a0",
+        "name": "slow",
+        "executed": false,
+        "state": {
+          "status": "error",
+          "input": {
+            "gate": "a0"
+          },
+          "error": {
+            "type": "aborted",
+            "message": "Tool execution interrupted: slow"
+          }
+        },
+        "time": {
+          "created": 1798632323398,
+          "ran": 1798632323399,
+          "completed": 1798632323517
+        }
+      }
+    },
+    {
+      "message_id": "msg_2c6d739bf0013MuidpYPea6h4u",
+      "session_id": "ses_d3928c8a9ffeTpy13DA3X7JwNF",
+      "ordinal": 0,
+      "type": "tool",
+      "call_id": "call-b1",
+      "time_created": 1798632323533,
+      "time_updated": 1798632323565,
+      "data": {
+        "type": "tool",
+        "id": "call-b1",
+        "name": "slow",
+        "executed": false,
+        "state": {
+          "status": "completed",
+          "input": {
+            "gate": "b1"
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "<tool-repair>\nslow is a Code Mode tool, so this ran inside execute as tools.slow(input). Call it there next time.\n</tool-repair>"
+            },
+            {
+              "type": "text",
+              "text": "slow b1"
+            }
+          ],
+          "metadata": {
+            "truncated": false
+          }
+        },
+        "time": {
+          "created": 1798632323533,
+          "ran": 1798632323534,
+          "completed": 1798632323565
+        }
+      }
+    },
+    {
+      "message_id": "msg_2c6d739d8002upgpE1QFCRX7oe",
+      "session_id": "ses_d3928c8a9ffeTpy13DA3X7JwNF",
+      "ordinal": 0,
+      "type": "tool",
+      "call_id": "call-a1",
+      "time_created": 1798632323549,
+      "time_updated": 1798632323558,
+      "data": {
+        "type": "tool",
+        "id": "call-a1",
+        "name": "slow",
+        "executed": false,
+        "state": {
+          "status": "completed",
+          "input": {
+            "gate": "a1"
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "<tool-repair>\nslow is a Code Mode tool, so this ran inside execute as tools.slow(input). Call it there next time.\n</tool-repair>"
+            },
+            {
+              "type": "text",
+              "text": "slow a1"
+            }
+          ],
+          "metadata": {
+            "truncated": false
+          }
+        },
+        "time": {
+          "created": 1798632323549,
+          "ran": 1798632323550,
+          "completed": 1798632323558
+        }
+      }
+    },
+    {
+      "message_id": "msg_2c6d739d8002upgpE1QFCRX7oe",
+      "session_id": "ses_d3928c8a9ffeTpy13DA3X7JwNF",
+      "ordinal": 1,
+      "type": "tool",
+      "call_id": "call-a2",
+      "time_created": 1798632323550,
+      "time_updated": 1798632323579,
+      "data": {
+        "type": "tool",
+        "id": "call-a2",
+        "name": "slow",
+        "executed": false,
+        "state": {
+          "status": "completed",
+          "input": {
+            "gate": "a2"
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "<tool-repair>\nslow is a Code Mode tool, so this ran inside execute as tools.slow(input). Call it there next time.\n</tool-repair>"
+            },
+            {
+              "type": "text",
+              "text": "slow a2"
+            }
+          ],
+          "metadata": {
+            "truncated": false
+          }
+        },
+        "time": {
+          "created": 1798632323550,
+          "ran": 1798632323551,
+          "completed": 1798632323579
+        }
+      }
+    },
+    {
+      "message_id": "msg_2c6d739ef002FSdSRFsFKq749F",
+      "session_id": "ses_d3928c8a9ffeTpy13DA3X7JwNF",
+      "ordinal": 0,
+      "type": "text",
+      "call_id": null,
+      "time_created": 1798632323572,
+      "time_updated": 1798632323573,
+      "data": {
+        "type": "text",
+        "text": "the second is done"
+      }
+    },
+    {
+      "message_id": "msg_2c6d739fc003Ey6wvzD1VPF6uF",
+      "session_id": "ses_d3928c8a9ffeTpy13DA3X7JwNF",
+      "ordinal": 0,
+      "type": "text",
+      "call_id": null,
+      "time_created": 1798632323585,
+      "time_updated": 1798632323585,
+      "data": {
+        "type": "text",
+        "text": "the owner is done"
+      }
+    },
+    {
+      "message_id": "msg_2c6d73a07001oQHfraLpUXclML",
+      "session_id": "ses_d3928c8a9ffeTpy13DA3X7JwNF",
+      "ordinal": 0,
+      "type": "text",
+      "call_id": null,
+      "time_created": 1798632323596,
+      "time_updated": 1798632323596,
+      "data": {
+        "type": "text",
+        "text": "ok"
+      }
+    }
+  ]
+}
