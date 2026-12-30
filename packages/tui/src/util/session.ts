@@ -58,7 +58,10 @@ export function sessionActivity<T extends SessionNode>(
 ) {
   const children = new Map<string, string[]>()
   sessions.forEach((session) => {
-    if (session.parentID) children.set(session.parentID, [...(children.get(session.parentID) ?? []), session.id])
+    if (!session.parentID) return
+    const group = children.get(session.parentID)
+    if (group) group.push(session.id)
+    else children.set(session.parentID, [session.id])
   })
   const known = new Map<string, SessionActivity | undefined>()
   function of(sessionID: string, path: ReadonlySet<string>): SessionActivity | undefined {
