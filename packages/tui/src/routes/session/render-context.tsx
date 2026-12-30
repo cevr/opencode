@@ -33,7 +33,6 @@ export const context = createContext<{
   groupExploration: () => boolean
   diffWrapMode: () => "word" | "none"
   models: () => ModelInfo[]
-  messageIndex: (messageID: string) => number | undefined
   /** True when the session has no idle markers, so turn footers end at the next prompt. */
   legacyTurns: () => boolean
   config: ReturnType<typeof useConfig>["data"]

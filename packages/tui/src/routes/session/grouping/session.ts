@@ -84,14 +84,17 @@ export type ProjectionEntry = {
   closesPrevious?: boolean
 }
 
-/** Hydrate a fresh history batch in one pass rather than merging one leaf at a time. */
-export function projectEntries(entries: ProjectionEntry[]): SessionRow[] {
+/**
+ * Hydrate a fresh history batch in one pass rather than merging one leaf at a time. `closed`: more rows follow these,
+ * the first of which completes the group before it.
+ */
+export function projectEntries(entries: ProjectionEntry[], closed = false): SessionRow[] {
   const nodes = groupEntries(entries, (item) => item.path ?? [])
   return nodes.map((node, index) => {
     if (node.type === "entry") return node.entry.entry
     const next = nodes[index + 1]
     const completed =
-      (next !== undefined && (next.type === "group" || next.entry.closesPrevious !== false)) ||
+      (next === undefined ? closed : next.type === "group" || next.entry.closesPrevious !== false) ||
       (node.kind === "reasoning" &&
         node.children.every(
           (child) =>

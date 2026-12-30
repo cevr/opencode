@@ -6,7 +6,8 @@ const partKey = (ref: PartRef) => `${ref.messageID}\n${ref.partID}`
  * What a streamed part asks of the session's rows, answered without walking them: whether its row is there, and where
  * the queued rows at the end start. A delta asks on every token, so its cost must not grow with the transcript.
  *
- * It mirrors the rows: `reset` with every full reduce, `addPart` and `addMessage` with every row placed live.
+ * It mirrors the rows: `add` and `remove` with the rows a reduce changes, `addPart` and `addMessage` with every row
+ * placed live.
  * `pending` gives the IDs of the messages that wait in the inbox or still run, whether or not they have a row.
  */
 export function createRowIndex(pending: () => readonly string[]) {
@@ -16,10 +17,15 @@ export function createRowIndex(pending: () => readonly string[]) {
   let queuedCompactions = 0
 
   return {
-    reset(rows: readonly SessionRow[]) {
-      parts.clear()
-      messages.clear()
-      queuedCompactions = 0
+    remove(rows: readonly SessionRow[]) {
+      for (const row of rows) {
+        if (row.type === "part") parts.delete(partKey(row.ref))
+        if (row.type === "group") for (const ref of groupRefs(row, true)) parts.delete(partKey(ref))
+        if (row.type === "message") messages.delete(row.messageID)
+        if (row.type === "compaction-queued") queuedCompactions--
+      }
+    },
+    add(rows: readonly SessionRow[]) {
       for (const row of rows) {
         if (row.type === "part") parts.add(partKey(row.ref))
         if (row.type === "group") for (const ref of groupRefs(row, true)) parts.add(partKey(ref))

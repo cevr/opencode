@@ -1,4 +1,4 @@
-import { createEffect, createMemo, on, onCleanup, type Accessor } from "solid-js"
+import { createEffect, createMemo, createSignal, on, onCleanup, type Accessor } from "solid-js"
 import { useConfig } from "../../src/config"
 import { useClient } from "../../src/context/client"
 import { useData } from "../../src/context/data"
@@ -101,7 +101,13 @@ export function createScannedSessionRows(
       )
       .join("\n"),
   )
-  createEffect(on(messageKeys, rebuild, { defer: true }))
+  const [pages, setPages] = createSignal(0)
+  onCleanup(
+    data.session.message.onChange((change) => {
+      if (change.sessionID === sessionID() && change.type === "prepended") setPages((count) => count + 1)
+    }),
+  )
+  createEffect(on([messageKeys, pages], rebuild, { defer: true }))
   createEffect(on([turnTokens, verbosity, activityItem], rebuild, { defer: true }))
 
   const isPending = (messageID: string) => {

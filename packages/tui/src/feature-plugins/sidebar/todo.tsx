@@ -1,17 +1,17 @@
 import { Plugin } from "@opencode/plugin/tui"
 import { createMemo, For, Show } from "solid-js"
 import { TodoItem } from "../../component/todo-item"
-import { sessionTodos } from "../../util/todo"
+import { createSegments } from "../../util/segments"
+import { latestTodos, todoRun } from "../../util/todo"
 
 export function SidebarTodo(props: { context: Plugin.Context; sessionID: string }) {
   const [view, updateView] = props.context.storage.store("view", { initial: { open: true } })
   const theme = props.context.theme
-  const list = createMemo(() =>
-    sessionTodos(
-      props.context.data.session.message.list(props.sessionID),
-      props.context.data.session.get(props.sessionID)?.revert?.messageID,
-    ),
+  const runs = createSegments(
+    () => props.context.data.session.message.list(props.sessionID),
+    (messages) => todoRun(messages, props.context.data.session.get(props.sessionID)?.revert?.messageID),
   )
+  const list = createMemo(() => latestTodos(runs()))
   const remaining = createMemo(
     () => list().filter((item) => item.status === "pending" || item.status === "in_progress").length,
   )

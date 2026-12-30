@@ -2,6 +2,7 @@ import type { LocationRef, SessionMessageInfo } from "@opencode/client"
 import { createMemo, createSignal, mapArray, onCleanup, type Accessor, type Signal } from "solid-js"
 import { collectSessionMedia, type MediaItem, type MentionedFiles } from "../../component/media/model"
 import { keepMediaItems } from "../../component/media/strip"
+import { createSegments } from "../../util/segments"
 
 export type ServerFiles = Readonly<{
   /** The server runs on this machine, so it reads any of this machine's files. */
@@ -92,7 +93,8 @@ export function createSessionGallery(
     }
     return createMemo(() => collectSessionMedia([message], location(), mentioned, files.localServer))
   })
-  const items = () => media().flatMap((memo) => memo())
+  const runs = createSegments(media, (memos) => memos.flatMap((memo) => memo()))
+  const items = () => runs().flat()
   return createMemo<readonly MediaItem[]>((previous) => keepMediaItems(previous, items()), [])
 }
 

@@ -30,6 +30,19 @@ export interface Options {
   readonly legacy?: boolean
 }
 
+/**
+ * The messages of the turn that `message` ends or is in, up to it, in order: back to the prompt that started it, or as
+ * far as `before` reaches. The measurements below take these in place of the whole history.
+ */
+export function turn<T extends Message>(message: T, before: (message: T) => T | undefined, legacy: boolean): T[] {
+  const messages = [message]
+  for (let item = before(message); item && item.type !== "idle"; item = before(item)) {
+    messages.push(item)
+    if (legacy && (item.type === "user" || item.type === "synthetic")) break
+  }
+  return messages.reverse()
+}
+
 /** Milliseconds from the prompt that started the turn until `message` completed, or 0 while it runs. */
 export function duration(messages: readonly Message[], message: Message, options: Options = {}) {
   if (message.time.completed === undefined) return 0

@@ -1,4 +1,5 @@
 import {
+  $TRACK,
   batch,
   createEffect,
   createMemo,
@@ -10,6 +11,7 @@ import {
   onCleanup,
   Show,
   Switch,
+  untrack,
   useContext,
   type Accessor,
 } from "solid-js"
@@ -128,7 +130,8 @@ import {
   completeGroupBoundary,
   createSessionRows,
   sideThreadNoticeIndex,
-  messageBoundaryIDs,
+  firstBoundaries,
+  rowBoundaryMessageID,
   resolvePart,
   sessionRowID,
   type CacheUsage,
@@ -149,6 +152,7 @@ import { createSingleFlight } from "../../util/single-flight"
 import { createDelayedPresence } from "../../util/delayed-presence"
 import { SessionLocationMissing } from "./location-missing"
 import { isRecord } from "../../util/record"
+import { createSegments } from "../../util/segments"
 import { parseTodos } from "../../util/todo"
 import { createHistoryPrepend } from "./history"
 import { context, use, type PendingAction } from "./render-context"
@@ -167,6 +171,7 @@ import { createSessionGallery, galleryMessages, inPart } from "./gallery"
 import { useEntryAnchor } from "./anchor-view"
 import { containsAnchor, createTimelineAnchors, groupID } from "./anchors"
 import { rowsAfter, rowsBefore, rowWeight } from "./mount-budget"
+import { createRowPlaces } from "./row-places"
 import { findMatches, findParts, findPattern, sameFindMatch, type FindMatch } from "./find"
 import { FindBar, FindText, useFindHighlight } from "./find-view"
 export { InlineToolRow } from "./message-parts"
@@ -242,8 +247,8 @@ export function Session(props: {
     })
   if (BootTrace.enabled)
     createEffect(() => BootTrace.mark(`session family ${data.session.family(currentSessionID()).length}`))
-  const messageIndexes = createMemo(() => new Map(messages().map((message, index) => [message.id, index])))
-  const legacy = createMemo(() => SessionTurn.legacy(messages()))
+  const unmarked = createSegments(messages, SessionTurn.legacy)
+  const legacy = createMemo(() => unmarked().every(Boolean))
   const messagesBeforeRevert = () => {
     const messageID = session()?.revert?.messageID
     if (!messageID) return messages()
@@ -317,9 +322,10 @@ export function Session(props: {
   const openingTab = () => busyTab(busyCounts({ data, sessionID: currentSessionID(), location: location() }))
   const mediaSources = useMediaSources()
   const client = useClient()
-  const visible = createMemo(() =>
-    galleryMessages(messages(), richMedia(), session()?.revert?.messageID, queuedPrompts()),
+  const shown = createSegments(messages, (items) =>
+    galleryMessages(items, richMedia(), session()?.revert?.messageID, queuedPrompts()),
   )
+  const visible = createMemo(() => shown().flat())
   const gallery = createSessionGallery(visible, () => session()?.location, {
     localServer: mediaSources.localServer,
     home: mediaSources.localServer ? paths.home : undefined,
@@ -486,7 +492,11 @@ export function Session(props: {
       clearTimeout(timer)
     })
   })
-  const boundaries = createMemo(() => messageBoundaryIDs(rows, messages()))
+  const rowMessages = createSegments(
+    () => rows,
+    (items) => items.map((row) => rowBoundaryMessageID(row, (id) => data.session.message.get(currentSessionID(), id))),
+  )
+  const boundaries = createMemo(() => firstBoundaries(rowMessages().flat()))
   const anchors = createTimelineAnchors()
   const [navigationMessage, setNavigationMessage] = createSignal<string>()
   const [navigationSlack, setNavigationSlack] = createSignal(0)
@@ -666,19 +676,29 @@ export function Session(props: {
   // at the bottom the hidden span follows appends; leaving the bottom pins it to preserve the viewport.
   const [hiddenRows, setHiddenRows] = createSignal<number>()
   const [visibleRowsEnd, setVisibleRowsEnd] = createSignal<number>()
-  const weights = createMemo(() =>
-    rows.map((row) =>
-      rowWeight(row, {
-        expanded: groupExpanded,
-        grouped: groupedKind,
-      }),
-    ),
+  const rowWeights = createSegments(
+    () => rows,
+    (items) =>
+      items.map((row) =>
+        rowWeight(row, {
+          expanded: groupExpanded,
+          grouped: groupedKind,
+        }),
+      ),
   )
+  const weights = createMemo(() => rowWeights().flat())
   const hidden = createMemo(() =>
     Math.min(hiddenRows() ?? Infinity, rowsBefore(weights(), rows.length, TRANSCRIPT_TAIL_ROWS)),
   )
   const visibleEnd = createMemo(() => Math.max(hidden(), Math.min(visibleRowsEnd() ?? rows.length, rows.length)))
-  const visibleRows = createMemo(() => rows.slice(hidden(), visibleEnd()))
+  const visibleRows = createMemo(() => {
+    const start = hidden()
+    const end = visibleEnd()
+    // Follows the rows' order and count, and not each place in them.
+    rows[$TRACK as unknown as number]
+    return untrack(() => rows.slice(start, end))
+  })
+  const places = createRowPlaces({ rows: visibleRows, start: hidden, boundaries })
   // The transcript's first row is mounted and the server holds nothing older.
   const transcriptBeginning = createMemo(
     () => rowsSynced() && hidden() === 0 && !hasMoreHistory(currentSessionID()),
@@ -1483,9 +1503,12 @@ export function Session(props: {
   }
   // A summary also folds when it completes or verbosity drops. Its line is what is left of the place of a reader inside
   // it, and one below it keeps their own.
+  const foldedCompactions = createSegments(messages, (items) =>
+    items.flatMap((item) => (item.type === "compaction" && compactionFolded(item.id) ? [item.id] : [])),
+  )
   createEffect(
     on(
-      () => messages().flatMap((item) => (item.type === "compaction" && compactionFolded(item.id) ? [item.id] : [])),
+      () => foldedCompactions().flat(),
       (folded, before) => {
         const closed = folded.filter((id) => before && !before.includes(id))
         // Find is on its way to another match, and a reader who follows the end stays there.
@@ -2187,7 +2210,6 @@ export function Session(props: {
         groupExploration,
         diffWrapMode,
         models,
-        messageIndex: (messageID) => messageIndexes().get(messageID),
         legacyTurns: legacy,
         config,
         mutatePending,
@@ -2420,12 +2442,12 @@ export function Session(props: {
                   </Show>
                 </box>
                 <For each={visibleRows()}>
-                  {(row, index) => (
+                  {(row) => (
                     <SessionRowView
                       row={row}
-                      previous={visibleRows()[index() - 1]}
+                      previous={places.previous(row)}
                       message={(messageID) => data.session.message.get(currentSessionID(), messageID)}
-                      boundaryID={boundaries()[index() + hidden()]}
+                      boundaryID={places.boundary(row)}
                     />
                   )}
                 </For>
@@ -2916,11 +2938,16 @@ function BackgroundToolHint(props: { messages: SessionMessageInfo[] }) {
   const renderer = useRenderer()
   const keymap = Keymap.use()
   const shortcut = Keymap.useShortcut("session.background")
+  const open = createSegments(
+    () => props.messages,
+    (items) =>
+      items.findLast(
+        (message): message is SessionMessageAssistant => message.type === "assistant" && !message.time.completed,
+      ),
+  )
   const running = createMemo(() => {
     if (!shortcut()) return
-    const current = props.messages.findLast(
-      (message): message is SessionMessageAssistant => message.type === "assistant" && !message.time.completed,
-    )
+    const current = open().findLast((message) => message !== undefined)
     const part = current?.content.find((part): part is SessionMessageAssistantTool => {
       if (part.type !== "tool" || part.state.status !== "running") return false
       const name = canonicalToolName(part.name)
@@ -3096,10 +3123,17 @@ function AssistantFooter(props: { message: SessionMessageAssistant }) {
       stepModelFacts([props.message], props.message.model).name ??
       `${props.message.model.providerID}/${props.message.model.id}`,
   )
-  const messages = createMemo(() => data.session.message.list(ctx.sessionID))
-  const turn = () => ({ index: ctx.messageIndex(props.message.id), legacy: ctx.legacyTurns() })
-  const duration = createMemo(() => SessionTurn.duration(messages(), props.message, turn()))
-  const tokensPerSecond = createMemo(() => SessionTurn.tokensPerSecond(messages(), props.message, turn()))
+  // The turn alone, reached from this message, so a change outside it runs nothing here again.
+  const turn = createMemo(() =>
+    SessionTurn.turn<SessionMessageInfo>(
+      props.message,
+      (message) => data.session.message.before(ctx.sessionID, message.id),
+      ctx.legacyTurns(),
+    ),
+  )
+  const place = () => ({ index: turn().length - 1, legacy: ctx.legacyTurns() })
+  const duration = createMemo(() => SessionTurn.duration(turn(), props.message, place()))
+  const tokensPerSecond = createMemo(() => SessionTurn.tokensPerSecond(turn(), props.message, place()))
   const interrupted = createMemo(() => props.message.error?.message === "Step interrupted")
   const freeLimit = createMemo(() => props.message.error?.type === "provider.free-limit")
   const limitNotice = useLimitNotice(() => props.message)

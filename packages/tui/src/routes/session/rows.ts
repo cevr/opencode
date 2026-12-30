@@ -1,6 +1,6 @@
 import type { SessionInboxEnqueued, SessionMessageAssistant, SessionMessageInfo } from "@opencode/client"
-import { batch, createEffect, createMemo, on, onCleanup, type Accessor } from "solid-js"
-import { createStore, produce, reconcile, unwrap } from "solid-js/store"
+import { batch, createEffect, createMemo, createSignal, on, onCleanup, type Accessor } from "solid-js"
+import { $RAW, createStore, produce, reconcile, unwrap } from "solid-js/store"
 import { useConfig } from "../../config"
 import { useData } from "../../context/data"
 import { useClient } from "../../context/client"
@@ -9,23 +9,20 @@ import {
   completePrevious,
   groupRefs,
   hasMessage,
-  messagePath,
   partitionPending,
   partPath,
-  projectEntries,
-  activityNouns,
   type ActivityItem,
   type AppendPart,
   type CacheUsage,
   type PartRef,
-  type ProjectionEntry,
   type SessionRow,
-  type Verbosity,
   defaultVerbosity,
 } from "./grouping/session"
 import { groupID } from "./anchors"
 import { createRowIndex } from "./row-index"
-import { stretches, type StretchRole } from "./grouping/stretch"
+import { createRowProjection } from "./grouping/reduce"
+import { createSegments } from "../../util/segments"
+export { reduceSessionRows } from "./grouping/reduce"
 export type { CacheUsage, PartRef, SessionRow } from "./grouping/session"
 
 /** The synthetic marker separating a /btw side thread's copied context from its own messages. */
@@ -72,77 +69,102 @@ export function createSessionRows(
   const turnTokens = () => Boolean(config.data.debug?.turn_tokens)
   const verbosity = () => config.data.session?.verbosity ?? defaultVerbosity
 
-  const runningCompactions = createMemo(
-    () =>
-      data.session.message
-        .list(sessionID())
-        .flatMap((message) => (message.type === "compaction" && message.status === "running" ? [message.id] : [])),
-    [],
-    { equals: sameKeys },
+  // An older page changes the list's start only, so what is kept for each message is derived a run at a time.
+  const messages = () => data.session.message.list(sessionID())
+  const running = createSegments(messages, (items) =>
+    items.flatMap((message) => (message.type === "compaction" && message.status === "running" ? [message.id] : [])),
   )
+  const runningCompactions = createMemo(() => running().flat(), [], { equals: sameKeys })
+  const notices = createSegments(messages, (items) => items.find(isSideThreadNotice)?.id)
+  const idles = createSegments(messages, (items) => items.some((message) => message.type === "idle"))
   const rowIndex = createRowIndex(() =>
     [...data.session.pending.list(sessionID()).map((item) => item.id), ...runningCompactions()].filter(isPending),
   )
+  const projection = createRowProjection(replaceRows, () => rows.length)
+  const [pages, setPages] = createSignal(0)
+  onCleanup(
+    data.session.message.onChange((change) => {
+      if (change.sessionID !== sessionID()) return
+      if (change.type === "edited") projection.edit(change.messageID)
+      if (change.type === "read") projection.reset()
+      if (change.type === "prepended") setPages((count) => count + 1)
+    }),
+  )
+  let whole = true
 
   function reduce() {
-    const all = data.session.message.list(sessionID())
-    const notice = sideThreadNoticeIndex(all)
+    const all = unwrap(messages())
+    const noticeID = notices().find((id) => id !== undefined)
     // A /btw side thread copies its parent's history for the model; only its own messages belong on screen.
-    const messages = notice === -1 ? all : all.slice(notice + 1)
-    const inputs = new Set(data.session.input.list(sessionID()))
+    const own = noticeID === undefined ? all : all.slice(all.findIndex((message) => message.id === noticeID) + 1)
     const pending = data.session.pending.list(sessionID())
     const queued = new Set(
       pending.flatMap((item) => (item.type === "user" && item.delivery === "queue" ? [item.id] : [])),
     )
-    const visible = queued.size === 0 ? messages : messages.filter((message) => !queued.has(message.id))
-    const boundary = revertBoundary()
+    const revert = revertBoundary()
     // IDs don't follow the transcript: a queued or steered prompt keeps the ID it was admitted with and moves to the end
     // on delivery, so hide from the boundary's place. Only a boundary that isn't loaded falls back to IDs.
-    const cut = boundary ? visible.findIndex((message) => message.id === boundary) : -1
-    const rows = reduceSessionRows(
-      !boundary ? visible : cut === -1 ? visible.filter((message) => message.id < boundary) : visible.slice(0, cut),
-      inputs,
-      turnTokens(),
-      verbosity(),
-      activityItem(),
-    )
-    partitionPending(rows, pendingPermissions())
-    const position = rows.findIndex((row) => row.type === "message" && inputs.has(row.messageID))
-    rows.splice(
-      position === -1 ? rows.length : position,
-      0,
-      ...pending
-        .filter((item) => item.type === "compaction")
-        .map((item): SessionRow => ({ type: "compaction-queued", inboxID: item.id })),
-    )
-    return rows
+    const cut = revert && !queued.has(revert) ? own.findIndex((message) => message.id === revert) : -1
+    const visible = !revert ? own : cut === -1 ? own.filter((message) => message.id < revert) : own.slice(0, cut)
+    // The parts hold for the whole transcript, not for a cut of it.
+    if (!whole || visible !== all) projection.reset()
+    whole = visible === all
+    projection.update({
+      messages: visible,
+      rules: {
+        turnTokens: turnTokens(),
+        verbosity: verbosity(),
+        activityItem: activityItem(),
+        legacy: turnTokens() && !(whole ? idles().some(Boolean) : visible.some((message) => message.type === "idle")),
+      },
+      held: new Map([
+        ...data.session.input.list(sessionID()).map((id) => [id, "input"] as const),
+        ...[...queued].map((id) => [id, "queued"] as const),
+        ...runningCompactions().map((id) => [id, "compaction"] as const),
+      ]),
+      blocked: pendingPermissions(),
+      queuedCompactions: pending.flatMap((item) => (item.type === "compaction" ? [item.id] : [])),
+    })
   }
 
   // Rows have no `id`, Solid's default reconcile key. Matching by position instead would move every
   // row into another store object whenever older history is prepended, remounting the whole transcript.
-  // Rows inserted live carry no key, so key the current rows too before matching.
-  // Most rebuilds follow a message that only adds rows at the end (a finished subagent's report, an
-  // idle marker) or changes none; those skip the keyed reconcile, the bulk of a rebuild's cost.
+  // Rows inserted live carry no key, so the current rows of the range are matched by their computed keys.
+  // Rows that are the same at the range's ends are left alone: most rebuilds only add rows or change none.
+  function replaceRows(start: number, remove: number, next: SessionRow[]) {
+    const current = unwrap(rows)
+    const shorter = Math.min(remove, next.length)
+    let same = 0
+    while (same < shorter && sameRow(current[start + same]!, next[same]!)) same++
+    let ending = 0
+    while (ending < shorter - same && sameRow(current[start + remove - 1 - ending]!, next[next.length - 1 - ending]!))
+      ending++
+    const from = start + same
+    const gone = remove - same - ending
+    const added = next.slice(same, next.length - ending)
+    if (gone > 0 || added.length > 0) {
+      rowIndex.remove(current.slice(from, from + gone))
+      const places = new Map(current.slice(from, from + gone).map((row, index) => [rowKey(row), from + index]))
+      const placed = added.map((row) => {
+        const key = rowKey(row)
+        const at = places.get(key)
+        if (at === undefined) return keyed(row)
+        places.delete(key)
+        setRows(at, "key", key)
+        setRows(at, reconcile(keyed(row), { key: "key" }))
+        return current[at]!
+      })
+      if (gone !== placed.length || placed.some((row, index) => current[from + index] !== row))
+        setRows(settled([...current.slice(0, from), ...placed, ...current.slice(from + gone)]))
+      rowIndex.add(current.slice(from, from + placed.length))
+    }
+    return current.slice(start, start + next.length)
+  }
+
   function rebuild() {
     const before = rows.length
     batch(() => {
-      const next = reduce()
-      rowIndex.reset(next)
-      const current = unwrap(rows)
-      let same = 0
-      while (same < current.length && same < next.length && sameRow(current[same]!, next[same]!)) same++
-      if (same === current.length) {
-        if (same < next.length) setRows(produce((draft) => draft.push(...next.slice(same).map(keyed))))
-      } else {
-        setRows(
-          produce((draft) => {
-            draft.forEach((row) => {
-              row.key = rowKey(row)
-            })
-          }),
-        )
-        setRows(reconcile(next.map(keyed), { key: "key" }))
-      }
+      reduce()
       onRebuilt?.(rows.length - before)
     })
   }
@@ -155,8 +177,15 @@ export function createSessionRows(
     )
   }
 
+  let blocked: { messageID: string; id: string }[] = []
   createEffect(() => {
     const pending = pendingPermissions()
+    // A blocked tool stands at its group's end, and goes back to its place when its part is worked out again.
+    const sources = (data.session.permission.list(sessionID()) ?? []).flatMap((request) =>
+      request.source?.type === "tool" ? [{ messageID: request.source.messageID, id: request.source.id }] : [],
+    )
+    ;[...blocked, ...sources].forEach((source) => projection.edit(source.messageID))
+    blocked = sources
     setRows(
       produce((draft) => {
         partitionPending(draft, pending)
@@ -207,21 +236,18 @@ export function createSessionRows(
   )
   createEffect(on(queuedKeys, rebuild, { defer: true }))
 
-  const messageKeys = createMemo(
-    () =>
-      data.session.message
-        .list(sessionID())
-        .flatMap((message) =>
-          message.type === "user" || message.type === "synthetic"
-            ? [`${message.id}:${message.time.created}:${data.session.input.has(sessionID(), message.id)}`]
-            : message.type === "compaction" || message.type === "idle"
-              ? [`${message.id}:${message.time.created}`]
-              : [],
-        ),
-    [],
-    { equals: sameKeys },
+  const keys = createSegments(messages, (items) =>
+    items.flatMap((message) =>
+      message.type === "user" || message.type === "synthetic"
+        ? [`${message.id}:${message.time.created}:${data.session.input.has(sessionID(), message.id)}`]
+        : message.type === "compaction" || message.type === "idle"
+          ? [`${message.id}:${message.time.created}`]
+          : [],
+    ),
   )
-  createEffect(on(messageKeys, rebuild, { defer: true }))
+  const messageKeys = createMemo(() => keys().flat(), [], { equals: sameKeys })
+  // A page that holds only a turn's steps changes no key, and its rows still belong on screen.
+  createEffect(on([messageKeys, pages], rebuild, { defer: true }))
 
   createEffect(on([turnTokens, verbosity, activityItem], rebuild, { defer: true }))
 
@@ -425,133 +451,6 @@ function rowKey(row: SessionRow) {
   }
 }
 
-export function reduceSessionRows(
-  messages: SessionMessageInfo[],
-  inputs = new Set<string>(),
-  turnTokens = false,
-  verbosity: Verbosity = defaultVerbosity,
-  activityItem?: ActivityItem,
-) {
-  const isInput = (message: SessionMessageInfo) => inputs.has(message.id)
-  const pendingCompactions = messages.filter((message) => message.type === "compaction" && message.status === "running")
-  const pending = new Set([...pendingCompactions.map((message) => message.id), ...inputs])
-  const usage = turnTokens
-    ? { steps: [] as SessionMessageAssistant[], previousTurnCache: undefined as CacheUsage | undefined }
-    : undefined
-  // Without any idle marker, history predates markers and a turn ends with its terminal step.
-  // With markers, steers keep the turn open, so usage accumulates until the marker closes it.
-  const legacy = !messages.some((message) => message.type === "idle")
-  const flushTurn = (rows: ProjectionEntry[]) => {
-    if (!usage) return
-    const steps = usage.steps.filter(hasTokenUsage)
-    const last = steps.at(-1)
-    usage.steps.length = 0
-    if (!last) return
-    rows.push({
-      entry: {
-        type: "turn-usage",
-        messageIDs: steps.map((step) => step.id),
-        ...(usage.previousTurnCache === undefined ? {} : { previousCache: usage.previousTurnCache }),
-      },
-    })
-    usage.previousTurnCache = { read: last.tokens.cache.read, model: last.model }
-  }
-  // An execution failure that repeats the error of the turn's last step or compaction is already on screen.
-  let shownError: SessionMessageAssistant["error"]
-  const entries = [
-    ...messages.filter((message) => !pending.has(message.id)),
-    ...pendingCompactions,
-    ...messages.filter(isInput),
-  ].reduce<ProjectionEntry[]>((rows, message) => {
-    if (message.type !== "assistant") {
-      if (message.type === "idle") {
-        if (message.error && (message.error.type !== shownError?.type || message.error.message !== shownError.message))
-          rows.push({ entry: { type: "message", messageID: message.id }, path: [], closesPrevious: true })
-        shownError = undefined
-        flushTurn(rows)
-        return rows
-      }
-      if (message.type === "synthetic" && !message.description?.trim()) return rows
-      if (message.type === "compaction" && message.status !== "running")
-        shownError = message.status === "failed" ? message.error : undefined
-      if (message.type === "compaction" && message.status === "completed" && usage) usage.previousTurnCache = undefined
-      rows.push({
-        entry: { type: "message", messageID: message.id },
-        path: messagePath(message, verbosity),
-        closesPrevious: !pending.has(message.id),
-      })
-      return rows
-    }
-    usage?.steps.push(message)
-    shownError = message.error
-    const ordinals = { text: 0, reasoning: 0 }
-    message.content.forEach((part) => {
-      const partID = part.type === "tool" ? part.id : `${part.type}:${ordinals[part.type]++}`
-      if ((part.type === "text" || part.type === "reasoning") && !part.text.trim()) return
-      rows.push({
-        entry: { type: "part", ref: { messageID: message.id, partID } },
-        part,
-        path: partPath(part, verbosity),
-      })
-    })
-    const terminal = (message.finish && !["tool-calls", "unknown"].includes(message.finish)) || message.error
-    if (terminal || message.retry) {
-      rows.push({ entry: { type: "assistant-footer", messageID: message.id } })
-    }
-    if (terminal && legacy) flushTurn(rows)
-    return rows
-  }, [])
-  if (verbosity !== "low" || !activityItem) return projectEntries(entries)
-  return projectEntries(joinStretches(entries, messages, activityItem))
-}
-
-/**
- * Low verbosity with a plugin's notice rule (the layout's `transcript.activityItem`): each stretch of work between
- * two drawn rows that are not work is one activity row. A stretch holds the activity rows (calls, thoughts,
- * instruction loads), the notices the rule names (taken or still in the inbox), and the rows that draw no content of their own: the footer of a
- * step that ended well and a turn's usage. With a call or thought in it, its notices join the row wherever they
- * stand, its usage rows draw after the row, and of its footers only the last does, after them, unless work came after
- * it (a turn still runs: its own footer will say when it ended). Anything else
- * ends a stretch: a prompt, answer text, a question, a delegation, a step that failed, was interrupted or retries.
- */
-function joinStretches(
-  entries: ProjectionEntry[],
-  messages: SessionMessageInfo[],
-  activityItem: ActivityItem,
-): ProjectionEntry[] {
-  const byID = new Map(messages.map((message) => [message.id, message]))
-  const work = (item: ProjectionEntry) => item.path?.[0] === "activity"
-  // A notice still in the inbox (it came while a step runs; the next step takes it) joins too: it counts in the line
-  // from the moment it comes, not from the moment the model reads it.
-  const notice = (item: ProjectionEntry) => {
-    if (item.entry.type !== "message") return false
-    const message = byID.get(item.entry.messageID)
-    return message !== undefined && activityNouns(activityItem, message).length > 0
-  }
-  const footer = (item: ProjectionEntry) => {
-    if (item.entry.type !== "assistant-footer") return false
-    const message = byID.get(item.entry.messageID)
-    return message?.type === "assistant" && !message.error && !message.retry
-  }
-  const quiet = (item: ProjectionEntry) => footer(item) || item.entry.type === "turn-usage"
-  const role = (item: ProjectionEntry): StretchRole =>
-    work(item) ? "work" : notice(item) ? "notice" : quiet(item) ? "quiet" : "end"
-  return stretches(entries, role).flatMap((segment): ProjectionEntry[] => {
-    if (segment.type === "end") return [segment.item]
-    const stretch = segment.items
-    if (!segment.work) return [...stretch]
-    // The last footer says when the stretch's last turn ended; work after it means a turn still runs: none then.
-    const end = stretch.findLastIndex(footer)
-    const last = stretch.slice(end + 1).some(work) ? undefined : stretch[end]
-    return [
-      ...stretch.flatMap((item): ProjectionEntry[] =>
-        work(item) ? [item] : notice(item) ? [{ ...item, path: ["activity"] }] : [],
-      ),
-      ...stretch.filter((item) => item.entry.type === "turn-usage" || item === last),
-    ]
-  })
-}
-
 export function cacheReuseDrop(previous: CacheUsage | undefined, current: CacheUsage) {
   if (previous === undefined) return
   if (
@@ -566,21 +465,15 @@ export function cacheReuseDrop(previous: CacheUsage | undefined, current: CacheU
   return drop > 0 ? drop : undefined
 }
 
-function hasTokenUsage(
-  message: SessionMessageAssistant,
-): message is SessionMessageAssistant & { tokens: NonNullable<SessionMessageAssistant["tokens"]> } {
-  return message.tokens !== undefined && tokenTotal(message.tokens) > 0
-}
-
-function tokenTotal(tokens: NonNullable<SessionMessageAssistant["tokens"]>) {
-  return tokens.input + tokens.output + tokens.reasoning + tokens.cache.read + tokens.cache.write
-}
-
 export function messageBoundaryIDs(rows: SessionRow[], messages: SessionMessageInfo[]) {
   const byID = new Map(messages.map((message) => [message.id, message]))
+  return firstBoundaries(rows.map((row) => rowBoundaryMessageID(row, (id) => byID.get(id))))
+}
+
+/** Each row's message ID where that message's first row is, given the message ID of every row. */
+export function firstBoundaries(ids: readonly (string | undefined)[]) {
   const seen = new Set<string>()
-  return rows.map((row) => {
-    const id = rowBoundaryMessageID(row, byID)
+  return ids.map((id) => {
     if (!id || seen.has(id)) return undefined
     seen.add(id)
     return id
@@ -592,10 +485,10 @@ export function sessionRowID(row: SessionRow, boundaryID?: string) {
   if (row.type === "part") return `session-part:${row.ref.messageID}:${row.ref.partID}`
 }
 
-function rowBoundaryMessageID(row: SessionRow, messages: Map<string, SessionMessageInfo>) {
+export function rowBoundaryMessageID(row: SessionRow, message: (messageID: string) => SessionMessageInfo | undefined) {
   if (row.type === "message") {
-    const message = messages.get(row.messageID)
-    if (message?.type === "user" && message.text.trim()) return message.id
+    const found = message(row.messageID)
+    if (found?.type === "user" && found.text.trim()) return found.id
     return undefined
   }
   const messageID =
@@ -609,8 +502,8 @@ function rowBoundaryMessageID(row: SessionRow, messages: Map<string, SessionMess
             ? row.messageIDs[0]
             : undefined
   if (!messageID) return undefined
-  const message = messages.get(messageID)
-  if (message?.type === "assistant") return message.id
+  const found = message(messageID)
+  if (found?.type === "assistant") return found.id
 }
 
 export function resolvePart(message: SessionMessageAssistant, partID: string) {
@@ -620,4 +513,12 @@ export function resolvePart(message: SessionMessageAssistant, partID: string) {
   if (!match) return
   const ordinal = Number(match[2])
   return message.content.filter((part) => part.type === match[1])[ordinal]
+}
+
+/**
+ * Rows that are all plain store values. A store unwraps every value it is given, down to each row's own values, unless
+ * the value says it is plain: without that an older page walks the whole transcript's rows.
+ */
+function settled(rows: SessionRow[]) {
+  return Object.defineProperty(rows, $RAW, { value: rows })
 }

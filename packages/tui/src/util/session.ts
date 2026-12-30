@@ -118,11 +118,13 @@ export function contextUsage(
   const hasCacheSupport =
     last.tokens.cache.read > 0 ||
     last.tokens.cache.write > 0 ||
+    Boolean(model?.cost?.some((tier) => tier.cache.read > 0 || tier.cache.write > 0)) ||
+    // Last, for it reads the whole history.
     messages.some(
       (message) =>
-        message.type === "assistant" && ((message.tokens?.cache.read ?? 0) > 0 || (message.tokens?.cache.write ?? 0) > 0),
-    ) ||
-    Boolean(model?.cost?.some((tier) => tier.cache.read > 0 || tier.cache.write > 0))
+        message.type === "assistant" &&
+        ((message.tokens?.cache.read ?? 0) > 0 || (message.tokens?.cache.write ?? 0) > 0),
+    )
   const cacheHitPercent = hasCacheSupport ? SessionTurn.cacheHitPercent(last.tokens) : undefined
   return {
     tokens,

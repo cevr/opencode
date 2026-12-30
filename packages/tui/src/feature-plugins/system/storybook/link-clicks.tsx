@@ -91,7 +91,6 @@ function LinkClicksStory(props: { context: Plugin.Context }) {
           groupExploration: () => false,
           diffWrapMode: () => "word",
           models: () => [],
-          messageIndex: () => undefined,
           legacyTurns: () => false,
           config: config.data,
           mutatePending: async () => false,
