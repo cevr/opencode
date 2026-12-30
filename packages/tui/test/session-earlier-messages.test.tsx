@@ -148,6 +148,23 @@ test("scrolling up asks for the older page while loaded rows are still above the
   // Asked while a viewport of loaded rows was still above the reader, not at the top.
   expect(view.askedAt()).toBeGreaterThan(scroll.viewport.height)
 }, 30_000)
+
+// The older page's rows land above the reader, who keeps the same lines on screen.
+test("an older page that arrives leaves the reader's rows where they were", async () => {
+  await using view = await open({ turns: 200 })
+  const { app, scroll, up } = view
+  await up(() => view.asked())
+  await app.waitForVisualIdle({ quietFrames: 3 })
+  const before = { frame: app.captureCharFrame(), top: scroll.scrollTop, height: scroll.scrollHeight }
+  expect(before.frame).toContain("History answer")
+  view.release()
+  await settled(app, () => scroll.scrollHeight > before.height)
+  await app.waitForVisualIdle({ quietFrames: 3 })
+  expect(scroll.scrollHeight).toBeGreaterThan(before.height)
+  expect(scroll.scrollTop - before.top).toBe(scroll.scrollHeight - before.height)
+  expect(app.captureCharFrame()).toBe(before.frame)
+}, 30_000)
+
 // A session shorter than a page fits its first read, though that page carries a `next` cursor (the server gives one
 // with every page that holds messages): the read past it finds nothing, and its top is the session's start, never a
 // spinner left for good.
