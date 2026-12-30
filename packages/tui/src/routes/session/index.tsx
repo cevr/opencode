@@ -1499,7 +1499,15 @@ export function Session(props: {
       },
     ),
   )
-  /** The lowest compaction on screen with a summary to fold. */
+  // How many mounted compactions have a summary to fold. The keymap asks on every key whether the toggle is
+  // enabled, so the answer is kept as rows come and go; only the toggle itself looks for the one on screen.
+  const [mountedCompactions, setMountedCompactions] = createSignal(0)
+  const compactionMounted = createMemo(() => mountedCompactions() > 0)
+  const mountCompaction = () => {
+    setMountedCompactions((count) => count + 1)
+    return () => setMountedCompactions((count) => count - 1)
+  }
+  /** The lowest compaction on screen with a summary to fold. It walks the mounted rows. */
   const shownCompaction = () => {
     if (!scroll || scroll.isDestroyed) return
     // The scroll's children are the start box, then one node per mounted row, in order.
@@ -1872,10 +1880,12 @@ export function Session(props: {
       title: "Toggle compaction summary",
       id: "session.compaction.toggle",
       group: "Session",
-      enabled: () => shownCompaction() !== undefined,
+      enabled: compactionMounted,
       run: () => {
         const shown = shownCompaction()
-        if (shown) setGroupExpanded(shown.id, !groupExpanded(shown.id, "compaction"), shown.node)
+        // With none on screen the key goes on to whatever else it is bound to.
+        if (!shown) return false
+        setGroupExpanded(shown.id, !groupExpanded(shown.id, "compaction"), shown.node)
         dialog.clear()
       },
     },
@@ -2165,6 +2175,7 @@ export function Session(props: {
         anchors,
         groupExpanded,
         setGroupExpanded,
+        mountCompaction,
         activityFold,
         get activityItem() {
           return activityItem()
@@ -2973,6 +2984,11 @@ function SessionMessageView(props: { message: SessionMessageInfo }) {
       },
     }
   }
+  createEffect(() => {
+    if (props.message.type !== "compaction" || !folds() || !canFold(props.message)) return
+    const unmount = ctx.mountCompaction?.()
+    if (unmount) onCleanup(unmount)
+  })
   return (
     <Switch>
       <Match when={props.message.type === "user"}>
