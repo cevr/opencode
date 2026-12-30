@@ -872,12 +872,27 @@ function latestTerminal(db: DatabaseService, sessionID: SessionSchema.ID) {
     .pipe(Effect.orDie)
 }
 
+// Execution times order starts and ends, and the clock can repeat a millisecond or step back. A Session is running
+// exactly when time_busy > time_idle, so a start lands after the last end, an end lands at or after its start, and
+// neither time goes backwards.
+const nextTime = (time: number) =>
+  sql`max(${time}, coalesce(${SessionTable.time_busy}, ${time}), coalesce(${SessionTable.time_idle} + 1, ${time}))`
+
+/** Summary columns after an execution ends. Unread compares strictly, so every end advances time_idle. */
+function endedSummary(terminal: Terminal) {
+  return {
+    idle_outcome: terminal.outcome,
+    time_idle: nextTime(terminal.time),
+    time_busy: sql`coalesce(${SessionTable.time_busy}, ${terminal.time})`,
+  }
+}
+
 /**
  * Summary columns derived from the newest surviving terminal message. A
  * committed revert removes terminal messages, so the summary has to follow
  * the newest one left instead of keeping the outcome it reverted away.
  */
-function terminalSummary(terminal: Terminal | undefined, advance: boolean) {
+function revertedSummary(terminal: Terminal | undefined) {
   // A start after the last terminal is an execution still running, which a revert commit can land during.
   const running = sql`${SessionTable.time_busy} > coalesce(${SessionTable.time_idle}, -1)`
   if (!terminal)
@@ -888,12 +903,10 @@ function terminalSummary(terminal: Terminal | undefined, advance: boolean) {
     }
   return {
     idle_outcome: terminal.outcome,
-    // Unread uses a strict timestamp comparison, so a new terminal must advance even within one millisecond.
-    time_idle: advance
-      ? sql`max(${terminal.time}, coalesce(${SessionTable.time_idle} + 1, ${terminal.time}))`
-      : terminal.time,
-    // Otherwise a start after the newest terminal belonged to an execution whose messages no longer survive.
-    time_busy: sql`case when ${running} then ${SessionTable.time_busy} else min(coalesce(${SessionTable.time_busy}, ${terminal.time}), ${terminal.time}) end`,
+    time_idle: terminal.time,
+    // The terminal left can carry a later clock reading than the running start. Otherwise a start after it belonged
+    // to an execution whose messages no longer survive.
+    time_busy: sql`case when ${running} then max(${SessionTable.time_busy}, ${terminal.time} + 1) else min(coalesce(${SessionTable.time_busy}, ${terminal.time}), ${terminal.time}) end`,
   }
 }
 
@@ -908,13 +921,15 @@ function projectIdle(
     yield* run(db, event)
     if (event.type === SessionEvent.Execution.Interrupted.type && event.data.reason === "shutdown") return
     const terminal = yield* latestTerminal(db, event.data.sessionID)
+    // The run above appended this end's terminal message.
+    if (!terminal) return yield* Effect.die(`Session ${event.data.sessionID} ended without a terminal message`)
     yield* setIdle(db, event.data.sessionID, terminal)
   })
 }
 
-export function setIdle(db: DatabaseService, sessionID: SessionSchema.ID, terminal: Terminal | undefined) {
+export function setIdle(db: DatabaseService, sessionID: SessionSchema.ID, terminal: Terminal) {
   return setSession(db, sessionID, {
-    ...terminalSummary(terminal, true),
+    ...endedSummary(terminal),
     time_updated: sql`${SessionTable.time_updated}`,
   })
 }
@@ -1220,7 +1235,7 @@ function projectSession(
       })
     case SessionEvent.Execution.Started.type:
       return setSession(db, event.data.sessionID, {
-        time_busy: event.created,
+        time_busy: nextTime(event.created),
         time_updated: sql`${SessionTable.time_updated}`,
       })
     case SessionEvent.Execution.Succeeded.type:
@@ -1298,7 +1313,7 @@ function projectSession(
         const terminal = yield* latestTerminal(db, event.data.sessionID)
         // The discarded history takes its owed drains with it; new work rings again.
         yield* setSession(db, event.data.sessionID, {
-          ...terminalSummary(terminal, false),
+          ...revertedSummary(terminal),
           revert: null,
           doorbell: false,
           time_updated: event.created,
