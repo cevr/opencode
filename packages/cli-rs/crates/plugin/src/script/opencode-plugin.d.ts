@@ -1483,7 +1483,6 @@ declare module "opencode:plugin" {
       console_watches?: boolean
       model_promotions?: boolean
       model_speeds?: boolean
-      tool_updates?: boolean
       full_codemode?: boolean
       codemode_wait?: boolean
       subagent_join?: boolean
@@ -1500,6 +1499,7 @@ declare module "opencode:plugin" {
       mcp_apps?: boolean
       sidebar_multi_select?: boolean
       side_threads?: boolean
+      remote_gui_plugins?: boolean
       video_generate?: boolean | {
         model?: ConfigModelShort | {
           providerID: string
@@ -2971,13 +2971,6 @@ declare module "opencode:plugin" {
     manifest: string
     revision: string
     options: Record<string, unknown>
-    files?: PluginGuiFile[]
-    filesError?: string
-  }
-
-  export type PluginGuiFile = {
-    path: string
-    content: string
   }
 
   export type PluginID = string
@@ -5166,6 +5159,7 @@ declare module "opencode:plugin" {
           }>
           experimental?: {
             mcp_apps?: boolean | null
+            remote_gui_plugins?: boolean | null
           }
         }) => Promise<void>
       }
@@ -5415,6 +5409,14 @@ declare module "opencode:plugin" {
           }
           title?: string | null
         }) => Promise<PersistentPtyInfo>
+      }
+      plugin: {
+        gui: {
+          bundle: (input: {
+            pluginID: string
+            location?: { directory?: string }
+          }) => Promise<string>
+        }
       }
       push: {
         device: {
@@ -5837,8 +5839,6 @@ declare module "opencode:plugin" {
       gui: (input: {
         location?: { directory?: string }
         id: string
-        include?: "files"
-        revision?: string
       }) => Promise<{
         location: LocationPublicRef
         data: PluginGuiBundle

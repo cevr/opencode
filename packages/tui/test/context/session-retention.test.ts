@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test"
+import { expect, jest, test } from "bun:test"
 import type { OpenCodeEvent } from "@opencode/client"
 import { createData, createSessionRetention } from "@opencode/client/solid"
 import { createGlobalEmitter } from "@solid-primitives/event-bus"
@@ -301,5 +301,71 @@ test("a subagent's transcript drops once its idle window passes", async () => {
     expect(scope.cached("child")).toBe(false)
   } finally {
     scope.dispose()
+  }
+})
+
+// Upstream's laws for its own sweep, held by the retained family's idle window.
+const IDLE = 5 * 60_000
+
+test("a retained family drops idle subagent transcripts, keeps their metadata and reloads one when opened", async () => {
+  jest.useFakeTimers()
+  const scope = setup({
+    current: "viewed",
+    keep: ["held"],
+    idle: { after: IDLE, working: (id) => Boolean(scope.data.session.permission.list(id)?.length) },
+  })
+  try {
+    const parents = { between: "root", viewed: "between", done: "root", running: "root", asking: "root", held: "root" }
+    scope.remember("root", undefined, 0, 0)
+    for (const [id, parent] of Object.entries(parents)) scope.remember(id, parent)
+    scope.remember("fresh", "root")
+    scope.data.session.setStatus("running", "running")
+    scope.events.emit("permission.asked", {
+      id: "evt_permission",
+      created: 1,
+      type: "permission.asked",
+      data: { id: "per_asking", sessionID: "asking", action: "shell", resources: ["bun test"] },
+    })
+    for (const id of ["root", "fresh", ...Object.keys(parents)]) await scope.data.session.message.sync(id)
+    // The window is checked when a session changes, so the idle times come last.
+    for (const [id, parent] of Object.entries(parents)) scope.remember(id, parent, 0, 0)
+    jest.advanceTimersByTime(IDLE / 2)
+
+    expect(
+      ["root", "between", "viewed", "fresh", "running", "asking", "held"].filter((id) => !scope.cached(id)),
+    ).toEqual([])
+    expect(scope.cached("done")).toBe(false)
+    expect(scope.data.session.get("done")?.parentID).toBe("root")
+    expect(scope.data.session.family("root")).toContain("done")
+
+    await scope.view("done")
+    expect(scope.cached("done")).toBe(true)
+    scope.data.session.setStatus("running", "idle")
+    jest.advanceTimersByTime(IDLE / 2)
+    // `viewed` and `between` are no longer on screen; `done` now is.
+    expect(["done", "asking", "held"].every(scope.cached)).toBe(true)
+    expect(["viewed", "between", "running"].some(scope.cached)).toBe(false)
+  } finally {
+    scope.dispose()
+    jest.useRealTimers()
+  }
+})
+
+test("a subagent's transcript stays loaded until its idle window passes", async () => {
+  jest.useFakeTimers()
+  const scope = setup({ current: "root", idle: { after: IDLE } })
+  try {
+    scope.remember("root")
+    for (const id of ["old", "recent"]) await scope.data.session.message.sync(id)
+    scope.remember("old", "root", 0, 0)
+    scope.remember("recent", "root", 0, Date.now())
+    jest.advanceTimersByTime(IDLE / 2)
+    expect(scope.cached("old")).toBe(false)
+    expect(scope.cached("recent")).toBe(true)
+    jest.advanceTimersByTime(IDLE / 2)
+    expect(scope.cached("recent")).toBe(false)
+  } finally {
+    scope.dispose()
+    jest.useRealTimers()
   }
 })

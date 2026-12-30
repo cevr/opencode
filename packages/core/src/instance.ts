@@ -127,6 +127,7 @@ const nodes = [
   SessionRunnerLLM.node,
   ServerHandoff.node,
   CodeModeRepl.node,
+  CodeModeRepl.sweepNode,
   // Session media are stored while admitting a prompt inside its Location.
   BlobStore.node,
   Vcs.node,

@@ -9,7 +9,6 @@ pub const FLAGS: &[&str] = &[
     "console_watches",
     "model_promotions",
     "model_speeds",
-    "tool_updates",
     "full_codemode",
     "codemode_wait",
     "subagent_join",
@@ -26,6 +25,7 @@ pub const FLAGS: &[&str] = &[
     "mcp_apps",
     "sidebar_multi_select",
     "side_threads",
+    "remote_gui_plugins",
 ];
 
 /// Flags only their own name turns on: `all`, `all_flags` and the build default leave them off.
@@ -33,6 +33,7 @@ pub const OPT_IN_ONLY: &[&str] = &[
     "todo",
     "codemode_wait",
     "model_speeds",
+    "remote_gui_plugins",
 ];
 
 /// Flags that stay off outside local and dev builds, whatever turns them on.

@@ -111,7 +111,7 @@ const runCancel = (
     yield* register(captured).pipe(
       Effect.provideService(Job.Service, jobs),
       Effect.provideService(Session.Service, sessions),
-      Effect.provide(Flag.testLayer([], { overrides: "full_codemode,subagent_join" })),
+      Effect.provide(Flag.testLayer([], { overrides: "subagent_join" })),
     )
     if (!captured.tool) return yield* Effect.die("cancel tool was not registered")
     const result = (yield* captured.tool.execute({ ids: [...ids] }, { sessionID: parent })) as { output: string }

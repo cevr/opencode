@@ -50,7 +50,12 @@ export type PluginFeatures = { server?: true; tui?: true; rpc?: true; gui?: true
 
 export type PluginState = { status: "active" } | { status: "failed"; error: string; ref?: string }
 
-export type PluginGuiFile = { path: string; content: string }
+export type PluginGuiBundle = {
+  directory: string
+  manifest: string
+  revision: string
+  options: { [x: string]: JsonValue }
+}
 
 export type SessionID = string
 
@@ -571,15 +576,6 @@ export type ConfigModelVariantSettings = { compaction?: ProviderCompaction; enco
 export type PermissionRule = { action: string; resource: string; effect: PermissionEffect }
 
 export type PluginInfo = { id?: PluginID; source: PluginSource; features: PluginFeatures; state: PluginState }
-
-export type PluginGuiBundle = {
-  directory: string
-  manifest: string
-  revision: string
-  options: { [x: string]: JsonValue }
-  files?: Array<PluginGuiFile>
-  filesError?: string
-}
 
 export type AutomationTarget =
   | { session: SessionID; subagent?: never; model?: never }
@@ -3213,7 +3209,6 @@ export type ConfigEntry =
           console_watches?: boolean
           model_promotions?: boolean
           model_speeds?: boolean
-          tool_updates?: boolean
           full_codemode?: boolean
           codemode_wait?: boolean
           subagent_join?: boolean
@@ -3230,6 +3225,7 @@ export type ConfigEntry =
           mcp_apps?: boolean
           sidebar_multi_select?: boolean
           side_threads?: boolean
+          remote_gui_plugins?: boolean
           video_generate?:
             | boolean
             | { model?: ConfigModelShort | { providerID: string; model: string; variant?: string }; duration?: number }
@@ -4109,8 +4105,6 @@ export type PluginListOutput = { location: LocationPublicRef; data: Array<Plugin
 export type PluginGuiInput = {
   readonly location?: { readonly directory?: string | undefined } | undefined
   readonly id: string
-  readonly include?: "files" | undefined
-  readonly revision?: string | undefined
 }
 
 export type PluginGuiOutput = { location: LocationPublicRef; data: PluginGuiBundle }
@@ -4128,6 +4122,13 @@ export type PluginUpdateInput = {
 }
 
 export type PluginUpdateOutput = void
+
+export type ExperimentalPluginGuiBundleInput = {
+  readonly pluginID: string
+  readonly location?: { readonly directory?: string | undefined } | undefined
+}
+
+export type ExperimentalPluginGuiBundleOutput = globalThis.Uint8Array
 
 export type SessionListInput = {
   readonly limit?: number | undefined
@@ -6018,7 +6019,9 @@ export type ConfigShellsOutput = Array<ConfigShellOption>
 export type ExperimentalConfigUpdateInput = {
   readonly shell?: string | null | undefined
   readonly agents?: { readonly [x: string]: { readonly model?: string | null } } | undefined
-  readonly experimental?: { readonly mcp_apps?: boolean | null } | undefined
+  readonly experimental?:
+    | { readonly mcp_apps?: boolean | null; readonly remote_gui_plugins?: boolean | null }
+    | undefined
 }
 
 export type ExperimentalConfigUpdateOutput = void

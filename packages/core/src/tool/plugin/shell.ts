@@ -66,6 +66,9 @@ const minutes = (ms: number) => (ms % 60_000 === 0 ? `${ms / 60_000} min` : `${M
 const description = (shell?: string, codeMode = false) =>
   [
     "Execute a shell command and return its handle: its shell ID, state (running, exited, killed), exit code, runtime and output.",
+    ...(codeMode
+      ? ["Each call runs in its own process; calls started together in `Promise.allSettled` run concurrently."]
+      : []),
     ...(shell ? [`Commands run on ${OS} using ${shell}.`] : []),
     "Quote file paths containing spaces or special characters.",
     "Prefer dedicated tools over shell commands when possible.",
