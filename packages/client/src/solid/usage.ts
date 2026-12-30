@@ -11,12 +11,16 @@ export function lastAssistantWithUsage(messages: ReadonlyArray<SessionMessageInf
   if (boundary && boundaryIndex === -1) return undefined
   const end = boundaryIndex === -1 ? messages.length : boundaryIndex
 
-  const compactionIndex = messages.findLastIndex(
-    (message, index) => message.type === "compaction" && message.status === "completed" && index < end,
+  // One walk back from the end, which stops at whichever comes first, so it does not read the history before it.
+  const last = messages.findLast(
+    (message, index) =>
+      index < end && ((message.type === "compaction" && message.status === "completed") || hasTokens(message)),
   )
+  return last && hasTokens(last) ? last : undefined
+}
 
-  return messages.findLast(
-    (message, index): message is SessionMessageAssistant & { tokens: NonNullable<SessionMessageAssistant["tokens"]> } =>
-      message.type === "assistant" && message.tokens !== undefined && index > compactionIndex && index < end,
-  )
+function hasTokens(
+  message: SessionMessageInfo,
+): message is SessionMessageAssistant & { tokens: NonNullable<SessionMessageAssistant["tokens"]> } {
+  return message.type === "assistant" && message.tokens !== undefined
 }

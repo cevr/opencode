@@ -456,7 +456,6 @@ function mount(input: {
                 legacyTurns: () => false,
                 diffWrapMode: () => "word",
                 models: () => [],
-                messageIndex: () => undefined,
                 config: input.config,
                 mutatePending: async () => true,
                 pendingDelivery: () => undefined,

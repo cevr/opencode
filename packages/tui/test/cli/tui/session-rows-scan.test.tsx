@@ -4,6 +4,7 @@
 import { expect, test } from "bun:test"
 import { testRender } from "@opentui/solid"
 import type { OpenCodeEvent } from "@opencode/client"
+import { createEffect, createRoot } from "solid-js"
 import { unwrap } from "solid-js/store"
 import { ConfigProvider } from "../../../src/config"
 import { ClientProvider, useClient } from "../../../src/context/client"
@@ -26,7 +27,8 @@ type Mode = { verbosity: Verbosity; activityItem?: ActivityItem; turnTokens?: bo
 type Step = { type: OpenCodeEvent["type"]; data: Record<string, unknown> }
 
 /** Session rows over a fake server; `send` resolves once the rows have taken the event and what it set off. */
-async function mount(mode: Mode, history: unknown[], options: { model?: boolean } = {}) {
+async function mount(mode: Mode, history: unknown[], options: { model?: boolean; older?: unknown[] } = {}) {
+  const older = options.older ?? []
   const events = createEventStream()
   let data!: ReturnType<typeof useData>
   const calls = createFetch((url) => {
@@ -44,7 +46,15 @@ async function mount(mode: Mode, history: unknown[], options: { model?: boolean 
       })
     if (url.pathname === `/api/session/${sessionID}/inbox`)
       return json({ data: data?.session.pending.list(sessionID) ?? [] })
-    if (url.pathname === `/api/session/${sessionID}/message`) return json({ data: history.toReversed(), cursor: {} })
+    if (url.pathname === `/api/session/${sessionID}/message`) {
+      const cursor = url.searchParams.get("cursor")
+      const end = Number(cursor ?? older.length)
+      const start = cursor ? Math.max(0, end - Number(url.searchParams.get("limit"))) : end
+      return json({
+        data: (cursor ? older.slice(start, end) : history).toReversed(),
+        cursor: start > 0 ? { next: String(start) } : {},
+      })
+    }
   }, events)
   const config = createTuiResolvedConfig({
     session: { verbosity: mode.verbosity },
@@ -369,3 +379,251 @@ for (const [name, mode] of Object.entries(modes))
     expect(removed).toBeGreaterThan(SEEDS)
     expect(beforeQueue).toBeGreaterThan(SEEDS)
   }, 60_000)
+
+type Picker = { next: () => number; pick: <T>(items: readonly T[]) => T }
+function picker(seed: number): Picker {
+  const next = random(seed)
+  return { next, pick: (items) => items[Math.floor(next() * items.length)]! }
+}
+
+/** `count` settled messages of every kind the rows tell apart, from `first` on. */
+function settledHistory({ next, pick }: Picker, first: number, count: number, idle: boolean) {
+  return Array.from({ length: count }, (_, index) => {
+    const id = `msg_${String(first + index).padStart(6, "0")}`
+    const time = { created: first + index }
+    const kind = next()
+    if (kind < 0.12) return { id, type: "user", text: `Prompt ${id}`, time }
+    if (kind < 0.2) return { id, type: "synthetic", text: "n", description: "Notice", time }
+    if (kind < 0.25)
+      return {
+        id,
+        type: "synthetic",
+        text: "n",
+        description: "Loaded",
+        metadata: { instruction: { paths: [id] } },
+        time,
+      }
+    if (kind < 0.28) return { id, type: "synthetic", text: "n", time }
+    if (kind < 0.32 && idle) return { id, type: "idle", outcome: "succeeded", time }
+    if (kind < 0.35 && idle)
+      return { id, type: "idle", outcome: "failed", error: { type: "unknown", message: pick(["a", "b"]) }, time }
+    if (kind < 0.38) return { id, type: "compaction", status: "completed", reason: "auto", summary: "Summary", time }
+    const failed = next() < 0.1
+    return {
+      id,
+      type: "assistant",
+      agent: "build",
+      model,
+      tokens,
+      finish: pick(["stop", "tool-calls", "tool-calls", "tool-calls"]),
+      ...(failed ? { error: { type: "unknown", message: pick(["a", "b"]) } } : {}),
+      time: { ...time, completed: time.created },
+      content: Array.from({ length: Math.floor(next() * 4) }, (_, part) => {
+        const type = next()
+        if (type < 0.25) return { type: "text", text: "Answer" }
+        if (type < 0.5) return { type: "reasoning", text: "Thought", time: { created: 1, completed: 1 } }
+        return {
+          type: "tool",
+          id: `call_${id}_${part}`,
+          name: pick(["read", "grep", "shell", "shell", "question"]),
+          time: { created: 1, completed: 1 },
+          state: { status: "completed", input: {}, content: [], metadata: {} },
+        }
+      }),
+    }
+  })
+}
+
+const HISTORY_SEEDS = Number(process.env.ROWS_SEEDS ?? 3)
+for (const [name, mode] of Object.entries(modes))
+  test(`older pages, new events and compactions show the rows a full recomputation gives (${name})`, async () => {
+    let loads = 0
+    for (let seed = 1; seed <= HISTORY_SEEDS; seed++) {
+      const random = picker(seed)
+      const { next, pick } = random
+      // Without idle markers in the newest messages, an older page may bring the first one.
+      const older = settledHistory(random, 1, 330, seed % 3 !== 0)
+      const history = settledHistory(random, 1_000, 90, seed % 2 === 0)
+      using session = await mount(mode, history, { model: true, older })
+      const trail: string[] = []
+      const compare = () => {
+        const actual = plain(unwrap(session.rows))
+        const expected = plain(session.scanned())
+        if (Bun.deepEquals(actual, expected)) return
+        const at = actual.findIndex((row, index) => !Bun.deepEquals(row, expected[index]))
+        expect({ seed, trail, at, rows: actual.slice(at, at + 3) }).toEqual({
+          seed,
+          trail,
+          at,
+          rows: expected.slice(at, at + 3),
+        })
+        throw new Error("The rows end early")
+      }
+      compare()
+      let id = 2_000
+      const fresh = () => `msg_${String(++id).padStart(6, "0")}`
+      let assistant = fresh()
+      let ordinal = 0
+      const calls: string[] = []
+      const messages = () => session.data.session.message
+      const steps: (() => Step | undefined)[] = [
+        () => text(assistant, ordinal++),
+        () => {
+          const call = `call_${id++}`
+          calls.push(call)
+          return {
+            type: "session.tool.input.started",
+            data: { assistantMessageID: assistant, id: call, name: pick(["read", "shell", "question"]) },
+          }
+        },
+        () => {
+          assistant = fresh()
+          ordinal = 0
+          calls.length = 0
+          return {
+            type: "session.step.started",
+            data: { started: 1, assistantMessageID: assistant, agent: "build", model },
+          }
+        },
+        () => ({
+          type: "session.step.ended",
+          data: { assistantMessageID: assistant, finish: pick(["stop", "tool-calls"]), cost: 0, tokens },
+        }),
+        () => prompt(fresh(), pick(["steer", "queue"])),
+        () => {
+          const item = session.data.session.pending.list(sessionID)[0]
+          return item && { type: "session.inbox.delivered", data: { inboxID: item.id } }
+        },
+        () => {
+          const item = session.data.session.pending.list(sessionID)[0]
+          return item && { type: "session.inbox.cancelled", data: { inboxID: item.id } }
+        },
+        () => ({ type: "session.synthetic", data: { text: "n", description: "Notice" } }),
+        () => ({ type: "session.compaction.started", data: { reason: "auto" } }),
+        () => ({ type: "session.compaction.ended", data: { reason: "auto", text: "Summary" } }),
+        () => {
+          if (!calls.length) return
+          const source = { type: "tool", messageID: assistant, id: pick(calls) }
+          return { type: "permission.asked", data: { id: `per_${id++}`, action: "edit", resources: [], source } }
+        },
+        () => {
+          const request = session.data.session.permission.list(sessionID)?.[0]
+          return request && { type: "permission.replied", data: { requestID: request.id, reply: "once" } }
+        },
+      ]
+      await session.send(steps[2]!()!)
+      for (let count = 0; count < 120 && messages().more(sessionID); count++) {
+        if (next() < 0.2) {
+          trail.push("older page")
+          const before = new Map(
+            plain(unwrap(session.rows)).map((row, at) => [JSON.stringify(row), unwrap(session.rows)[at]]),
+          )
+          await messages().loadMore(sessionID)
+          await turn()
+          compare()
+          // A row that says the same stays the same object, so nothing the reader sees is built again.
+          plain(unwrap(session.rows)).forEach((row, at) => {
+            const kept = before.get(JSON.stringify(row))
+            if (kept) expect(unwrap(session.rows)[at]).toBe(kept)
+          })
+          loads++
+          continue
+        }
+        const step = pick(steps)()
+        if (!step) continue
+        trail.push(JSON.stringify(step))
+        await session.send(step)
+        compare()
+      }
+    }
+    expect(loads).toBeGreaterThan(HISTORY_SEEDS * 8)
+  }, 60_000)
+
+/** What one older page costs the rows of a session with `loaded` messages, and what ten more cost with loads asked all along. */
+async function pageCost(mode: Mode, loaded: number) {
+  // Turns of 4 messages: a prompt, a step of work, an answer, an idle marker.
+  const history = Array.from({ length: loaded + 240 }, (_, index) => {
+    const id = `msg_${String(index).padStart(6, "0")}`
+    const time = { created: index }
+    if (index % 4 === 0) return { id, type: "user", text: "Prompt", time }
+    if (index % 4 === 3) return { id, type: "idle", outcome: "succeeded", time }
+    const work = {
+      type: "tool",
+      id: `call_${index}`,
+      name: "shell",
+      time: { created: 1, completed: 1 },
+      state: { status: "completed", input: {}, content: [], metadata: {} },
+    }
+    return {
+      id,
+      type: "assistant",
+      agent: "build",
+      model,
+      tokens,
+      finish: index % 4 === 1 ? "tool-calls" : "stop",
+      time: { ...time, completed: index },
+      content: index % 4 === 1 ? [work] : [{ type: "text", text: "Answer" }],
+    }
+  })
+  using session = await mount(mode, history.slice(240), { older: history.slice(0, 240) })
+  const messages = session.data.session.message
+  expect(session.rows.length).toBeGreaterThan(loaded / 4)
+  // One effect reads each loaded message, as each mounted row does.
+  let reads = 0
+  const dispose = createRoot((dispose) => {
+    history.slice(240).forEach((item) =>
+      createEffect(() => {
+        messages.get(sessionID, item.id)
+        reads++
+      }),
+    )
+    return dispose
+  })
+  const visited = new Set<string>()
+  unwrap(messages.list(sessionID)).forEach((item) => {
+    const type = item.type
+    const key = item.id
+    Object.defineProperty(item, "type", {
+      configurable: true,
+      enumerable: true,
+      get() {
+        visited.add(key)
+        return type
+      },
+    })
+  })
+  const rows = countVisits(session.rows)
+  const taken = () => {
+    const cost = { messages: visited.size, rows: rows().rows, reads }
+    visited.clear()
+    reads = 0
+    return cost
+  }
+  taken()
+  await messages.loadMore(sessionID)
+  await turn()
+  const one = taken()
+  for (let page = 0; page < 10; page++) {
+    await Promise.all(Array.from({ length: 30 }, () => messages.loadMore(sessionID)))
+    await turn()
+  }
+  const ten = taken()
+  expect(messages.list(sessionID)).toHaveLength(loaded + 220)
+  dispose()
+  return { one, ten }
+}
+
+// The loaded messages and rows an older page may join: a run of 64 of each list, and the part of the rows it changes.
+const JOINED = 128
+for (const loaded of [2_000, 20_000])
+  for (const [name, mode] of Object.entries(modes))
+    test(`an older page visits only what it joins, with ${loaded} messages loaded (${name})`, async () => {
+      const { one, ten } = await pageCost(mode, loaded)
+      // No reader of a loaded message runs again.
+      expect({ one: one.reads, ten: ten.reads }).toEqual({ one: 0, ten: 0 })
+      expect(one.messages).toBeLessThanOrEqual(JOINED)
+      expect(one.rows).toBeLessThanOrEqual(JOINED)
+      // Ten pages with 30 loads asked during each cost ten pages.
+      expect(ten.messages).toBeLessThanOrEqual(10 * JOINED)
+      expect(ten.rows).toBeLessThanOrEqual(10 * JOINED)
+    }, 60_000)
