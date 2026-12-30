@@ -43,6 +43,7 @@ import type {
 } from "../promise"
 import { Worktree } from "@opencode/schema/worktree"
 import { SessionID } from "@opencode/schema/session-id"
+import { createMessageIndex, type MessageIndex } from "./message-index"
 import { SessionMessage } from "@opencode/schema/session-message"
 import {
   ClientError,
@@ -53,7 +54,7 @@ import {
   isSessionNotFoundError,
   type SessionPromptInput,
 } from "../promise"
-import { createStore, produce, reconcile, unwrap } from "solid-js/store"
+import { $RAW, createStore, produce, reconcile, unwrap } from "solid-js/store"
 import type { SessionInbox } from "@opencode/schema/session-inbox"
 import { batch, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
 
@@ -98,6 +99,12 @@ export type CreateDataInput = {
 
 /** The default `activeRecheckMs`: a minute, one small read per client while something runs. */
 export const defaultActiveRecheckMs = 60_000
+
+/** A change to a session's loaded transcript: one message, an older page put before it, or all of it read again. */
+export type DataMessageChange =
+  | { readonly type: "edited"; readonly sessionID: string; readonly messageID: string }
+  | { readonly type: "prepended"; readonly sessionID: string; readonly count: number }
+  | { readonly type: "read"; readonly sessionID: string }
 
 const messagePageLimit = 20
 // Sizes of the older pages that a new read of the newest page may read to reach the loaded history. They grow: a
@@ -498,7 +505,15 @@ export function createData(config: CreateDataInput) {
   const sessions = createMemo(() =>
     Object.values(store.session.info).toSorted((a, b) => b.time.updated - a.time.updated),
   )
-  const messageIndex = new Map<string, Map<string, number>>()
+  const messageIndex = new Map<string, MessageIndex>()
+  // Each loaded message by ID, and the ID of the one before it. Readers of one message follow these and not the list,
+  // so an older page put before the list runs none of them again.
+  const [placed, setPlaced] = createStore<{
+    message: Record<string, Record<string, SessionMessageInfo>>
+    before: Record<string, Record<string, string>>
+  }>({ message: {}, before: {} })
+  const messageListeners = new Set<(change: DataMessageChange) => void>()
+  const notifyMessages = (change: DataMessageChange) => messageListeners.forEach((listener) => listener(change))
   // A compaction keeps its start ID when it settles, so the index alone cannot recognize a replay.
   const compactionSeq = new Map<string, number>()
   // Sessions whose transcript starts at a known place in the server's: a page read, or the session's creation.
@@ -715,7 +730,7 @@ export function createData(config: CreateDataInput) {
           : { id: item.id, type: "synthetic" as const, ...item.payload, time: { created: item.time.created } }
       const position = index.get(item.id)
       if (position === undefined) return message.append(draft, index, row)
-      draft[position] = row
+      message.replace(draft, index, position, row)
     })
   }
 
@@ -756,17 +771,56 @@ export function createData(config: CreateDataInput) {
     changed(sessionID: string, id: string) {
       const read = messageReads.get(sessionID)?.rows
       if (read && !read.has(id)) read.set(id, messageIndex.get(sessionID)?.has(id) ? "updated" : "added")
+      notifyMessages({ type: "edited", sessionID, messageID: id })
     },
-    update(sessionID: string, fn: (messages: SessionMessageInfo[], index: Map<string, number>) => void) {
-      setStore(
-        "session",
-        "message",
+    update(sessionID: string, fn: (messages: SessionMessageInfo[], index: MessageIndex) => void) {
+      batch(() => {
+        setStore(
+          "session",
+          "message",
+          produce((draft) => {
+            fn((draft[sessionID] ??= []), index(sessionID))
+          }),
+        )
+        message.place(sessionID).forEach((messageID) => notifyMessages({ type: "edited", sessionID, messageID }))
+      })
+    },
+    /** Brings `placed` up to date with the messages the index noted, and returns their IDs. */
+    place(sessionID: string) {
+      const index = messageIndex.get(sessionID)
+      const touched = index?.take() ?? []
+      if (!index || touched.length === 0) return touched
+      const messages = unwrap(store).session.message[sessionID] ?? []
+      setPlaced(
         produce((draft) => {
-          fn((draft[sessionID] ??= []), index(sessionID))
+          draft.message[sessionID] ??= {}
+          draft.before[sessionID] ??= {}
+          const byID = draft.message[sessionID]
+          const before = draft.before[sessionID]
+          const link = (position: number) => {
+            const item = messages[position]
+            if (!item) return
+            const previous = messages[position - 1]?.id
+            if (previous === undefined) delete before[item.id]
+            else before[item.id] = previous
+          }
+          touched.forEach((id) => {
+            const position = index.get(id)
+            const item = position === undefined ? undefined : messages[position]
+            if (position === undefined || !item) {
+              delete byID[id]
+              delete before[id]
+              return
+            }
+            if (unwrap(byID)[id] !== item) byID[id] = item
+            link(position)
+            link(position + 1)
+          })
         }),
       )
+      return touched
     },
-    append(messages: SessionMessageInfo[], index: Map<string, number>, item: SessionMessageInfo) {
+    append(messages: SessionMessageInfo[], index: MessageIndex, item: SessionMessageInfo) {
       if (index.has(item.id)) return
       index.set(item.id, messages.length)
       messages.push(item)
@@ -831,7 +885,11 @@ export function createData(config: CreateDataInput) {
       const item = messages.findLast((item) => item.type === "compaction" && item.status === "running")
       return item?.type === "compaction" ? item : undefined
     },
-    reindex(messages: SessionMessageInfo[], index: Map<string, number>, start: number) {
+    replace(messages: SessionMessageInfo[], index: MessageIndex, position: number, item: SessionMessageInfo) {
+      messages[position] = item
+      index.set(item.id, position)
+    },
+    reindex(messages: SessionMessageInfo[], index: MessageIndex, start: number) {
       for (let position = start; position < messages.length; position++) {
         const item = messages[position]
         if (item) index.set(item.id, position)
@@ -842,7 +900,7 @@ export function createData(config: CreateDataInput) {
   function index(sessionID: string) {
     const existing = messageIndex.get(sessionID)
     if (existing) return existing
-    const created = new Map<string, number>()
+    const created = createMessageIndex()
     messageIndex.set(sessionID, created)
     return created
   }
@@ -936,6 +994,15 @@ export function createData(config: CreateDataInput) {
     stranded.delete(sessionID)
   }
 
+  function forgetPlaced(sessionID: string) {
+    setPlaced(
+      produce((draft) => {
+        delete draft.message[sessionID]
+        delete draft.before[sessionID]
+      }),
+    )
+  }
+
   function evictSession(sessionID: string) {
     if (sessionOutbox.has(sessionID)) return
     sync.invalidate(`session.pending:${sessionID}`)
@@ -943,18 +1010,23 @@ export function createData(config: CreateDataInput) {
     // Keep unacknowledged submissions until their echo or rollback settles them.
     const pending = store.session.pending[sessionID]?.filter((item) => outbox.has(item.id)) ?? []
     const messages = store.session.message[sessionID]?.filter((item) => outbox.has(item.id)) ?? []
-    if (messages.length) messageIndex.set(sessionID, new Map(messages.map((item, index) => [item.id, index])))
-    setStore(
-      "session",
-      produce((draft) => {
-        delete draft.message[sessionID]
-        delete draft.messageCursor[sessionID]
-        delete draft.messageLoading[sessionID]
-        delete draft.pending[sessionID]
-        if (messages.length) draft.message[sessionID] = messages
-        if (pending.length) draft.pending[sessionID] = pending
-      }),
-    )
+    if (messages.length) messageIndex.set(sessionID, createMessageIndex(messages.map((item) => item.id)))
+    batch(() => {
+      setStore(
+        "session",
+        produce((draft) => {
+          delete draft.message[sessionID]
+          delete draft.messageCursor[sessionID]
+          delete draft.messageLoading[sessionID]
+          delete draft.pending[sessionID]
+          if (messages.length) draft.message[sessionID] = messages
+          if (pending.length) draft.pending[sessionID] = pending
+        }),
+      )
+      forgetPlaced(sessionID)
+      message.place(sessionID)
+    })
+    notifyMessages({ type: "read", sessionID })
   }
 
   let deletionEpoch = 0
@@ -998,24 +1070,28 @@ export function createData(config: CreateDataInput) {
     sync.invalidate(`session.pending:${sessionID}`)
     sync.invalidate(`session.permission:${sessionID}`)
     sync.invalidate(`session.form:${sessionID}:`)
-    setStore(
-      "session",
-      produce((draft) => {
-        delete draft.info[sessionID]
-        delete draft.active[sessionID]
-        delete draft.message[sessionID]
-        delete draft.messageCursor[sessionID]
-        delete draft.messageLoading[sessionID]
-        delete draft.pending[sessionID]
-        delete draft.permission[sessionID]
-        delete draft.form[sessionID]
-        for (const [rootID, family] of Object.entries(draft.family)) {
-          const next = family.filter((id) => id !== sessionID)
-          if (next.length === 0) delete draft.family[rootID]
-          else draft.family[rootID] = next
-        }
-      }),
-    )
+    batch(() => {
+      forgetPlaced(sessionID)
+      setStore(
+        "session",
+        produce((draft) => {
+          delete draft.info[sessionID]
+          delete draft.active[sessionID]
+          delete draft.message[sessionID]
+          delete draft.messageCursor[sessionID]
+          delete draft.messageLoading[sessionID]
+          delete draft.pending[sessionID]
+          delete draft.permission[sessionID]
+          delete draft.form[sessionID]
+          for (const [rootID, family] of Object.entries(draft.family)) {
+            const next = family.filter((id) => id !== sessionID)
+            if (next.length === 0) delete draft.family[rootID]
+            else draft.family[rootID] = next
+          }
+        }),
+      )
+    })
+    notifyMessages({ type: "read", sessionID })
     listWatchers.forEach((watcher) => watcher(sessionID))
   }
 
@@ -1215,7 +1291,7 @@ export function createData(config: CreateDataInput) {
               message.update(event.data.sessionID, (draft, index) => {
                 const position = index.get(item.id)
                 if (position === undefined) return message.append(draft, index, item)
-                draft[position] = item
+                message.replace(draft, index, position, item)
               })
             }),
         )
@@ -1788,7 +1864,7 @@ export function createData(config: CreateDataInput) {
           }
           message.changed(event.data.sessionID, failed.id)
           if (current?.type === "compaction") {
-            draft[position] = failed
+            message.replace(draft, index, position, failed)
             return
           }
           const read = messageReads.get(event.data.sessionID)
@@ -2462,9 +2538,20 @@ export function createData(config: CreateDataInput) {
           return store.session.message[sessionID] ?? []
         },
         get(sessionID: string, messageID: string) {
-          const messages = store.session.message[sessionID]
-          const position = messageIndex.get(sessionID)?.get(messageID)
-          return position === undefined ? undefined : messages?.[position]
+          return placed.message[sessionID]?.[messageID]
+        },
+        /** The loaded message before this one. It changes when an older page joins the first message, not for the rest. */
+        before(sessionID: string, messageID: string) {
+          const id = placed.before[sessionID]?.[messageID]
+          return id === undefined ? undefined : placed.message[sessionID]?.[id]
+        },
+        /**
+         * Hears each change to a loaded transcript as it is made, inside the change's own batch, so a view that keeps
+         * something for each message works out only what changed.
+         */
+        onChange(listener: (change: DataMessageChange) => void) {
+          messageListeners.add(listener)
+          return () => void messageListeners.delete(listener)
         },
         /** Re-reads every loaded message whose tool file data was dropped, for a client that starts showing tool files. */
         restoreFiles() {
@@ -2618,8 +2705,14 @@ export function createData(config: CreateDataInput) {
                 const item = messages[next.get(id) ?? -1]
                 if (item?.type === "assistant" && item.time.completed === undefined) return live.parts.has(key)
               })
-              messageIndex.set(sessionID, next)
+              // The messages this read dropped leave with their places.
+              const index = messageIndex.get(sessionID) ?? createMessageIndex()
+              messageIndex.set(sessionID, index)
+              index.clear()
+              messages.forEach((item, position) => index.set(item.id, position))
               setStore("session", "message", sessionID, reconcile(messages))
+              message.place(sessionID)
+              notifyMessages({ type: "read", sessionID })
               // Kept pages keep the cursor to the page before them.
               if (!kept) setStore("session", "messageCursor", sessionID, pages.at(-1)?.cursor.next ?? undefined)
             })
@@ -2688,13 +2781,16 @@ export function createData(config: CreateDataInput) {
             // A newer read replaced the transcript this page continues, so the page no longer adjoins it.
             if (store.session.messageCursor[sessionID] !== cursor) return
             // A jump through history publishes once, not once per page of offscreen messages.
-            const existing = store.session.message[sessionID] ?? []
-            const ids = new Set(existing.map((item) => item.id))
-            const messages = [...fetched.reverse().filter((item) => !ids.has(item.id)), ...existing]
+            const loaded = index(sessionID)
+            const older = fetched.reverse().filter((item) => !loaded.has(item.id))
             batch(() => {
               options?.beforePublish?.()
-              messageIndex.set(sessionID, new Map(messages.map((item, position) => [item.id, position])))
-              setStore("session", "message", sessionID, reconcile(messages))
+              if (older.length > 0) {
+                loaded.prepend(older.map((item) => item.id))
+                setStore("session", "message", sessionID, joined(older, unwrap(store).session.message[sessionID] ?? []))
+                message.place(sessionID)
+                notifyMessages({ type: "prepended", sessionID, count: older.length })
+              }
               setStore("session", "messageCursor", sessionID, next)
             })
             return true
@@ -3049,6 +3145,15 @@ export function createData(config: CreateDataInput) {
 }
 
 export type Data = ReturnType<typeof createData>
+
+/**
+ * `older` before `loaded`, both already plain store values. The store unwraps every value it is given, down to each
+ * part of each message, unless the value says it is plain: without that an older page walks the whole transcript.
+ */
+function joined(older: readonly SessionMessageInfo[], loaded: readonly SessionMessageInfo[]) {
+  const messages = [...older, ...loaded]
+  return Object.defineProperty(messages, $RAW, { value: messages })
+}
 
 // 404 is a declared status, so the client parses its body as a tagged error and fails on the old server's empty,
 // non-JSON body before it can report the status. Undeclared statuses such as 500 or 502 fail as UnexpectedStatus.
