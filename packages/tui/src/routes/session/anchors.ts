@@ -1,10 +1,13 @@
-import type { Renderable } from "@opentui/core"
+import { CliRenderEvents, LayoutEvents, type CliRenderer, type Renderable } from "@opentui/core"
 import type { PartRef, SessionEntry, SessionNode } from "./grouping/session"
 
 export type AnchorTarget = { type: "part"; ref: PartRef } | { type: "group"; groupID: string }
 
 /** A group header that folds its group: the words its folded row reads, read only when asked for. */
 export type AnchorFold = { words: () => string; narrow: () => string }
+
+/** An anchor with its row's place on screen: `y` and `height` are the measured ones, so reading them asks nothing. */
+type MeasuredAnchor = Anchor & { y: number; height: number }
 
 type Anchor = {
   target: AnchorTarget
@@ -54,19 +57,73 @@ export function containsAnchor(
   return target.type === "part" && ref?.messageID === target.ref.messageID && ref.partID === target.ref.partID
 }
 
-/** Only mounted parts and actual group headers register. Geometry stays in OpenTUI. */
+/**
+ * Only mounted parts and actual group headers register. Geometry stays in OpenTUI, and one measurement of every
+ * mounted row is shared by all readers until a row registers or leaves, or a layout runs. A scroll moves every row by
+ * the same amount, so it shifts the measured places and measures nothing.
+ */
 export function createTimelineAnchors() {
   const entries = new Map<string, Anchor>()
-  const list = () =>
+  // Without a followed layout nothing says when a measurement goes stale, so each read measures.
+  let origin: (() => number) | undefined
+  let settled = false
+  let kept: { top: number; rows: readonly MeasuredAnchor[] } | undefined
+  const drop = () => {
+    kept = undefined
+  }
+  const relayout = () => {
+    settled = false
+    drop()
+  }
+  const settle = () => {
+    if (origin) settled = true
+  }
+  const measure = (): readonly MeasuredAnchor[] =>
     [...entries.values()]
-      .filter((anchor) => !anchor.node.isDestroyed && anchor.node.height > 0)
-      .sort((a, b) => a.node.y - b.node.y)
+      .flatMap((anchor) => {
+        if (anchor.node.isDestroyed) return []
+        const height = anchor.node.height
+        return height > 0 ? [{ ...anchor, height, y: anchor.node.y }] : []
+      })
+      .sort((a, b) => a.y - b.y)
+  const list = (): readonly MeasuredAnchor[] => {
+    const top = origin?.() ?? 0
+    const last = kept
+    const rows = !last
+      ? measure()
+      : last.top === top
+        ? last.rows
+        : last.rows.map((row) => ({ ...row, y: row.y + top - last.top }))
+    if (settled) kept = { top, rows }
+    return rows.some((row) => row.node.isDestroyed) ? rows.filter((row) => !row.node.isDestroyed) : rows
+  }
   return {
+    /** Keeps measurements between the layouts of `renderer`. `top` is the screen row the scrolled content starts on. */
+    follow(renderer: CliRenderer, top: () => number) {
+      relayout()
+      origin = top
+      renderer.root.on(LayoutEvents.LAYOUT_CHANGED, relayout)
+      renderer.on(CliRenderEvents.FRAME, settle)
+      return () => {
+        relayout()
+        origin = undefined
+        renderer.root.off(LayoutEvents.LAYOUT_CHANGED, relayout)
+        renderer.off(CliRenderEvents.FRAME, settle)
+      }
+    },
+    /**
+     * The frame's layout is readable, as in a scroll box's `afterLayout`. The layout event comes before that, while
+     * rows still read their old places, so nothing measured in between is kept. A finished frame settles by itself.
+     */
+    settle,
     register(anchor: Anchor) {
       const key = anchorKey(anchor.target)
       entries.set(key, anchor)
+      drop()
       return () => {
-        if (entries.get(key) === anchor) entries.delete(key)
+        if (entries.get(key) !== anchor) return
+        entries.delete(key)
+        drop()
       }
     },
     get(target: AnchorTarget) {
@@ -82,14 +139,14 @@ export function createTimelineAnchors() {
         if (anchor.target.type !== "part" || seen.has(anchor.target.ref.messageID)) return []
         const id = anchor.target.ref.messageID
         seen.add(id)
-        return [{ id, y: anchor.node.y }]
+        return [{ id, y: anchor.y }]
       })
     },
     /** The mounted group headers that fold their group, in row order. */
     folds() {
       return list().flatMap((anchor) =>
         anchor.target.type === "group" && anchor.fold
-          ? [{ groupID: anchor.target.groupID, node: anchor.node, fold: anchor.fold }]
+          ? [{ groupID: anchor.target.groupID, y: anchor.y, height: anchor.height, fold: anchor.fold }]
           : [],
       )
     },

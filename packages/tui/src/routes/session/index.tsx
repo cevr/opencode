@@ -615,6 +615,7 @@ export function Session(props: {
   const [scrollMounted, setScrollMounted] = createSignal(false)
   // The box of the session.transcript.start slot: it stays above rows prepended from history, so it is never their pin.
   let transcriptStart: BoxRenderable | undefined
+  let unfollowLayout: (() => void) | undefined
   createEffect(() => {
     if (restored || !synced() || !rowsSynced() || !scroll || scroll.isDestroyed) return
     restored = true
@@ -627,6 +628,7 @@ export function Session(props: {
     props.scrollRef?.(undefined)
     prependHistory.cancel()
     firstJump()?.()
+    unfollowLayout?.()
     if (!scroll || scroll.isDestroyed) return
     scroll.verticalScrollBar.off("change", updateAwayFromBottom)
     scroll.content.off("resize", contentResized)
@@ -646,6 +648,7 @@ export function Session(props: {
   const afterLayout = (continuation: () => void) => {
     if (!scroll || scroll.isDestroyed) return
     scroll.afterLayout(() => {
+      anchors.settle()
       if (!scroll.isDestroyed) continuation()
     })
   }
@@ -851,16 +854,15 @@ export function Session(props: {
     })
   }
   function measureMessageRows() {
-    setMessageRows(
-      anchors.messagePositions().map((anchor) => ({ messageID: anchor.id, row: anchor.y - scroll.viewport.y })),
-    )
+    const top = scroll.viewport.y
+    setMessageRows(anchors.messagePositions().map((anchor) => ({ messageID: anchor.id, row: anchor.y - top })))
     // The open folds among the mounted group headers (the rows the transcript keeps mounted, not its whole length) that
     // reach into the viewport. Their words are read only for those.
     const height = scroll.viewport.height
     setFoldRows(
-      anchors.folds().flatMap(({ groupID, node, fold }) => {
-        const header = node.y - scroll.viewport.y
-        const last = header + node.height - 1
+      anchors.folds().flatMap(({ groupID, y, height: lines, fold }) => {
+        const header = y - top
+        const last = header + lines - 1
         if (last < 0 || header >= height || !groupExpanded(groupID, "activity")) return []
         const toggle = (covered?: number) => {
           if (fold.anchor.isDestroyed) return
@@ -881,16 +883,20 @@ export function Session(props: {
       sessionTabs.setScrollAnchor(sessionID, undefined)
       return
     }
+    const top = scroll.viewport.y
     let first: ScrollAnchor | undefined
     let anchor: ScrollAnchor | undefined
     for (const child of mounted) {
       const item = {
         target: child.target,
-        screenY: child.node.y - scroll.viewport.y,
+        screenY: child.y - top,
         slack: navigationSlack() > 0,
       }
       first ??= item
+      // Rows come in screen order, and only one that starts on the second line needs its message looked up.
+      if (item.screenY > 1) break
       const inset =
+        item.screenY < 1 ||
         item.target.type === "group" ||
         data.session.message.get(sessionID, item.target.ref.messageID)?.type === "assistant"
           ? 1
@@ -2379,6 +2385,7 @@ export function Session(props: {
                   scroll = r
                   props.scrollRef?.(r)
                   scroll.verticalScrollBar.on("change", updateAwayFromBottom)
+                  unfollowLayout = anchors.follow(renderer, () => r.content.y)
                   setScrollMounted(true)
                   scroll.content.on("resize", contentResized)
                 }}
