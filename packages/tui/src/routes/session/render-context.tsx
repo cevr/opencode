@@ -22,6 +22,8 @@ export const context = createContext<{
   anchors: ReturnType<typeof createTimelineAnchors>
   /** Saved disclosure, falling back to the verbosity default for the group kind. */
   groupExpanded: (groupID: string, kind: GroupKind | "compaction") => boolean
+  /** A mounted compaction with a summary to fold says so, until the returned cleanup runs. */
+  mountCompaction?: () => () => void
   /** An anchor keeps its viewport row through the layout change the toggle causes. */
   setGroupExpanded: (groupID: string, expanded: boolean, anchor?: Renderable | null) => void
   thinkingMode: () => ThinkingMode
