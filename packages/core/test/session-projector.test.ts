@@ -4,6 +4,7 @@ import { describe, expect } from "bun:test"
 import { DateTime, Effect, Fiber, Layer, Option, Schema, Stream } from "effect"
 import { TestClock } from "effect/testing"
 import { and, asc, eq, sql } from "drizzle-orm"
+import FastCheck from "fast-check"
 import { Database } from "@opencode/core/database/database"
 import { sqliteLayer } from "@opencode/core/database/sqlite.workerd"
 import { Agent } from "@opencode/core/agent"
@@ -162,7 +163,159 @@ const seedSession = (overrides?: Partial<typeof SessionTable.$inferInsert>) =>
     return db
   })
 
+/** What every reader of the pair does: a turn runs from a start the last end does not cover. */
+const reading = (id: Session.ID) =>
+  Effect.gen(function* () {
+    const { time } = Option.getOrThrow(Option.fromUndefinedOr(yield* (yield* SessionStore.Service).get(id)))
+    const busy = time.busy && DateTime.toEpochMillis(time.busy)
+    const idle = time.idle && DateTime.toEpochMillis(time.idle)
+    return { busy, idle, running: busy !== undefined && (idle === undefined || busy > idle) }
+  })
+
+const turnEvents = {
+  start: (id: Session.ID) =>
+    Bus.Service.use((bus) => bus.publish(SessionEvent.Execution.Started, { sessionID: id })).pipe(Effect.asVoid),
+  succeed: (id: Session.ID) =>
+    Bus.Service.use((bus) => bus.publish(SessionEvent.Execution.Succeeded, { sessionID: id })).pipe(Effect.asVoid),
+  stop: (id: Session.ID) =>
+    Bus.Service.use((bus) => bus.publish(SessionEvent.Execution.Interrupted, { sessionID: id, reason: "user" })).pipe(
+      Effect.asVoid,
+    ),
+  fail: (id: Session.ID) =>
+    Bus.Service.use((bus) =>
+      bus.publish(SessionEvent.Execution.Failed, { sessionID: id, error: { type: "unknown", message: "failed" } }),
+    ).pipe(Effect.asVoid),
+  // A shutdown leaves the turn open for the next server to resume.
+  shutdown: (id: Session.ID) =>
+    Bus.Service.use((bus) =>
+      bus.publish(SessionEvent.Execution.Interrupted, { sessionID: id, reason: "shutdown" }),
+    ).pipe(Effect.asVoid),
+}
+
+/** Plays events at clock readings and checks the summary after each: running from a start to its end, never backwards. */
+const playTurns = (id: Session.ID, plan: ReadonlyArray<readonly [keyof typeof turnEvents, number]>) =>
+  Effect.gen(function* () {
+    let before = yield* reading(id)
+    for (const [index, [type, at]] of plan.entries()) {
+      yield* TestClock.setTime(at)
+      yield* turnEvents[type](id)
+      const after = yield* reading(id)
+      const running = type === "start" || (type === "shutdown" && before.running)
+      expect({ index, type, at, running: after.running }).toEqual({ index, type, at, running })
+      expect(after.busy ?? 0).toBeGreaterThanOrEqual(before.busy ?? 0)
+      expect(after.idle ?? 0).toBeGreaterThanOrEqual(before.idle ?? 0)
+      before = after
+    }
+  })
+
 describe("SessionProjector", () => {
+  for (const [name, next] of [
+    ["in the millisecond the last one ended", 20],
+    ["a millisecond after the last one ended", 21],
+    ["on a clock that stepped back", 19],
+  ] as const)
+    it.effect(`reads a turn started ${name} as running until its end`, () =>
+      Effect.gen(function* () {
+        yield* seedSession()
+        yield* playTurns(sessionID, [
+          ["start", 10],
+          ["succeed", 20],
+          ["start", next],
+          ["succeed", next],
+        ])
+      }),
+    )
+
+  it.effect("reads many turns in one millisecond as running exactly between each start and its end", () =>
+    Effect.gen(function* () {
+      yield* seedSession()
+      yield* playTurns(
+        sessionID,
+        Array.from({ length: 20 }, () => [["start", 20] as const, ["succeed", 20] as const]).flat(),
+      )
+    }),
+  )
+
+  it.effect("reads a turn as ended when the clock stepped back during it", () =>
+    Effect.gen(function* () {
+      yield* seedSession()
+      yield* playTurns(sessionID, [
+        ["start", 20],
+        ["succeed", 10],
+      ])
+    }),
+  )
+
+  it.effect("reads generated turns as running exactly between each start and its end, on any clock", () =>
+    Effect.gen(function* () {
+      const db = yield* seedSession()
+      const context = yield* Effect.context<Bus.Service | SessionStore.Service>()
+      let run = 0
+      yield* Effect.promise(() =>
+        FastCheck.assert(
+          FastCheck.asyncProperty(
+            FastCheck.array(
+              FastCheck.tuple(
+                FastCheck.constantFrom("start", "start", "succeed", "stop", "fail", "shutdown"),
+                FastCheck.integer({ min: 1, max: 6 }),
+              ),
+              { maxLength: 16 },
+            ),
+            (plan) => {
+              const id = Session.ID.make(`ses_turns_${run++}`)
+              return Effect.gen(function* () {
+                yield* db
+                  .insert(SessionTable)
+                  .values({
+                    id,
+                    project_id: Project.ID.global,
+                    slug: id,
+                    directory: "/project",
+                    title: "test",
+                    version: "test",
+                  })
+                  .run()
+                yield* playTurns(id, plan)
+              }).pipe(Effect.runPromiseWith(context))
+            },
+          ),
+          { numRuns: 100 },
+        ),
+      )
+    }),
+  )
+
+  it.effect("reads a turn an older server left started in the ended millisecond as idle until the next start", () =>
+    Effect.gen(function* () {
+      yield* seedSession({ time_busy: 20, time_idle: 20, idle_outcome: "succeeded" })
+      expect((yield* reading(sessionID)).running).toBe(false)
+      yield* playTurns(sessionID, [
+        ["start", 20],
+        ["succeed", 20],
+      ])
+    }),
+  )
+
+  it.effect("keeps a running turn running when a committed revert restores an end recorded on a later clock", () =>
+    Effect.gen(function* () {
+      const db = yield* seedSession({ idle_outcome: "succeeded", time_idle: 5, time_busy: 6 })
+      const bus = yield* Bus.Service
+      const boundary = SessionMessage.ID.make("msg_second_turn")
+      yield* db
+        .insert(SessionMessageTable)
+        .values([
+          idleRow(SessionMessage.ID.make("msg_idle_first"), 0, "succeeded", DateTime.makeUnsafe(10)),
+          assistantRow(boundary, 1000),
+          idleRow(SessionMessage.ID.make("msg_idle_second"), 1001, "succeeded", DateTime.makeUnsafe(5)),
+        ])
+        .run()
+        .pipe(Effect.orDie)
+      yield* bus.publish(SessionEvent.RevertEvent.Staged, { sessionID, revert: { messageID: boundary, files: [] } })
+      yield* bus.publish(SessionEvent.RevertEvent.Committed, { sessionID, to: boundary })
+      expect(yield* reading(sessionID)).toEqual({ busy: 11, idle: 10, running: true })
+    }),
+  )
+
   it.effect("does not settle a pending manual compaction on an auto failure", () =>
     Effect.gen(function* () {
       const db = yield* seedSession()
