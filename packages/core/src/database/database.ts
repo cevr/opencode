@@ -9,6 +9,7 @@ import { closeSync, existsSync, openSync } from "node:fs"
 import { chmod } from "node:fs/promises"
 import { isAbsolute, join } from "path"
 import { DatabaseMigration } from "./migration.js"
+import { DatabaseOwner } from "./owner.js"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 
 const makeDatabase = EffectDrizzleSqlite.makeWithDefaults()
@@ -16,6 +17,8 @@ type DatabaseShape = Effect.Success<typeof makeDatabase>
 
 export interface Interface {
   db: DatabaseShape
+  /** This server instance, as the owner of the sessions it drains. */
+  owner: DatabaseOwner.Interface
 }
 
 export const Options = Schema.Struct({
@@ -32,11 +35,16 @@ export class Service extends Context.Service<Service, Interface>()("@opencode/st
 // cross-object I/O.
 // Only a database file the user opens imports their legacy auth.json; in-memory and injected databases belong to
 // embedders and tests, which must not pick up the user's credentials.
-const databaseLayer = (lock: Effect.Effect<Semaphore.Semaphore>, legacyCredentials = false) =>
+const databaseLayer = (
+  lock: Effect.Effect<Semaphore.Semaphore>,
+  owner?: DatabaseOwner.Interface,
+  legacyCredentials = false,
+) =>
   Layer.effect(
     Service,
     Effect.gen(function* () {
       const db = yield* makeDatabase
+      let injected: string | undefined
       // Durable Object SQLite rejects tuning pragmas and `PRAGMA foreign_keys` (which it enforces by default).
       if (!EffectDrizzleSqlite.managesTransactionsNatively(db.$client)) {
         yield* db.run("PRAGMA journal_mode = WAL")
@@ -44,11 +52,16 @@ const databaseLayer = (lock: Effect.Effect<Semaphore.Semaphore>, legacyCredentia
         yield* db.run("PRAGMA busy_timeout = 5000")
         yield* db.run("PRAGMA cache_size = -64000")
         yield* db.run("PRAGMA foreign_keys = ON")
+        // An injected client may still be on a file other servers open.
+        if (!owner)
+          injected = (yield* db.all<{ name: string; file: string }>("PRAGMA database_list")).find(
+            (entry) => entry.name === "main",
+          )?.file
       }
       const semaphore = yield* lock
       yield* semaphore.withPermit(DatabaseMigration.apply(db, { legacyCredentials }))
 
-      return { db }
+      return { db, owner: owner ?? (injected ? yield* DatabaseOwner.make(injected) : DatabaseOwner.alone()) }
     }).pipe(Effect.orDie),
   )
 
@@ -67,16 +80,16 @@ function lockFor(filename: string) {
 export function layer(options: Options = { path: ":memory:" }) {
   return Layer.unwrap(
     Effect.gen(function* () {
-      const provide = (filename: string) =>
-        (filename === ":memory:"
-          ? databaseLayer(Semaphore.make(1))
-          : databaseLayer(Effect.succeed(lockFor(filename)), true)
-        ).pipe(Layer.provide(sqliteLayer({ filename })))
       const filename = options.path ?? ":memory:"
-      if (filename === ":memory:") return provide(filename)
+      if (filename === ":memory:")
+        return databaseLayer(Semaphore.make(1), DatabaseOwner.alone()).pipe(Layer.provide(sqliteLayer({ filename })))
       const file = isAbsolute(filename) ? filename : join((yield* Global.Service).data, filename)
       yield* Effect.promise(() => restrictToOwner(file))
-      return provide(file)
+      // Around the connection: this instance counts as gone only once it can write nothing more.
+      const owner = yield* DatabaseOwner.make(file)
+      return databaseLayer(Effect.succeed(lockFor(file)), owner, true).pipe(
+        Layer.provide(sqliteLayer({ filename: file })),
+      )
     }),
   )
 }

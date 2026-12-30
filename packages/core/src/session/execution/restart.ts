@@ -39,6 +39,7 @@ import { SessionHistory } from "../history.js"
 import { SessionInbox } from "../inbox.js"
 import { JobTool } from "../job-tool.js"
 import { SessionMessage } from "../message.js"
+import { SessionOwnership } from "../ownership.js"
 import { SessionSchema } from "../schema.js"
 import { StepFailedError } from "../error.js"
 import { SessionStepRoute } from "../step-route.js"
@@ -80,6 +81,9 @@ const DEFAULT_MAX_ATTEMPTS = 10
  * a command's end wakes its session as any does: a wake too many is seen, one that never comes is not.
  */
 const READY_BOUND = "1 minute"
+
+/** How often a running server looks for Sessions of one that died. Never how long an owner may be silent. */
+const LOOK_EVERY = "5 seconds"
 
 type Notices = Pick<Session.Interface, "synthetic">
 
@@ -138,11 +142,14 @@ export interface Interface {
  * Recovery is at-least-once: local coordination prevents concurrent drains,
  * not repeated external side effects after a crash.
  *
- * The sweep assumes every orphaned claim's owner is dead. The managed-server
- * protocol guarantees this: a successor is only spawned after the previous
- * process is confirmed dead (client service `kill`/`evict` poll the PID), the
- * registration lock admits one managed server at a time, and unregistered
- * servers sharing the database never sweep. The service is inert until called
+ * The sweep takes the claims whose owner is gone (SessionOwnership) before it
+ * reads or settles anything of theirs, and leaves a live server's Sessions, and
+ * their jobs, alone: a command-line run's own server may be draining one. A claim
+ * that names nobody is from a server before owners were recorded, and is taken at
+ * boot only: a managed successor is only spawned after the previous process is
+ * confirmed dead (client service `kill`/`evict` poll the PID). After the boot
+ * sweep the server goes on looking, so a run that dies mid-turn beside it leaves
+ * its Session to it. Unregistered servers never sweep. The service is inert until called
  * — the managed server invokes it at boot; embedders may call it from their
  * own start-up.
  */
@@ -160,7 +167,8 @@ export const layer = (options?: Options) =>
       const instances = yield* Instance.Service
       const snapshots = yield* CodeModeSnapshots.Service
       const repl = yield* CodeModeRepl.Service
-      const db = (yield* Database.Service).db
+      const database = yield* Database.Service
+      const db = database.db
       const kv = yield* KV.Service
       const scope = yield* Effect.scope
       const maxAttempts = options?.maxAttempts ?? DEFAULT_MAX_ATTEMPTS
@@ -1326,10 +1334,34 @@ export const layer = (options?: Options) =>
         readonly resume: Resume
       }
 
-      const sweep = {
-        resumeSuspendedSessions: Effect.gen(function* () {
+      // Sessions whose recovery could not be accounted for: they wait for the next boot, bell or no bell.
+      const leftRinging = new Set<SessionSchema.ID>()
+
+      /**
+       * Recovers what a dead server left: the whole store's at boot, or only the Sessions in `only`, which this running
+       * server took from one that died beside it. The clean-up of trees nobody drains (deleted roots, dead workers) and
+       * of bells rung before the boot is the boot's alone: a running server's own look the same.
+       */
+      const sweep = (only?: ReadonlySet<SessionSchema.ID>) =>
+        Effect.gen(function* () {
+          const claims = store
+            .listSuspended()
+            .pipe(Effect.map((all) => (only ? all.filter((sessionID) => only.has(sessionID)) : all)))
+          const abandonSubtrees: typeof store.abandonSubtrees = (input) =>
+            only ? Effect.succeed([]) : store.abandonSubtrees(input)
           const active = yield* execution.active
-          const allPending = yield* jobs.pendingBackground
+          // Another live server's Sessions are its own, and so are the jobs that name them.
+          const elsewhere = new Set((yield* SessionOwnership.listClaimed(database)).elsewhere)
+          const allPending = yield* Effect.filter(yield* jobs.pendingBackground, (background) => {
+            const recovery = background.recovery
+            const named =
+              recovery.kind === "subagent" ? [recovery.parentSessionID, recovery.childSessionID] : [recovery.sessionID]
+            if (named.some((sessionID) => elsewhere.has(sessionID))) return Effect.succeed(false)
+            if (!only) return Effect.succeed(true)
+            if (!named.some((sessionID) => only.has(sessionID))) return Effect.succeed(false)
+            // A job this server runs itself needs no recovery; its Session's turn does.
+            return jobs.get(background.id).pipe(Effect.map((job) => job?.status !== "running"))
+          })
           // Fork (RestartWake, settled child stays settled): the sweep loads its sessions' plugins well before it is done
           // with them, and a plugin may write to one as it loads. Until the sweep is done, that starts no turn in
           //  - a session it may tell of a command: the turn would miss the notice, which would then start a second one;
@@ -1339,14 +1371,14 @@ export const layer = (options?: Options) =>
             new Set([
               ...(yield* RestartWake.owners(kv, allPending)),
               ...[
-                ...(yield* store.listSuspended()),
+                ...(yield* claims),
                 ...allPending.flatMap(({ status, recovery }) =>
                   status === "running" && recovery.kind === "subagent" ? [recovery.childSessionID] : [],
                 ),
               ].filter((sessionID) => !active.has(sessionID)),
             ]),
           ) ?? Effect.succeed(Effect.void)
-          yield* transferWakeOnRestart()
+          if (!only) yield* transferWakeOnRestart()
           // Cancelled unsettled subagent children stop for good: their claim and doorbell are abandoned
           // below, so their unsettled calls must not be recovered or settled as live work first. A stale
           // cancelled row is superseded when a newer running row names the same child.
@@ -1400,7 +1432,7 @@ export const layer = (options?: Options) =>
                   dead = true
                   break
                 }
-                if (!active.has(session.id) && !CodeModeAgents.isOpenWorker(session.id)) {
+                if (!active.has(session.id) && !elsewhere.has(session.id) && !CodeModeAgents.isOpenWorker(session.id)) {
                   orphanedWorkers.set(session.id, session)
                   dead = true
                   break
@@ -1427,7 +1459,7 @@ export const layer = (options?: Options) =>
             archived.add(sessionID)
             return true
           })
-          for (const sessionID of yield* store.listSuspended()) yield* isArchived(sessionID)
+          for (const sessionID of yield* claims) yield* isArchived(sessionID)
           let pending: Job.Background[] = []
           const deadPending: Job.Background[] = []
           const archivedPending: Job.Background[] = []
@@ -1452,7 +1484,7 @@ export const layer = (options?: Options) =>
           // Suspended sessions a dead worker owns: none of their calls can resume, so Code Mode recovery skips them
           // and the sweep below cleans them.
           const deadSessions = new Map<SessionSchema.ID, SessionSchema.Info>()
-          for (const sessionID of yield* store.listSuspended()) {
+          for (const sessionID of yield* claims) {
             if (active.has(sessionID) || !(yield* isDeadWorkerTree(sessionID))) continue
             const session = yield* store.get(sessionID)
             if (session) deadSessions.set(sessionID, session)
@@ -1461,9 +1493,10 @@ export const layer = (options?: Options) =>
           // agent() children await Code Mode recovery below, where kept agent() children are known.
           const keep = new Set([
             ...active,
+            ...elsewhere,
             ...[...CodeModeAgents.openWorkerIDs()].map((id) => SessionSchema.ID.make(id)),
           ])
-          const abandoned = new Set<SessionSchema.ID>(yield* store.abandonSubtrees({ keep }))
+          const abandoned = new Set<SessionSchema.ID>(yield* abandonSubtrees({ keep }))
           if (abandoned.size > 0) {
             const remaining = new Set((yield* jobs.pendingBackground).map((background) => background.notificationID))
             const removed = pending.filter(
@@ -1472,7 +1505,7 @@ export const layer = (options?: Options) =>
             deadPending.push(...removed)
             pending = pending.filter((background) => remaining.has(background.notificationID))
           }
-          let suspendedClaims = new Set(yield* store.listSuspended())
+          let suspendedClaims = new Set(yield* claims)
           // Claimed Sessions wait for recovery's accounting, including Sessions that exhaust their budget. Dead workers
           // are left out: their calls are cleaned below, never resumed. Running subagent children join after Code Mode
           // adoption and the dead-tree sweep, when their claims and job rows are final.
@@ -1691,7 +1724,7 @@ export const layer = (options?: Options) =>
             }
             // Phase 1b: abandon dead Code Mode agent() subtrees now that resumed scripts have kept
             // their living agent() children above. Kept children and active trees are left alone.
-            for (const id of yield* store.abandonSubtrees({
+            for (const id of yield* abandonSubtrees({
               marker: CodeModeAgents.METADATA_KEY,
               keep: new Set([...keep, ...keptAgentIDs]),
             })) {
@@ -1715,7 +1748,7 @@ export const layer = (options?: Options) =>
             pending = pending.filter((background) => remainingAfterAbandon.has(background.notificationID))
             pendingIDs.clear()
             for (const background of pending) pendingIDs.add(background.id)
-            suspendedClaims = new Set(yield* store.listSuspended())
+            suspendedClaims = new Set(yield* claims)
             // Adoption and the dead-tree sweep have settled which subagent children this boot owns.
             // Job.cancel persists the cancellation before interrupting the execution. A crash
             // in between leaves its claim (and maybe its doorbell) behind. Settlement writes an
@@ -1949,7 +1982,7 @@ export const layer = (options?: Options) =>
             const resumed = yield* execution.active
             const direct: Array<readonly [SessionSchema.ID, Resume]> = []
             yield* Effect.forEach(
-              (yield* store.listSuspended()).filter((sessionID) => !resumed.has(sessionID) && !children.has(sessionID)),
+              (yield* claims).filter((sessionID) => !resumed.has(sessionID) && !children.has(sessionID)),
               Effect.fnUntraced(function* (sessionID) {
                 // A Code Mode child is never resumed by this loop. An agent.start() worker has nobody awaiting it after
                 // a restart, and a durable agent() child is resumed by the wait of the script whose run this boot took
@@ -2036,7 +2069,7 @@ export const layer = (options?: Options) =>
           yield* SessionDoorbell.listRinging(db).pipe(
             Effect.flatMap((ringing) =>
               Effect.forEach(
-                ringing.filter((sessionID) => !unaccounted.has(sessionID)),
+                ringing.filter((sessionID) => !unaccounted.has(sessionID) && (!only || only.has(sessionID))),
                 (sessionID) =>
                   Effect.suspend(() =>
                     (execution.silenceIdle?.(sessionID) ?? Effect.succeed(false)).pipe(
@@ -2050,15 +2083,52 @@ export const layer = (options?: Options) =>
           )
           // Fork (RestartWake): the notices a restart owes a wake are followed to their owners' idle; the held marks of
           // inputs no longer in an inbox go. Later notices wake their owners as any other.
+          for (const sessionID of unaccounted) leftRinging.add(sessionID)
+          if (only) return
           yield* Effect.ignoreCause(RestartWake.wakeOwed({ kv, db, store, execution, skip: claimed, scope }))
           yield* Effect.ignoreCause(SessionAdmission.sweep(db))
           // Fork (waiting report): what the sweep recovered is delivered or running, so an answer nobody has now is lost.
           if (execution.redeliverSubagentReports) yield* execution.redeliverSubagentReports()
-        }).pipe(Effect.scoped),
-      }
+        }).pipe(Effect.scoped)
+
+      /**
+       * After its boot sweep, a server takes what another server on the store leaves when it dies: the turns it was in,
+       * and the input it stored and never drained. Only a store other servers can open has any.
+       */
+      const watching = { started: false }
+      const watch = Effect.gen(function* () {
+        if (watching.started || !database.owner.shared) return
+        watching.started = true
+        const taken = new Set<SessionSchema.ID>()
+        let rang = new Set<SessionSchema.ID>()
+        const look = Effect.gen(function* () {
+          for (const sessionID of yield* SessionOwnership.takeGone(database)) taken.add(sessionID)
+          // Kept until a sweep over them ends: a failed one is done again.
+          if (taken.size > 0) {
+            yield* sweep(new Set(taken))
+            taken.clear()
+          }
+          // A bell nobody claims is mostly one its own server is about to take. One that rings at two looks is not.
+          const ringing = (yield* SessionDoorbell.listRinging(db)).filter((sessionID) => !leftRinging.has(sessionID))
+          for (const sessionID of ringing) {
+            if (!rang.has(sessionID)) continue
+            if (!(yield* execution.silenceIdle?.(sessionID) ?? Effect.succeed(false))) yield* execution.poke(sessionID)
+          }
+          rang = new Set(ringing)
+        })
+        yield* look.pipe(
+          Effect.ignoreCause({ log: "Warn", message: "Failed to look for Sessions a dead server left" }),
+          Effect.delay(LOOK_EVERY),
+          Effect.forever,
+          Effect.forkIn(scope),
+        )
+      })
 
       const resumeWhileStarting = (ready: Effect.Effect<void>) =>
-        sweep.resumeSuspendedSessions.pipe(
+        // Taken before anything of theirs is read: another server that looks at once finds this one's name.
+        SessionOwnership.takeGone(database, { unnamed: true }).pipe(
+          Effect.andThen(sweep()),
+          Effect.ensuring(watch),
           Effect.ensuring(
             ready.pipe(
               Effect.timeoutOrElse({

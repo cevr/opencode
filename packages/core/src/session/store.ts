@@ -1,6 +1,6 @@
 export * as SessionStore from "./store.js"
 
-import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, sql, type SQL } from "drizzle-orm"
+import { and, asc, desc, eq, gt, inArray, lt, sql, type SQL } from "drizzle-orm"
 import { Context, Effect, Layer, Option, Schema } from "effect"
 import { Model } from "@opencode/schema/model"
 import { Project } from "@opencode/schema/project"
@@ -9,7 +9,7 @@ import { AbsolutePath, PositiveInt, RelativePath } from "@opencode/schema/schema
 import { Database } from "../database/database.js"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { SessionHistory } from "./history.js"
-import { MessageDecodeError } from "./error.js"
+import { MessageDecodeError, type OwnedError } from "./error.js"
 import { SessionMessage } from "./message.js"
 import { Session } from "@opencode/schema/session"
 import { SessionMessageTable, SessionPartTable, SessionTable } from "./sql.js"
@@ -18,6 +18,7 @@ import { fromRow } from "./info.js"
 import { SessionReads } from "./reads.js"
 import { StepReads } from "../step-reads.js"
 import { SessionOutline } from "./outline.js"
+import { SessionOwnership } from "./ownership.js"
 import { SessionSide } from "./side.js"
 import { LiveText } from "./runner/live-text.js"
 import { LiveToolMetadata } from "./runner/live-tool-metadata.js"
@@ -123,16 +124,17 @@ export interface Interface {
     messageID: SessionMessage.ID,
   ) => Effect.Effect<{ readonly sessionID: Session.ID; readonly message: SessionMessage.MediaInfo } | undefined>
   /**
-   * Sessions holding an execution claim, including directly driven children.
+   * Sessions holding an execution claim, including directly driven children, except those another live server drains.
    */
   readonly listSuspended: () => Effect.Effect<ReadonlyArray<Session.ID>>
   /**
    * Records the execution claim: the durable write-ahead intent that a turn is
    * (or was) in flight. Set when execution starts; a claim that survives to the
    * next boot marks a turn that never completed — its process crashed or shut
-   * down mid-turn.
+   * down mid-turn. The claim names this server as its owner; it fails while
+   * another live server has it (see SessionOwnership).
    */
-  readonly claim: (sessionID: Session.ID) => Effect.Effect<void>
+  readonly claim: (sessionID: Session.ID) => Effect.Effect<void, OwnedError>
   /**
    * Releases the claim, resets resume accounting and drops the unfinished Step's routing state (a hold or a provider
    * pin, see SessionStepRoute) with it. Terminal events call this on commit. The doorbell is left alone: work recorded
@@ -167,7 +169,8 @@ const decodeModelRef = Schema.decodeUnknownOption(Schema.fromJsonString(Model.Re
 const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
-    const { db } = yield* Database.Service
+    const database = yield* Database.Service
+    const { db } = database
 
     /** One page of a session's message rows, oldest first within the page when paging backwards. */
     const messageRows = Effect.fnUntraced(function* (input: MessagesInput) {
@@ -498,36 +501,17 @@ const layer = Layer.effect(
         return message && { sessionID: row.session_id, message: LiveText.overlay(LiveToolMetadata.overlay(message)) }
       }),
       listSuspended: Effect.fn("SessionStore.listSuspended")(function* () {
-        return yield* db
-          .select({ sessionID: SessionTable.id })
-          .from(SessionTable)
-          .where(isNotNull(SessionTable.time_suspended))
-          .all()
-          .pipe(
-            Effect.orDie,
-            Effect.map((rows) => rows.map((row) => row.sessionID)),
-          )
+        return (yield* SessionOwnership.listClaimed(database)).free
       }),
       claim: Effect.fn("SessionStore.claim")(function* (sessionID) {
-        // The null guard makes re-claiming a still-claimed Session a zero-row
-        // no-op (a resumed turn re-claims through the same started hook).
+        // Re-claiming a still-claimed Session keeps its time (a resumed turn
+        // re-claims through the same started hook).
         // Claim bookkeeping never counts as user activity: time_updated is
         // pinned so session ordering only moves on real changes.
-        yield* db
-          .update(SessionTable)
-          .set({ time_suspended: Date.now(), time_updated: sql`${SessionTable.time_updated}` })
-          .where(and(eq(SessionTable.id, sessionID), isNull(SessionTable.time_suspended)))
-          .run()
-          .pipe(Effect.orDie)
+        yield* SessionOwnership.take(database, sessionID)
       }),
       release: Effect.fn("SessionStore.release")(function* (sessionID) {
-        yield* db
-          .update(SessionTable)
-          .set({ time_suspended: null, resume_attempts: 0, time_updated: sql`${SessionTable.time_updated}` })
-          .where(eq(SessionTable.id, sessionID))
-          .run()
-          .pipe(Effect.orDie)
-        yield* SessionStepRoute.clear(db, [sessionID])
+        yield* SessionOwnership.release(database, sessionID)
       }),
       abandonSubtrees: Effect.fn("SessionStore.abandonSubtrees")((input) =>
         db
@@ -572,7 +556,7 @@ const layer = Layer.effect(
               yield* db.run(sql`
                 ${tree}
                 UPDATE ${SessionTable}
-                SET time_suspended = NULL, resume_attempts = 0, doorbell = 0, time_updated = time_updated
+                SET time_suspended = NULL, owner = NULL, resume_attempts = 0, doorbell = 0, time_updated = time_updated
                 WHERE id IN (SELECT id FROM dead_tree)
                   AND (time_suspended IS NOT NULL OR resume_attempts <> 0 OR doorbell = 1)
               `)

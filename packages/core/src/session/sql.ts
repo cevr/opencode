@@ -85,6 +85,11 @@ export const SessionTable = sqliteTable(
     time_archived: integer(),
     /** The execution claim timestamp (historical column name; see SessionStore.claim). */
     time_suspended: integer(),
+    /**
+     * The server instance that holds the claim (DatabaseOwner), written with it. It says nothing while the claim is
+     * null: a server from before this column leaves it as it was.
+     */
+    owner: text(),
     resume_attempts: integer().notNull().default(0),
     /** Work recorded for the Session that no drain has taken yet (see SessionDoorbell). */
     doorbell: integer({ mode: "boolean" }).notNull().default(false),

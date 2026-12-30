@@ -249,3 +249,14 @@ export const resultCode = (cause: unknown): number | undefined => {
   const match = resultCodeSuffix.exec(cause.message)
   return match ? resultCodes.get(match[1]) : undefined
 }
+
+/** One connection to a lock file (DatabaseOwner): statements that fail throw, and closing it frees what it holds. */
+export interface LockFile {
+  readonly exec: (sql: string) => void
+  readonly close: () => void
+}
+
+/** A Durable Object's storage has one instance and no path, so DatabaseOwner opens no lock for it. */
+export const openLock = (_filename: string): LockFile => {
+  throw new Error("workerd sqlite cannot open a lock file")
+}
