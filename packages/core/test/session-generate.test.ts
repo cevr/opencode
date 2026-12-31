@@ -502,7 +502,6 @@ const primary = Effect.gen(function* () {
   const transcript = SessionModelRequest.baseTranscript({
     agent: loaded.agent.info,
     model: loaded.model,
-    tools: loaded.tools,
     initial: loaded.initial,
     messages: loaded.messages,
     attachmentPaths: loaded.attachmentPaths,
