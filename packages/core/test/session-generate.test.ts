@@ -12,7 +12,9 @@ import {
   type StreamOptions,
 } from "@opencode/ai/effect"
 import { ChatCompletions } from "@opencode/ai/apis"
-import { TestAI, TestLLM } from "../../ai/test/lib/testing"
+import { AnthropicMessages } from "../../ai/src/protocols/anthropic-messages"
+import { Auth } from "../../ai/src/route/auth"
+import { compileRequest, TestAI, TestLLM } from "../../ai/test/lib/testing"
 import { Agent } from "@opencode/core/agent"
 import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
@@ -39,6 +41,7 @@ import { SessionContext } from "@opencode/core/session/context"
 import { SessionGenerate } from "@opencode/core/session/generate"
 import { InstructionState } from "@opencode/core/session/instruction-state"
 import { SessionMessage } from "@opencode/core/session/message"
+import { SessionModelRequest } from "@opencode/core/session/model-request"
 import { SessionProjector } from "@opencode/core/session/projector"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { SessionSchema } from "@opencode/core/session/schema"
@@ -48,6 +51,8 @@ import {
   SessionMessageTable,
   SessionInboxTable,
   SessionTable,
+  ToolBlobTable,
+  ToolStateTable,
 } from "@opencode/core/session/sql"
 import { SessionStore } from "@opencode/core/session/store"
 import { Skill } from "@opencode/core/skill"
@@ -73,6 +78,16 @@ const model = languageModel({
   provider: "test",
   api: ChatCompletions.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }),
 })
+// Sends tool changes in place, so the Session's tool state applies to it.
+const updatesModel = languageModel({
+  id: "claude-opus-5",
+  provider: "anthropic",
+  api: AnthropicMessages.api.with({ baseURL: "https://api.anthropic.test/v1/", auth: Auth.bearer("unused") }),
+  capabilities: { tools: { updates: ["add", "remove", "replace"] } },
+})
+const lookup = ToolDefinition.make({ name: "lookup", description: "Lookup", inputSchema: { type: "object" } })
+let active = model
+let definitions = [lookup]
 const client = TestAI.layer({
   stream: () => Stream.die(new Error("unused")),
   generate: (request, requestOptions) =>
@@ -95,8 +110,8 @@ const client = TestAI.layer({
 const models = Layer.mock(SessionRunnerModel.Service)({
   select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
   resolve: () =>
-    Effect.succeed(
-      SessionRunnerModel.resolved(model, {
+    Effect.sync(() =>
+      SessionRunnerModel.resolved(active, {
         capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
         cost: [
           {
@@ -134,7 +149,7 @@ const references = Layer.mock(ReferenceInstructions.Service, { load: () => Effec
 const mcp = Layer.mock(McpInstructions.Service, { load: () => Effect.succeed(Instructions.empty) })
 const tools = Layer.mock(Tool.Service, {
   snapshot: () =>
-    Effect.succeed({
+    Effect.sync(() => ({
       codeModeCatalog: {
         tools: [
           {
@@ -145,10 +160,10 @@ const tools = Layer.mock(Tool.Service, {
           },
         ],
       },
-      definitions: [ToolDefinition.make({ name: "lookup", description: "Lookup", inputSchema: { type: "object" } })],
+      definitions,
       offers: () => false,
       execute: () => Effect.die(new Error("unused")),
-    }),
+    })),
   transform: () => Effect.die(new Error("unused")),
 })
 
@@ -458,6 +473,180 @@ it.effect(
       expect(userTexts(requests[0])).toEqual(["[redacted]"])
       expect(requests[0]?.maxTokens).toBe(32)
       expect(requests[0]?.native).toEqual({ reasoningEffort: "low" })
+    }),
+  { timeout: 15_000 },
+)
+
+// Keys out of canonical order, as tool authors write them.
+const search = (description: string) =>
+  ToolDefinition.make({
+    name: "search",
+    description,
+    inputSchema: {
+      type: "object",
+      required: ["query"],
+      properties: { query: { type: "string", description: "Text" } },
+    },
+  })
+
+const toolState = (db: Database.Interface["db"]) =>
+  Effect.all({
+    state: db.select().from(ToolStateTable).all().pipe(Effect.orDie),
+    blobs: db.select().from(ToolBlobTable).orderBy(asc(ToolBlobTable.hash)).all().pipe(Effect.orDie),
+  })
+
+/** The request the runner makes for the Session's next step. */
+const primary = Effect.gen(function* () {
+  const context = yield* SessionContext.Service
+  const loaded = yield* context.load(yield* context.select(sessionID))
+  const transcript = SessionModelRequest.baseTranscript({
+    agent: loaded.agent.info,
+    model: loaded.model,
+    tools: loaded.tools,
+    initial: loaded.initial,
+    messages: loaded.messages,
+    attachmentPaths: loaded.attachmentPaths,
+  })
+  const prepared = yield* context.request.primary({
+    session: loaded.session,
+    agent: loaded.agent.id,
+    model: loaded.model,
+    tools: loaded.tools,
+    system: transcript.system,
+    messages: transcript.messages,
+    messageSeqs: loaded.messageSeqs,
+  })
+  return prepared.request
+})
+
+/** The serialized prompt in cache order, up to its last cache marker, and all of it. The markers themselves move each request. */
+const cached = Effect.fnUntraced(function* (request: TextRequest) {
+  const body = Schema.decodeUnknownSync(
+    Schema.Struct({
+      tools: Schema.Array(Schema.Unknown),
+      system: Schema.Array(Schema.Unknown),
+      messages: Schema.Array(Schema.Unknown),
+    }),
+  )((yield* compileRequest(request)).body)
+  const segments = [...body.tools, "system", ...body.system, "messages", ...body.messages].map((segment) =>
+    JSON.stringify(segment),
+  )
+  const all = segments.map((segment) =>
+    JSON.stringify(JSON.parse(segment, (key, value) => (key === "cache_control" ? undefined : value))),
+  )
+  return { all, prefix: all.slice(0, segments.findLastIndex((segment) => segment.includes('"cache_control"')) + 1) }
+})
+
+const trackedSetup = Effect.gen(function* () {
+  requests.length = 0
+  instruction = "Initial context"
+  yield* Effect.acquireRelease(
+    Effect.sync(() => {
+      active = updatesModel
+      definitions = [search("Search"), lookup]
+    }),
+    () =>
+      Effect.sync(() => {
+        active = model
+        definitions = [lookup]
+      }),
+  )
+  const fixture = yield* setup
+  const context = yield* SessionContext.Service
+  yield* InstructionState.prepare(fixture.db, fixture.bus, (yield* context.select(sessionID)).instructions, sessionID)
+  const say = Effect.fnUntraced(function* (text: string) {
+    const inboxID = SessionMessage.ID.create()
+    yield* fixture.bus.publish(SessionEvent.InboxEnqueued, {
+      sessionID,
+      inboxID,
+      item: { type: "user", payload: { text }, delivery: "steer" },
+    })
+    yield* fixture.bus.publish(SessionEvent.InboxDelivered, { sessionID, inboxID })
+  })
+  const reply = Effect.fnUntraced(function* (text: string) {
+    const assistantMessageID = SessionMessage.ID.create()
+    yield* fixture.bus.publish(SessionEvent.Step.Started, {
+      sessionID,
+      assistantMessageID,
+      agent: Agent.ID.make("build"),
+      model: { id: ID.make("claude-opus-5"), providerID: Provider.ID.make("anthropic") },
+      started: 0,
+    })
+    yield* fixture.bus.publish(SessionEvent.Text.Started, { sessionID, assistantMessageID, ordinal: 0 })
+    yield* fixture.bus.publish(SessionEvent.Text.Ended, { sessionID, assistantMessageID, ordinal: 0, text })
+    yield* fixture.bus.publish(SessionEvent.Step.Ended, {
+      sessionID,
+      assistantMessageID,
+      finish: "stop",
+      cost: Money.USD.zero,
+      tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    })
+  })
+  const ping = Effect.gen(function* () {
+    yield* SessionGenerate.generate({ session: fixture.session, prompt: "Reply ok" }).pipe(
+      Effect.provideService(Instance.Service, fixture.instances),
+    )
+    return requests.at(-1)!
+  })
+  return { ...fixture, say, reply, ping }
+})
+
+it.effect(
+  "replays the stored tool state so its cached prefix matches the primary request, and never writes it",
+  () =>
+    Effect.gen(function* () {
+      const { db, say, reply, ping } = yield* trackedSetup
+      yield* say("First")
+      yield* primary
+      definitions = [search("Search everything"), lookup]
+      yield* say("Second")
+
+      // The update is the primary's tail, past its last cache marker.
+      const updated = yield* cached(yield* primary)
+      const hash = expect.any(String)
+      expect((yield* toolState(db)).state).toMatchObject([
+        {
+          baseline: [
+            ["search", hash],
+            ["lookup", hash],
+          ],
+          changes: [{ add: [["search", hash]], remove: [] }],
+        },
+      ])
+      expect(updated.prefix.at(-1)).toContain("Second")
+      expect((yield* cached(yield* ping)).all.slice(0, updated.prefix.length)).toEqual(updated.prefix)
+
+      // Once answered, the update is inside the cached prefix.
+      yield* reply("Answer")
+      yield* say("Third")
+      const sent = yield* cached(yield* primary)
+      expect(sent.prefix).toEqual(sent.all)
+      expect(sent.prefix.filter((segment) => segment.includes("tool_addition"))).toHaveLength(1)
+      const before = yield* toolState(db)
+      expect((yield* cached(yield* ping)).all.slice(0, sent.prefix.length)).toEqual(sent.prefix)
+      expect(yield* toolState(db)).toEqual(before)
+
+      // A primary would record these live tools; the transient request leaves that to it.
+      definitions = [search("Search the web"), ToolDefinition.make({ name: "extra", description: "", inputSchema: {} })]
+      expect((yield* cached(yield* ping)).all.slice(0, sent.prefix.length)).toEqual(sent.prefix)
+      expect(yield* toolState(db)).toEqual(before)
+
+      yield* primary
+      expect(yield* toolState(db)).not.toEqual(before)
+    }),
+  { timeout: 15_000 },
+)
+
+it.effect(
+  "sends the tools the first step would send and records nothing without a stored tool state",
+  () =>
+    Effect.gen(function* () {
+      const { db, say, ping } = yield* trackedSetup
+      yield* say("First")
+      const request = yield* ping
+      expect(request.messages.map((message) => message.role)).toEqual(["user", "user"])
+      expect(yield* toolState(db)).toEqual({ state: [], blobs: [] })
+      expect(JSON.stringify(request.tools)).toBe(JSON.stringify((yield* primary).tools))
     }),
   { timeout: 15_000 },
 )
