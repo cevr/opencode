@@ -16,6 +16,7 @@ import { afterAll, mock } from "bun:test"
  * this does nothing.
  */
 export function useScratchHome() {
+  hideInstalledBrowse()
   if (process.env.OPENCODE_TEST_HOME) return
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "opencode-test-home-")))
   // Bun runs no exit handlers after a test run; a preload's afterAll runs once all of its tests end. A preload
@@ -47,6 +48,21 @@ export function useScratchHome() {
   delete process.env.OPENCODE_CONFIG_CONTENT
   useScratchHomeDirectory(home)
   spawnWithCurrentEnvironment()
+}
+
+/**
+ * The server adds the `browse` command it finds as an MCP server (packages/core/src/plugin/browse.ts), so a developer
+ * who has it would get its tools and skill in every test's session, and a real `browse mcp` process. Its installer puts
+ * it in `~/.local/bin`, so that directory leaves the PATH, by its ending: a runner may already have replaced HOME.
+ */
+function hideInstalledBrowse() {
+  const installed = path.join(path.sep, ".local", "bin")
+  process.env.PATH = (process.env.PATH ?? "")
+    .split(path.delimiter)
+    .filter((entry) => !path.resolve(entry).endsWith(installed))
+    .join(path.delimiter)
+  delete process.env.OPENCODE_BROWSER_HOME
+  delete process.env.XDG_BIN_HOME
 }
 
 /**

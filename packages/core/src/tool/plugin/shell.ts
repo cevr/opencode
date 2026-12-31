@@ -13,7 +13,6 @@ import { CodeModeAgents } from "../../codemode/agents.js"
 import { CodeModeTool } from "../../codemode/tool.js"
 import { Config } from "../../config.js"
 import { Environment } from "../../environment/index.js"
-import { Flag } from "../../flag.js"
 import { Job } from "../../job.js"
 import { KV } from "../../kv.js"
 import { FileAccess } from "../../file-access.js"
@@ -655,7 +654,6 @@ export const Plugin = {
       )
     })
 
-    const flags = yield* Flag.Service
     const ripgrep = yield* RipgrepBinary.Service
 
     const isPairedMachine = (target: FileAccess.Target) =>
@@ -1188,11 +1186,9 @@ export const Plugin = {
         const shellName = ShellSelect.name(runSync(compatibleShell))
         editor.add({
           name,
-          // With full_codemode, shell is allowed in Code Mode and pinned so the catalog always lists it. The fork keeps
+          // Pinned so the Code Mode catalog always lists shell when model policy puts it in Code Mode. The fork keeps
           // its one handle-shaped input and output in both modes; only the stated default timeout differs.
-          options: flags.current().full_codemode.enabled
-            ? { codemode: { pinned: true, description: description(shellName, true) } }
-            : { codemode: false },
+          options: { codemode: { pinned: true, description: description(shellName, true) } },
           description: description(shellName),
           input: Input,
           output: Output,

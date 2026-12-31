@@ -614,7 +614,7 @@ export const layer = Layer.effect(
       // SessionExecution is Global-scoped while Flag.Service is Location-scoped; resolve the predicate
       // through the Session's Location. Tests without a Flag location default to the flag off.
       subagentJoinEnabled: SubagentReport.subagentJoinEnabledFor(store, instances),
-      pending: (sessionID) => SessionBackground.pendingInbox(db, store, sessionID),
+      pending: (sessionID) => SessionBackground.pendingInbox(db, store, sessionID, { skipIdleNotices: true }),
       holds: SubagentReport.heldByPlugin(instances),
     })
     // One terminal observation of a busy period: the parent's report, committed with the terminal event.

@@ -49,6 +49,7 @@ import { ThinkingSignature } from "./thinking-signature.js"
 import { SessionBlob } from "./blob.js"
 import type { AttachmentPaths } from "./runner/to-llm-message.js"
 import { SubagentDepth } from "./subagent-depth.js"
+import { SessionSystemPrompt } from "./system-prompt.js"
 
 export interface Selection {
   readonly session: SessionSchema.Info
@@ -226,7 +227,7 @@ const layer = Layer.effect(
       const agent = yield* selectAgent(session)
       // Session permissions narrow discovery the same way they narrow the tool snapshot.
       const policy = Permission.Policy.fromRules(agent.info.permissions, session.permissions ?? [])
-      const [selected, routed, hasWebSearch, fullCodeMode, replFlag, agentsFlag, agentsImplementation] =
+      const [selected, routed, hasWebSearch, replFlag, agentsFlag, agentsImplementation, join] =
         yield* Effect.all(
           [
             models.select(session, model.available).pipe(Effect.orElseSucceed(() => undefined)),
@@ -238,10 +239,10 @@ const layer = Layer.effect(
                   .pipe(Effect.map(signatures.apply), Effect.exit)
               : Effect.succeed(undefined),
             websearch.available(),
-            flags.enabled("full_codemode"),
             flags.enabled("codemode_repl"),
             flags.enabled("codemode_agents"),
             agentRunner.current,
+            flags.enabled("subagent_join"),
           ],
           { concurrency: "unbounded" },
         )
@@ -257,7 +258,7 @@ const layer = Layer.effect(
       const policyModel = crossed
         ? ((yield* model.get(crossed.providerID, crossed.id)) ?? Model.Info.default(crossed.providerID, crossed.id))
         : (selected?.info ?? (fallbackRef && Model.Info.default(fallbackRef.providerID, fallbackRef.id)))
-      const full = fullCodeMode && Tool.codeModeAvailable(policy)
+      const full = (yield* flags.fullCodeMode(policyModel)) && Tool.codeModeAvailable(policy)
       const mode = {
         full,
         agents: codeModeAgents,
@@ -307,9 +308,10 @@ const layer = Layer.effect(
         // prompt-cache prefix: user-level catalog and guidance, then project instructions, then
         // the date and environment, which vary by day and directory.
         instructions: Instructions.combine([
+          SessionSystemPrompt.instructions(agent.info.system ? undefined : tools),
           CodeModeInstructions.make(tools.codeModeCatalog),
           CodeModeFile.instructions(mode.full && tools.codeModeCatalog !== undefined),
-          CodeModeAgents.instructions(codeModeAgents && tools.codeModeCatalog !== undefined, delegate),
+          CodeModeAgents.instructions(codeModeAgents && tools.codeModeCatalog !== undefined, delegate, join),
           loaded.mcp,
           loaded.references,
           loaded.skills,

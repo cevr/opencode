@@ -244,6 +244,7 @@ const layer = Layer.effect(
                         model,
                         initial: history.initial,
                         messages: history.messages,
+                        messageSeqs: history.messageSeqs,
                       },
                     })
                     if (result.status === "completed") mediaLimits.clearSession(sessionID)
@@ -935,7 +936,6 @@ const layer = Layer.effect(
         const transcript = SessionModelRequest.baseTranscript({
           agent: loaded.agent.info,
           model: loaded.model,
-          tools: loaded.tools,
           initial: loaded.initial,
           messages: loaded.messages,
           attachmentPaths: loaded.attachmentPaths,
@@ -992,8 +992,7 @@ const layer = Layer.effect(
             isLocationClosed: lifecycle.isClosed,
             interruption,
             stopReason,
-            // Flag off sees exactly the daemon ticket, as on dev.
-            handoffPrepared: () => pty.handoffPrepared() || (flags.current().full_codemode.enabled && handoff.active()),
+            handoffPrepared: () => pty.handoffPrepared() || handoff.active(),
             sessionID,
             assistantMessageID,
             agent: loaded.agent.id,
@@ -1005,6 +1004,7 @@ const layer = Layer.effect(
             },
             ...(endsTurnTool === undefined ? {} : { endsTurnTool }),
             ...(stepLimitReached ? { lastStep: true } : {}),
+            hasBackgroundWork: (yield* SessionBackground.outstanding(jobs, store, sessionID)).length > 0,
             retryAttempt,
             retry: (cause, error, proposed) =>
               retry.decide({
@@ -1046,9 +1046,18 @@ const layer = Layer.effect(
         const completed = yield* SessionStep.Outcome.$match(outcome, {
           Completed: Effect.fnUntraced(function* (outcome) {
             // The Session is about to go idle, which leaves the background summary time to finish.
-            if (!outcome.needsContinuation)
+            if (!outcome.needsContinuation && loaded.model.compaction?.type !== "native")
               yield* compaction.precompute(
-                store.context(sessionID).pipe(Effect.map((messages) => ({ ...loaded, messages }))),
+                // Reuse the warm runner history cache (evicted on drain exit) instead of reloading from SQLite,
+                // and refresh attachmentPaths so newly decoded FileAttachment instances stay mapped.
+                SessionHistory.entriesForRunner(db, sessionID, undefined, loaded.model).pipe(
+                  Effect.flatMap(({ entries }) => {
+                    const messages = entries.map((entry) => entry.message)
+                    return context
+                      .attachmentPaths(messages)
+                      .pipe(Effect.map((attachmentPaths) => ({ ...loaded, messages, attachmentPaths })))
+                  }),
+                ),
               )
             return outcome.needsContinuation
           }),

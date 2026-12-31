@@ -283,7 +283,10 @@ import type {
   ExperimentalBlobUpdateOutput,
   ExperimentalBlobRemoveInput,
   ExperimentalBlobRemoveOutput,
-  ExperimentalBrowserTunnelOutput,
+  ExperimentalBrowserTunnelTokenInput,
+  ExperimentalBrowserTunnelTokenOutput,
+  ExperimentalBrowserTunnelGrantInput,
+  ExperimentalBrowserTunnelGrantOutput,
   ExperimentalAutomationCreateInput,
   ExperimentalAutomationCreateOutput,
   ExperimentalAutomationListInput,
@@ -1930,8 +1933,22 @@ const EndpointExperimentalBlobRemove =
       raw["blob.remove"]({ params: { blobID: input["blobID"] } }).pipe(Effect.mapError(mapClientError)),
     )
 
-const EndpointExperimentalBrowserTunnel = (raw: RawClient["server.experimental"]) => () =>
-  preserveEffect<ExperimentalBrowserTunnelOutput>()(raw["browser.tunnel"]({}).pipe(Effect.mapError(mapClientError)))
+const EndpointExperimentalBrowserTunnelToken =
+  (raw: RawClient["server.experimental"]) => (input: ExperimentalBrowserTunnelTokenInput) =>
+    preserveEffect<ExperimentalBrowserTunnelTokenOutput>()(
+      raw["browser.tunnelToken"]({
+        headers: { "x-opencode-ticket": input["x-opencode-ticket"] },
+        payload: { connectionID: input["connectionID"], protocol: input["protocol"] },
+      }).pipe(Effect.mapError(mapClientError)),
+    )
+
+const EndpointExperimentalBrowserTunnelGrant =
+  (raw: RawClient["server.experimental"]) => (input: ExperimentalBrowserTunnelGrantInput) =>
+    preserveEffect<ExperimentalBrowserTunnelGrantOutput>()(
+      raw["browser.tunnelGrant"]({
+        payload: { connectionID: input["connectionID"], target: input["target"], ports: input["ports"] },
+      }).pipe(Effect.mapError(mapClientError)),
+    )
 
 const EndpointExperimentalAutomationCreate =
   (raw: RawClient["server.experimental"]) => (input: ExperimentalAutomationCreateInput) =>
@@ -2309,7 +2326,9 @@ const adaptGroupExperimental = (raw: RawClient["server.experimental"]) => ({
     update: EndpointExperimentalBlobUpdate(raw),
     remove: EndpointExperimentalBlobRemove(raw),
   },
-  browser: { tunnel: EndpointExperimentalBrowserTunnel(raw) },
+  browser: {
+    tunnel: { token: EndpointExperimentalBrowserTunnelToken(raw), grant: EndpointExperimentalBrowserTunnelGrant(raw) },
+  },
   automation: {
     create: EndpointExperimentalAutomationCreate(raw),
     list: EndpointExperimentalAutomationList(raw),

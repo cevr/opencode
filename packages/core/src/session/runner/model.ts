@@ -98,6 +98,7 @@ export const resolved = (
   options: {
     readonly capabilities: Model.Capabilities
     readonly variant?: Model.VariantID
+    readonly family?: Model.Info["family"]
     readonly credentialID?: Resolved["credentialID"]
     readonly cost: Model.Info["cost"]
     readonly limit: Model.Info["limit"]
@@ -111,6 +112,7 @@ export const resolved = (
     providerID: Provider.ID.make(model.provider),
     ...(options.variant === undefined ? {} : { variant: options.variant }),
   }),
+  ...(options.family === undefined ? {} : { family: options.family }),
   credentialID: options.credentialID,
   capabilities: options.capabilities,
   cost: options.cost,

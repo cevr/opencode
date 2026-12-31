@@ -444,7 +444,11 @@ describe("WebSocket calls", () => {
     }
     let refuse = true
     const pool = PromiseWebSocket.pool({ connector, onSend: ({ frame }) => (refuse ? undefined : frame) })
-    const client = AI.make({ fetch: () => Promise.reject(new Error("unexpected HTTP")), webSocket: pool })
+    const client = AI.make({
+      fetch: () => Promise.reject(new Error("unexpected HTTP")),
+      webSocket: pool,
+      retry: false,
+    })
     const error = await client
       .generate({ model, prompt: "hello" }, { webSocket: { session: "chat" } })
       .catch((cause: unknown) => cause)
@@ -470,6 +474,7 @@ describe("WebSocket calls", () => {
       JSON.stringify({ type: "response.completed", response: { id: "r1", status: "completed", output: [] } }),
     ]
     const client = AI.make({
+      retry: false,
       fetch: () => Promise.reject(new Error("unexpected HTTP")),
       webSocket: {
         connect: () => ({

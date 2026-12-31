@@ -98,8 +98,6 @@ export const Plugin = {
   id: "opencode.tool.codemode-agents",
   effect: Effect.fn("CodeModeAgentsPlugin")(function* (ctx: Context) {
     if (!(yield* Flag.enabled("codemode_agents"))) return
-    // Only full Code Mode resumes a script as a background job that outlives its session's turn.
-    const fullCodemode = yield* Flag.enabled("full_codemode")
     const sessions = yield* Session.Service
     const context = yield* SessionContext.Service
     const ai = yield* AI.Service
@@ -184,6 +182,7 @@ export const Plugin = {
     const { cancelPendingInbox, stopTree } = SessionStopTree.make(sessions, jobs)
 
     const subagentJoin = () => flags.current().subagent_join.enabled
+    const backgroundBullet = () => (subagentJoin() ? "current" : "legacy")
 
     const joinedText = (
       sessionID: SessionSchema.ID,
@@ -478,8 +477,10 @@ export const Plugin = {
         ],
       })
       // Wake it now, so it keeps running while the script waits, and across a suspend.
-      const join = subagentJoin()
-      yield* sessions.prompt({ sessionID: child.id, text: frame(input.prompt, output !== undefined, join) })
+      yield* sessions.prompt({
+        sessionID: child.id,
+        text: frame(input.prompt, output !== undefined, backgroundBullet()),
+      })
       return { childSessionID: child.id }
     })
 
@@ -494,10 +495,12 @@ export const Plugin = {
       const output = input.output
       const retries = input.retries ?? 0
       const join = subagentJoin()
-      const task = frame(input.prompt, output !== undefined, join)
+      const task = frame(input.prompt, output !== undefined, join ? "current" : "legacy")
+      // A resumed call may find the prompt an earlier build, or the other setting of subagent_join, wrote.
       const taskVariants = [
-        frame(input.prompt, output !== undefined, false),
-        frame(input.prompt, output !== undefined, true),
+        frame(input.prompt, output !== undefined),
+        frame(input.prompt, output !== undefined, "none"),
+        frame(input.prompt, output !== undefined, "legacy"),
       ]
       const isTaskPrompt = (text: string) => taskVariants.some((variant) => variant === text)
 
@@ -587,7 +590,7 @@ export const Plugin = {
           // and limit detection use the child's durable outcome rather than the transient resume error.
           const resumed = yield* Effect.result(resume().pipe(Effect.catchTag("Session.ClosedError", () => Effect.void)))
           if (!join) {
-            const background = fullCodemode ? yield* awaitScripts() : undefined
+            const background = yield* awaitScripts()
             const last = yield* lastAssistant(childID)
             if (last?.error !== undefined) return yield* failedTurn(last.error)
             if (Result.isFailure(resumed)) return yield* Effect.fail(resumed.failure)
@@ -736,7 +739,7 @@ export const Plugin = {
               const askAfterID = (yield* lastAssistant(child.id))?.id
               const firstTurn = (yield* sessions.messages({ sessionID: child.id, limit: 1, type: "user" })).length === 0
               const promptText = firstTurn
-                ? frame(askInput.message, output !== undefined, join)
+                ? frame(askInput.message, output !== undefined, backgroundBullet())
                 : output === undefined
                   ? askInput.message
                   : followUpStructured(askInput.message)
@@ -989,15 +992,21 @@ const title = (prompt: string) => {
 const followUpStructured = (message: string) =>
   `${message}\n\nWhen you are done, call the \`${OUTPUT_TOOL}\` tool once with your result. Its input schema is the shape the script needs; your turn ends as soon as it is accepted. Do not put the result in a text reply.`
 
-const frame = (prompt: string, structured: boolean, subagentJoin = false) =>
+const BACKGROUND_BULLET = {
+  current: [
+    "- If background work is still running, end your turn to wait; you will be woken when it finishes, and the script waits until then.",
+  ],
+  none: [],
+  legacy: [
+    "- If a background script or shell command is running and your answer depends on it, wait for it before finishing instead of ending your turn early. Anything still running when the worker closes is stopped.",
+  ],
+} as const
+
+const frame = (prompt: string, structured: boolean, background: "current" | "none" | "legacy" = "current") =>
   [
     "You are a subagent started by a Code Mode script. The script reads your response as data as soon as you stop; no person reads it.",
     "- Do the task below, and only that task.",
-    ...(subagentJoin
-      ? []
-      : [
-          "- If a background script or shell command is running and your answer depends on it, wait for it before finishing instead of ending your turn early. Anything still running when the worker closes is stopped.",
-        ]),
+    ...BACKGROUND_BULLET[background],
     structured
       ? `- When you are done, call the \`${OUTPUT_TOOL}\` tool once with your result. Its input schema is the shape the script needs; your turn ends as soon as it is accepted. Do not put the result in a text reply.`
       : "- End with the result itself as your final message: no greetings, confirmations or summary of what you did. If asked for JSON, reply with only the JSON, with no code fence.",

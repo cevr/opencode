@@ -246,7 +246,7 @@ export const unavailable = Service.of({ register: () => Effect.void, current: Ef
 const guide = `## agent(), agent.start() and llm() in Code Mode
 
 Inside \`execute\`, these globals accept an optional options object. Unknown keys are errors.
-- \`await agent(prompt, { schema?, agent?, model?, label?, retries? })\` runs one child with tools and no parent history, waits for it, and returns its final text or a value checked against \`schema\` (a JSON Schema object). The child is a full subagent run; \`agent()\` stops anything it left running when the call ends.
+- \`await agent(prompt, { schema?, agent?, model?, label?, retries? })\` runs one child with tools and no parent history, waits for it, and returns its final text or a value checked against \`schema\` (a JSON Schema object). The child is a full subagent run; \`agent()\` waits for the child's background work to finish, then stops anything still running when the call ends.
 - \`const w = await agent.start({ agent?, model?, label? })\` starts a reusable worker that keeps its history for this script. \`await w.ask(message, { schema?, retries? })\` runs one turn and returns its reply, or a value checked against \`schema\`. \`w.id\` is its transcript ID. \`await w.jobs()\` lists its running background jobs as \`{ id, kind: "shell" | "codemode", title, command?, status: "running", startedAt }\`. \`await w.stop()\` interrupts active and queued work but leaves the handle open; \`await w.close()\` disposes of it.
 - \`await llm(prompt, { schema?, system?, model?, label?, retries? })\` makes one stateless model call with no tools or history. Without \`schema\` it returns text; with \`schema\` it returns the checked value, so do not parse it. Use it to classify, extract, summarize or judge text the script already has.
 
@@ -284,12 +284,18 @@ Scripts you run with \`execute\` also have this global:
 const instructionsKey = Instructions.Key.make("core/codemode-agents")
 const instructionsCodec = Schema.toCodecJson(Schema.String)
 
+// Fork: with subagent_join off, agent() returns at the child's answer and does not wait for its shells.
+const quietGuide = guide.replace(
+  "waits for the child's background work to finish, then stops anything still running when the call ends",
+  "stops anything it left running when the call ends",
+)
+
 /** The short guide to agent(), agent.start() and llm(), sent while the session's Code Mode has them. */
-export const instructions = (enabled: boolean, canSpawnAgents = true): Instructions.List =>
+export const instructions = (enabled: boolean, canSpawnAgents = true, join = true): Instructions.List =>
   Instructions.make({
     key: instructionsKey,
     codec: instructionsCodec,
-    read: Effect.succeed(!enabled ? Instructions.removed : canSpawnAgents ? guide : llmOnlyGuide),
+    read: Effect.succeed(!enabled ? Instructions.removed : canSpawnAgents ? (join ? guide : quietGuide) : llmOnlyGuide),
     render: {
       initial: (text) => text,
       changed: (previous, current) =>

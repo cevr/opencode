@@ -2,7 +2,7 @@ export * as ServerProcess from "./process"
 
 import { NodeHttpServer } from "@effect/platform-node"
 import { NodeHttpCompression, NodeStream } from "@effect/platform-node-shared"
-import { BrowserTunnelGateway } from "@opencode/core/experimental/browser-tunnel"
+import { BrowserTunnelGateway } from "@opencode/core/experimental/browser-tunnel/index"
 import { Bus } from "@opencode/core/bus"
 import { DatabaseMigration } from "@opencode/core/database/migration"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
