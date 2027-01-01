@@ -51,6 +51,7 @@ const databaseLayer = (
         yield* db.run("PRAGMA synchronous = NORMAL")
         yield* db.run("PRAGMA busy_timeout = 5000")
         yield* db.run("PRAGMA cache_size = -64000")
+        yield* db.run("PRAGMA temp_store = MEMORY")
         yield* db.run("PRAGMA foreign_keys = ON")
         // An injected client may still be on a file other servers open.
         if (!owner)

@@ -6,7 +6,7 @@ import type { Context } from "@opencode/plugin/effect/plugin"
 import type { ShellCreateBefore } from "@opencode/plugin/effect/shell"
 import type { Shell as ShellSchema } from "@opencode/schema/shell"
 import type { Tool } from "@opencode/schema/tool"
-import { Cause, Deferred, Duration, Effect, Exit, Fiber, Option, PlatformError, Schema, Stream } from "effect"
+import { Cause, Deferred, Duration, Effect, Exit, Fiber, Option, PlatformError, Schedule, Schema, Stream } from "effect"
 import { Agent } from "../../agent.js"
 import { Bus } from "../../bus.js"
 import { CodeModeAgents } from "../../codemode/agents.js"
@@ -48,6 +48,16 @@ const DEFAULT_WAIT_MS = 10 * 60 * 1_000
 const TAIL_LINES = 20
 const READ_LINES = 40
 const READ_LIMIT = 64 * 1024
+
+// Bounded backoff for transient defects when saving or acknowledging a background command's finish notice.
+const NOTIFY_RETRY = { schedule: Schedule.exponential("100 millis"), times: 3 } as const
+
+// Background watcher helper (not a tool leaf): surfaces non-interrupt causes so `Effect.retry` can retry defects.
+const retryDefects = <A, R>(effect: Effect.Effect<A, never, R>): Effect.Effect<A, Cause.Cause<never>, R> =>
+  effect.pipe(
+    Effect.catchCause((cause) => (Cause.hasInterruptsOnly(cause) ? Effect.failCause(cause) : Effect.fail(cause))),
+    Effect.retry(NOTIFY_RETRY),
+  )
 
 const NO_POLLING =
   "Unless the user explicitly asks otherwise, DO NOT poll for completion, even if you need the final result to continue. Repeatedly checking, sleeping and reading or searching the output file is polling, not useful work. You may check the current output if it lets you do useful work now, or wait on it when nothing else is left to do. Keep working on anything that does not depend on the result. If you have nothing else to do, end your response; you will be resumed automatically when the command finishes."
@@ -456,8 +466,8 @@ const notify = Effect.fnUntraced(function* (
       ? (info.error ?? "Command failed")
       : "Cancelled"
   const quiet = input.worker || (input.rings !== undefined && !(yield* input.rings(ended?.info)))
-  // A session deleted while its command ran has no one left to tell.
-  yield* sessions
+  // Admission is idempotent on `notificationID`, so transient defects can be retried safely.
+  const admission = sessions
     .synthetic({
       ...(info.notificationID ? { id: info.notificationID } : {}),
       sessionID: input.sessionID,
@@ -484,8 +494,43 @@ const notify = Effect.fnUntraced(function* (
         ...(final ? { handle: handleMetadata(final.handle) } : {}),
       }),
     })
-    .pipe(Effect.catchTag("Session.NotFoundError", () => Effect.void))
-  if (info.notificationID) yield* jobs.completeBackground(info.notificationID)
+    .pipe(
+      Effect.as(true),
+      // A session deleted while its command ran has no one left to tell.
+      Effect.catchTag("Session.NotFoundError", () => Effect.succeed(true)),
+      // Retain the durable row on ID conflict, matching restart recovery: another item already owns the ID.
+      Effect.catchTag("Session.SyntheticConflictError", (error) =>
+        Effect.logWarning("failed to admit shell completion notice due to ID conflict", {
+          id: input.id,
+          shellID: input.shellID,
+          sessionID: input.sessionID,
+          error,
+        }).pipe(Effect.as(false)),
+      ),
+    )
+  const delivered = yield* retryDefects(admission).pipe(
+    Effect.catch((cause) =>
+      Effect.logError("failed to save shell completion notice", {
+        id: input.id,
+        shellID: input.shellID,
+        sessionID: input.sessionID,
+        cause,
+      }).pipe(Effect.as(false)),
+    ),
+  )
+  // Keep the durable row when admission did not succeed so restart recovery can still deliver it.
+  if (!delivered) return
+  if (info.notificationID)
+    yield* retryDefects(jobs.completeBackground(info.notificationID)).pipe(
+      Effect.catch((cause) =>
+        Effect.logError("failed to acknowledge shell completion notice", {
+          id: input.id,
+          shellID: input.shellID,
+          sessionID: input.sessionID,
+          cause,
+        }),
+      ),
+    )
 })
 
 /** The tool result of a call whose command a server that took it over moved to the background. */
@@ -547,8 +592,10 @@ export const reattach = Effect.fnUntraced(function* (input: {
   const current = yield* input.shell.get(input.info.id).pipe(Effect.option)
   if (Option.isSome(current) && current.value.status !== "running")
     return yield* notifying.pipe(
-      Effect.catch((error) =>
-        Effect.logWarning("failed to report a recovered shell command", { id: input.info.id, error }),
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.failCause(cause)
+          : Effect.logWarning("failed to report a recovered shell command", { id: input.info.id, cause }),
       ),
     )
   yield* input.shell.watch(notifying)
@@ -807,15 +854,24 @@ export const Plugin = {
         Effect.catchCause((cause) => Effect.logWarning("failed to tell a shell command's end", { id: info.id, cause })),
       )
     })
+    // Cancels a call's job and clears any durable outbox row: the call itself reports the stop (or was aborted
+    // before returning a background handle), so no notifier will acknowledge it. Foreground jobs without a
+    // notificationID stay recorded as cancelled for observers.
+    const discardJob = Effect.fnUntraced(function* (id: string) {
+      const current = yield* jobs.get(id)
+      const job = yield* jobs.cancel(id, current?.notificationID ? { quiet: true } : undefined)
+      // A job that already settled (or was backgrounded concurrently) skips quiet row deletion.
+      if (job?.notificationID && !job.quiet) yield* jobs.completeBackground(job.notificationID)
+      return job
+    }, Effect.uninterruptible)
 
     // Stops the command of a call the user asked to stop, and fails the call with the output so far. The command
     // stays observable, output file included.
     const cancelled = Effect.fnUntraced(function* (info: ShellSchema.Info, jobID: string) {
       yield* shell.stop(info.id, "killed").pipe(Effect.ignore)
       // The stop escalates to SIGKILL on its own; the session does not wait for that to settle the call.
-      const result = yield* shell.result(info, { wait: INTERRUPT_WAIT })
-      // The stopped job settles from the same exit; this only releases it.
-      yield* jobs.cancel(jobID)
+      // The stopped job settles from the same exit; discarding it releases it and clears any durable row.
+      const result = yield* shell.result(info, { wait: INTERRUPT_WAIT }).pipe(Effect.ensuring(discardJob(jobID)))
       const stopped = ShellResult.interrupted(result)
       return yield* new ToolFailure({
         message: stopped.message,
@@ -1049,7 +1105,7 @@ export const Plugin = {
               ),
             ).pipe(
               Effect.onInterrupt(() =>
-                shell.handoffPrepared(info.id) ? Effect.void : jobs.cancel(job.id).pipe(Effect.ignore),
+                shell.handoffPrepared(info.id) ? Effect.void : discardJob(job.id).pipe(Effect.ignore),
               ),
             )
             if (outcome.type === "cancelled") return yield* cancelled(info, job.id)

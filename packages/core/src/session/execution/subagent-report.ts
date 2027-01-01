@@ -2,7 +2,7 @@ export * as SubagentReport from "./subagent-report.js"
 
 import { Automation } from "@opencode/schema/automation"
 import { CodeModeAgents } from "../../codemode/agents.js"
-import { Cause, Clock, Deferred, Effect, Option, Result, type Scope } from "effect"
+import { Cause, Clock, Deferred, Effect, Option, Ref, Result, type Scope, Semaphore } from "effect"
 import type { Bus } from "../../bus.js"
 import type { Database } from "../../database/database.js"
 import { Flag } from "../../flag.js"
@@ -108,6 +108,10 @@ export type Deps = {
   readonly evidence?: Evidence
   /** Where what outlives a settlement runs. Absent, detached. */
   readonly scope?: Scope.Scope
+  /** Stops a held child's owned jobs, pending inbox, and descendants when cancelled. */
+  readonly stopTree?: (sessionID: SessionSchema.ID) => Effect.Effect<void>
+  /** Interrupts an active execution when a directly-held child's job is cancelled. */
+  readonly interrupt?: (sessionID: SessionSchema.ID) => Effect.Effect<boolean>
 }
 
 /**
@@ -272,6 +276,8 @@ type Held = {
   readonly startedSeq: number | undefined
   readonly boundGeneration: number | undefined
   readonly outcome: SettleOutcome
+  /** True for a record restored on restart until the explicit `{ restart: true }` recheck unlocks it. */
+  readonly restoring?: boolean
 }
 
 type PostCommit =
@@ -314,7 +320,11 @@ export const make = (deps: Deps) => {
   const held = new Map<SessionSchema.ID, Held>()
   const finishing = new Set<SessionSchema.ID>()
   const pendingRechecks = new Set<SessionSchema.ID>()
-  let settledVersion = 0
+  const localVersion = Ref.makeUnsafe(0)
+  const drainedVersion = Ref.makeUnsafe(0)
+  const recheckLock = Semaphore.makeUnsafe(1)
+  // Both counters are monotonically non-decreasing, so their sum advances iff either changes.
+  const readVersion = Effect.map(deps.jobs.settled, (job) => Ref.getUnsafe(localVersion) + job)
   const joinEnabled = (session: SessionSchema.ID | SessionSchema.Info, options?: { readonly requireLive?: boolean }) =>
     deps.subagentJoinEnabled ? deps.subagentJoinEnabled(session, options) : Effect.succeed(false)
   const pendingFor = (sessionID: SessionSchema.ID) =>
@@ -415,14 +425,45 @@ export const make = (deps: Deps) => {
     mode: "background" | "none",
     join: boolean,
     progress = false,
+    wasHeld = false,
   ): Effect.fn.Return<{ readonly status: Exclude<Job.Status, "running">; readonly body: string } | undefined> {
-    if (outcome.type === "failed") return { status: "error", body: outcome.error.message }
-    if (outcome.type === "interrupted") return { status: "cancelled", body: "Subagent cancelled" }
+    // Only a report subagent_join held carries earlier output with its failure or cancel.
+    if (outcome.type !== "succeeded" && !(join && wasHeld)) {
+      if (outcome.type === "failed") return { status: "error", body: outcome.error.message }
+      return { status: "cancelled", body: "Subagent cancelled" }
+    }
     if (join) {
       // A corrupt message row must not abort the release or skip the outbox row.
       const assistants = yield* deps.store
         .turnFinalAssistantsAfter({ sessionID, afterSeq: startedSeq })
         .pipe(Effect.result)
+      if (outcome.type !== "succeeded") {
+        // Without a start boundary (e.g. a cursorless row restored on restart), avoid replaying the whole session.
+        const selected =
+          Result.isSuccess(assistants) && assistants.success.length > 0
+            ? startedSeq === undefined
+              ? assistants.success.slice(-1)
+              : assistants.success
+            : []
+        const hasText = selected.some((message) =>
+          message.content.some((part) => part.type === "text" && part.text.trim().length > 0),
+        )
+        const prior = hasText ? SubagentCompletion.texts(selected) : undefined
+        if (outcome.type === "failed") {
+          return {
+            status: "error",
+            body: prior
+              ? `Subagent failed before completing its background work: ${outcome.error.message}\n\nPrior output (partial, written before failure):\n${prior}`
+              : outcome.error.message,
+          }
+        }
+        return {
+          status: "cancelled",
+          body: prior
+            ? `Subagent cancelled before completing its background work.\n\nPrior output (partial, written before cancellation):\n${prior}`
+            : "Subagent cancelled",
+        }
+      }
       if (Result.isFailure(assistants)) return { status: "error", body: assistants.failure.message }
       if (assistants.success.length > 0) {
         // Without a start boundary (e.g. a cursorless row restored on restart), avoid replaying the whole session.
@@ -957,10 +998,15 @@ export const make = (deps: Deps) => {
         }
         return
       }
-      const resolved =
-        options.outcome === "cancelled"
-          ? ({ status: "cancelled" as const, body: "Subagent cancelled" } as const)
-          : yield* resolveBody(sessionID, record.outcome, record.startedSeq, jobState.mode, true)
+      const resolved = yield* resolveBody(
+        sessionID,
+        options.outcome === "cancelled" ? { type: "interrupted", reason: "user" } : record.outcome,
+        record.startedSeq,
+        jobState.mode,
+        true,
+        false,
+        true,
+      )
       if (!resolved) {
         held.delete(sessionID)
         if (jobState.mode === "background") yield* deps.jobs.completeBackground(jobState.notificationID)
@@ -1003,16 +1049,18 @@ export const make = (deps: Deps) => {
   ) {
     const record = held.get(sessionID)
     if (!record || CodeModeAgents.isStopping(sessionID)) return
+    if (record.restoring) {
+      // Keep restored entries cancellable during recovery, but skip global rechecks until restart
+      // has rehydrated every descendant job and resumed Code Mode scripts.
+      if (options?.restart !== true) return
+      held.set(sessionID, { ...record, restoring: false })
+    }
     if (yield* deps.isActive(sessionID)) {
       if (!deps.awaitIdle || pendingRechecks.has(sessionID)) return
       pendingRechecks.add(sessionID)
       yield* deps.awaitIdle(sessionID).pipe(
-        Effect.andThen(
-          Effect.suspend(() => {
-            pendingRechecks.delete(sessionID)
-            return recheck(sessionID, options)
-          }),
-        ),
+        Effect.ensuring(Effect.sync(() => void pendingRechecks.delete(sessionID))),
+        Effect.andThen(Effect.suspend(() => recheck(sessionID, options))),
         Effect.catchCause((cause) =>
           Cause.hasInterruptsOnly(cause)
             ? Effect.failCause(cause)
@@ -1031,27 +1079,58 @@ export const make = (deps: Deps) => {
       if (poke) yield* deps.poke(sessionID)
       return
     }
-    const blocking = yield* blockingFor(sessionID)
-    if (blocking.length > 0) return
-    yield* finishHeld(sessionID, record, { poke })
+    while (true) {
+      const current = held.get(sessionID)
+      if (!current || CodeModeAgents.isStopping(sessionID)) return
+      const version = yield* readVersion
+      const blocking = yield* blockingFor(sessionID)
+      if (blocking.length === 0) {
+        if (held.get(sessionID) !== current) return
+        yield* finishHeld(sessionID, current, { poke })
+        return
+      }
+      if ((yield* readVersion) === version) return
+    }
   })
 
   const recheckAll = Effect.fn("SubagentReport.recheckAll")(function* () {
-    settledVersion++
-    for (const sessionID of [...held.keys()]) {
-      yield* recheck(sessionID).pipe(
-        Effect.catchCause((cause) =>
-          Cause.hasInterruptsOnly(cause)
-            ? Effect.failCause(cause)
-            : Effect.logWarning("Failed to recheck held subagent report", { sessionID, cause }).pipe(Effect.asVoid),
-        ),
-      )
+    yield* Ref.update(localVersion, (n) => n + 1)
+    // Re-entrant calls (such as completeBackground inside deliverReport) bump the version and return
+    // without blocking; the active holder drains until caught up and re-checks after releasing the
+    // permit so a bump racing release is never lost.
+    while (true) {
+      const target = yield* readVersion
+      if ((yield* Ref.get(drainedVersion)) >= target) return
+      const ran = yield* Effect.gen(function* () {
+        while (true) {
+          const seen = yield* readVersion
+          for (const sessionID of [...held.keys()]) {
+            yield* recheck(sessionID).pipe(
+              Effect.catchCause((cause) =>
+                Cause.hasInterruptsOnly(cause)
+                  ? Effect.failCause(cause)
+                  : Effect.logWarning("Failed to recheck held subagent report", { sessionID, cause }).pipe(
+                      Effect.asVoid,
+                    ),
+              ),
+            )
+          }
+          yield* Ref.set(drainedVersion, seen)
+          if ((yield* readVersion) === seen) return
+        }
+      }).pipe(Semaphore.withPermitsIfAvailable(recheckLock, 1))
+      if (Option.isNone(ran)) return
     }
   })
 
   const restoreHeld = Effect.fnUntraced(function* (sessionID: SessionSchema.ID, afterSeq?: number) {
     if (held.has(sessionID)) return
-    held.set(sessionID, { startedSeq: afterSeq, boundGeneration: undefined, outcome: { type: "succeeded" } })
+    held.set(sessionID, {
+      startedSeq: afterSeq,
+      boundGeneration: undefined,
+      outcome: { type: "succeeded" },
+      restoring: true,
+    })
   })
 
   const cancelIdle = Effect.fnUntraced(function* (
@@ -1077,11 +1156,28 @@ export const make = (deps: Deps) => {
     yield* settleHeldReport(sessionID, record, { outcome: "cancelled", stopTree })
   })
 
+  // Mirrors SubagentJob's cancel hook for a held job provisioned when a child was prompted directly.
+  const cancelHeld = (sessionID: SessionSchema.ID) =>
+    Effect.gen(function* () {
+      if (yield* deps.isActive(sessionID)) return
+      const info = yield* deps.jobs.get(sessionID)
+      const quiet = info?.quiet === true
+      const caller = !quiet && (yield* deps.jobs.isCancelled(sessionID))
+      const stop = CodeModeAgents.isStopping(sessionID)
+        ? Effect.void
+        : deps.stopTree
+          ? deps.stopTree(sessionID)
+          : deps.jobs.cancelSession(sessionID, { quiet: true }).pipe(Effect.asVoid)
+      yield* cancelIdle(sessionID, stop, caller)
+    })
+
   const prepare = Effect.fnUntraced(function* (sessionID: SessionSchema.ID, outcome: SettleOutcome) {
     const period = periods.get(sessionID)
     periods.delete(sessionID)
     const priorHeld = held.get(sessionID)
     const observedJoin = priorHeld === undefined ? period?.subagentJoin : undefined
+    // Detach prior held state while evaluating so a concurrent recheck cannot deliver alongside prepare.
+    held.delete(sessionID)
     const initial = yield* deps.store.get(sessionID)
     // With subagent_join observed off during the drain, the fork's report path runs (quiet reports, ended shells,
     // report after cancel): it leaves the Job alone until a period reports.
@@ -1103,30 +1199,24 @@ export const make = (deps: Deps) => {
     })
     const join = yield* resolveJoin()
     if (!join) {
-      if (priorHeld) held.delete(sessionID)
       return yield* prepareFork(sessionID, outcome, period, initial)
     }
-    const savedAfterSeq = join && priorHeld === undefined ? yield* deps.jobs.subagentAfterSeq(sessionID) : undefined
-    const holdEligible = join && shouldHoldOutcome(outcome) && reportEligible
-    if (holdEligible) {
+    const savedAfterSeq = priorHeld === undefined ? yield* deps.jobs.subagentAfterSeq(sessionID) : undefined
+    if (shouldHoldOutcome(outcome) && reportEligible && initial?.parentID !== undefined) {
       const startedSeq = priorHeld ? priorHeld.startedSeq : (savedAfterSeq ?? period?.startedSeq)
-      const boundGeneration = period?.boundGeneration ?? priorHeld?.boundGeneration
+      const boundGeneration = liveJob ? (period?.boundGeneration ?? priorHeld?.boundGeneration) : undefined
+      const interrupt = deps.interrupt
       let provisioned = false
-      let heldNow = false
       while (true) {
-        const version = settledVersion
+        const version = yield* readVersion
         const blocking = yield* blockingFor(sessionID)
-        if (blocking.length === 0) {
-          held.delete(sessionID)
-          break
-        }
-        if (version !== settledVersion) continue
-        if (initial?.parentID === undefined) break
-        held.set(sessionID, { startedSeq, boundGeneration, outcome })
+        if (blocking.length === 0) break
+        if (version !== (yield* readVersion)) continue
         if (!provisioned) {
           if (liveJob) {
             yield* deps.jobs.hold(sessionID, startedSeq)
-          } else {
+          }
+          if (!liveJob) {
             const recovery = {
               kind: "subagent" as const,
               parentSessionID: initial.parentID,
@@ -1135,6 +1225,7 @@ export const make = (deps: Deps) => {
               description: initial.title ?? "Subagent",
               ...(startedSeq === undefined ? {} : { afterSeq: startedSeq }),
             }
+            const waitHeld = deps.jobs.awaitHeld(sessionID).pipe(Effect.as(""))
             yield* deps.jobs.start({
               id: sessionID,
               type: "subagent",
@@ -1142,17 +1233,47 @@ export const make = (deps: Deps) => {
               recovery,
               background: true,
               held: true,
-              run: deps.jobs.awaitHeld(sessionID).pipe(Effect.as("")),
+              cancel: cancelHeld(sessionID),
+              run: interrupt
+                ? waitHeld.pipe(
+                    Effect.onInterrupt(() =>
+                      deps.jobs
+                        .isCancelled(sessionID)
+                        .pipe(Effect.flatMap((cancelled) => (cancelled ? interrupt(sessionID) : Effect.void))),
+                    ),
+                  )
+                : waitHeld,
             })
           }
           provisioned = true
         }
-        if (version === settledVersion) {
-          heldNow = true
-          break
+        if ((yield* readVersion) !== version) continue
+        // Publish into `held` before re-reading the version (store-then-load): a concurrent blocker
+        // removal either sees this record in `held` or advances the version observed below.
+        const record: Held = { startedSeq, boundGeneration, outcome }
+        held.set(sessionID, record)
+        if ((yield* readVersion) !== version) {
+          if (held.get(sessionID) !== record || finishing.has(sessionID)) {
+            return {
+              mode: liveJob ? ("background" as const) : ("none" as const),
+              commit: () => deps.store.release(sessionID),
+              deliver: Effect.void,
+            }
+          }
+          held.delete(sessionID)
+          continue
         }
-      }
-      if (heldNow) {
+        yield* Effect.logInfo("Holding subagent report for blocking work", {
+          sessionID,
+          blockers: blocking.length,
+          summary: blocking.slice(0, 5).map((item) =>
+            item.kind === "job"
+              ? `job:${item.recovery.kind}:${item.id}`
+              : item.kind === "inbox"
+                ? `inbox:${item.itemType}:${item.sessionID}`
+                : `active:${item.sessionID}`,
+          ),
+        })
         return {
           mode: liveJob ? ("background" as const) : ("none" as const),
           commit: () => deps.store.release(sessionID),
@@ -1160,9 +1281,9 @@ export const make = (deps: Deps) => {
         }
       }
     }
+    const wasHeld = priorHeld !== undefined || savedAfterSeq !== undefined
     const cursor = priorHeld ? priorHeld.startedSeq : (savedAfterSeq ?? period?.startedSeq)
     const boundGeneration = period?.boundGeneration ?? priorHeld?.boundGeneration
-    if (priorHeld) held.delete(sessionID)
     const jobState = yield* deps.jobs.prepareSubagentReport(sessionID, boundGeneration)
     // An automation run's child or a Code Mode agent() child finishes quietly; only a follow-up the parent sent through a Job reports back.
     if (
@@ -1201,7 +1322,7 @@ export const make = (deps: Deps) => {
           }
           return
         }
-        const resolved = yield* resolveBody(sessionID, outcome, cursor, jobState.mode, join)
+        const resolved = yield* resolveBody(sessionID, outcome, cursor, jobState.mode, join, false, wasHeld)
         if (!resolved) return
         const recovery =
           jobState.mode === "background"

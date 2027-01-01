@@ -14,7 +14,7 @@ pub const FLAGS: &[&str] = &[
     "subagent_join",
     "codemode_repl",
     "codemode_agents",
-    "machines",
+    "devices",
     "home_memory",
     "project_overlay",
     "sqlite_fts",

@@ -529,6 +529,7 @@ const layer = Layer.effect(
         yield* bus.publish(SessionEvent.Deleted, { sessionID })
         yield* bus.remove(sessionID)
         yield* Effect.forEach(children, (child) => result.remove(child.id), { concurrency: 1, discard: true })
+        yield* execution.recheckSubagentReports?.() ?? Effect.void
       }),
       descendants: (sessionID) => store.descendants(sessionID),
       list: Effect.fn("Session.list")(function* (input = {}) {

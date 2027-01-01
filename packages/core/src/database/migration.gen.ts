@@ -83,6 +83,11 @@ import m80 from "./migration/20261218030000_session_doorbell.js"
 import m81 from "./migration/20261220221803_clear_env_secret.js"
 import m82 from "./migration/20261228052453_tool_state.js"
 import m83 from "./migration/20261230121559_session_owner.js"
+import m84 from "./migration/20261231175924_stiff_scarecrow.js"
+import m85 from "./migration/20261231235606_rehome_stranded_automations.js"
+import m86 from "./migration/20270101005304_automation_outcome_meta.js"
+import m87 from "./migration/20270101011822_device_linked_worker.js"
+import m88 from "./migration/20270101023548_session_v2_indexes.js"
 
 export const migrations = [
   m00,
@@ -169,4 +174,9 @@ export const migrations = [
   m81,
   m82,
   m83,
+  m84,
+  m85,
+  m86,
+  m87,
+  m88,
 ] satisfies DatabaseMigration.Migration[]
