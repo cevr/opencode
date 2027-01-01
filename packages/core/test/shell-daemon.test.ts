@@ -1,6 +1,6 @@
 import { describe, expect } from "bun:test"
 import { existsSync, readdirSync, realpathSync } from "node:fs"
-import { appendFile, mkdir, rm, utimes, writeFile } from "node:fs/promises"
+import { appendFile, mkdir, rm, rmdir, utimes, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { Context, Effect, Fiber, Layer } from "effect"
 import { TestClock } from "effect/testing"
@@ -271,6 +271,28 @@ describe("Shell on the process daemon", () => {
           expect(yield* shell.wait(succeeded.id)).toMatchObject({ status: "exited", exit: 0 })
           expect(env.signals(2)).toEqual([])
           expect(env.signals(1)).toEqual([])
+        }),
+      )
+    }),
+  )
+
+  it.live("starts a command whose output directory another server sweeps meanwhile", () =>
+    Effect.gen(function* () {
+      const env = yield* daemonShells()
+      yield* env.withShell(env.directory, (shell) =>
+        Effect.gen(function* () {
+          // The other server's sweep runs after the daemon is asked and before it opens the output file.
+          const sweep = async () => {
+            while (env.created().length === 0) await Bun.sleep(1)
+            await rmdir(path.dirname(String(env.created()[0]?.output_path))).catch(() => {})
+          }
+          env.daemon.holdCreate.until = sweep()
+          const info = yield* shell.create({
+            shell: "/bin/sh",
+            command: "echo hi",
+          })
+          expect(info.status).toBe("running")
+          expect(existsSync(info.file)).toBe(true)
         }),
       )
     }),

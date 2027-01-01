@@ -1,6 +1,6 @@
 export * as Shell from "./shell.js"
 
-import { rmdir } from "node:fs/promises"
+import { open, rmdir } from "node:fs/promises"
 import path from "path"
 import {
   Cause,
@@ -268,6 +268,24 @@ const removeEmptyOutputDir = (dir: string) =>
     removingOutputDirs.set(dir, pending)
     return Effect.promise(() => pending)
   })
+
+// Fork (servers sharing a data directory): `activeOutputDirs` guards against this process's sweep only. The command's
+// output file is created before it starts, because a directory that holds a file is one no server's `rmdir` removes.
+const claimOutputFile = (fs: FSUtil.Interface, dir: string, file: string) =>
+  fs.ensureDir(dir).pipe(
+    Effect.andThen(process.platform === "win32" ? Effect.void : fs.chmod(dir, 0o700).pipe(Effect.ignore)),
+    Effect.andThen(
+      Effect.tryPromise({
+        try: () => open(file, "a", 0o600).then((handle) => handle.close()),
+        catch: (cause) => cause,
+      }),
+    ),
+    // Another server removed the directory between the two: make it again.
+    Effect.retry({
+      times: 5,
+      while: (cause) => cause instanceof Error && "code" in cause && cause.code === "ENOENT",
+    }),
+  )
 
 export const cleanup = Effect.fn("Shell.cleanup")(function* () {
   const fs = yield* FSUtil.Service
@@ -1148,12 +1166,9 @@ const layer = () =>
               const removing = removingOutputDirs.get(outputDir)
               if (removing) yield* Effect.promise(() => removing)
               // Created per command on local hosts: the directory can be removed while the Location stays open.
-              yield* fs
-                .ensureDir(outputDir)
-                .pipe(
-                  Effect.mapError((cause) => new AppProcess.AppProcessError({ command: invocation.command, cause })),
-                )
-              if (process.platform !== "win32") yield* fs.chmod(outputDir, 0o700).pipe(Effect.ignore)
+              yield* claimOutputFile(fs, outputDir, storagePath).pipe(
+                Effect.mapError((cause) => new AppProcess.AppProcessError({ command: invocation.command, cause })),
+              )
               if (daemonRuns) {
                 return yield* daemonRuns.create(baseInput).pipe(
                   Effect.catchTags({
